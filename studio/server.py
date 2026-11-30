@@ -442,6 +442,8 @@ class CaptureReq(BaseModel):
     refine_hands: bool = False
     make_overlay: bool = True
     backend: str = "GPU"
+    speed_preset: str = "quality"
+    batch_size: int = 0
     capture_skip: int = 0
     fov_mode: str = "FIRST"
     focal_mm: float = 35.0
@@ -1206,6 +1208,8 @@ def api_run_capture(req: CaptureReq):
         refine_hands=req.refine_hands,
         make_overlay=req.make_overlay,
         backend=req.backend,
+        speed_preset=req.speed_preset if req.speed_preset in ("quality", "fast", "turbo") else "quality",
+        batch_size=max(0, min(16, req.batch_size)),
         capture_skip=max(0, min(5, req.capture_skip)),
         fov_mode=req.fov_mode,
         focal_mm=req.focal_mm,

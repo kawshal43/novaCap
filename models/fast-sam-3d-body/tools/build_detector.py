@@ -235,7 +235,8 @@ def run_yolo11(
         )
         boxes = boxes[sorted_indices]
 
-    print(f"          [DEBUG] YOLO11 detected {len(boxes)} person(s)")
+    if os.environ.get("NOVACAP_DEBUG_TIMING", "0") == "1":
+        print(f"          [DEBUG] YOLO11 detected {len(boxes)} person(s)")
     return boxes
 
 

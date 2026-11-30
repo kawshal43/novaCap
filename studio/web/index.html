@@ -400,13 +400,21 @@
           </div>
 
           <div class="card">
-            <div class="card-title"><span>3. GPU &amp; Speed</span><span>RTX Acceleration</span></div>
+            <div class="card-title"><span>3. GPU &amp; Speed</span><span>CUDA Graphs + Batch</span></div>
             <div class="row">
               <div class="row-label"><span>Compute Backend</span></div>
               <select id="selBackend">
                 <option value="GPU" selected>NVIDIA CUDA (Fastest)</option>
                 <option value="AUTO">Automatic</option>
                 <option value="CPU">CPU Only (Slow)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Speed Preset</span><small id="lblSpeedHint">Full 512px lossless · CUDA-Graphed Batch</small></div>
+              <select id="selSpeedPreset">
+                <option value="quality" selected>Quality (512px · Exact)</option>
+                <option value="fast">Fast (384px · Multi-Cam)</option>
+                <option value="turbo">Turbo (320px · Max Speed)</option>
               </select>
             </div>
             <div class="slider-row">

@@ -111,12 +111,13 @@ class MHRHead(nn.Module):
         # CUDA Graph toggle (off by default - copy overhead offsets the speedup)
         # Enable via MHR_USE_CUDA_GRAPH=1 environment variable
         self.use_cuda_graph = os.environ.get('MHR_USE_CUDA_GRAPH', '0') == '1'
-        # Support multiple batch_size CUDA Graphs (body=1, hand=2)
+        # Support multiple batch_size CUDA Graphs (body=1..8, hand=2..8)
         self._cuda_graphs = {}  # {batch_size: graph}
         self._cuda_graph_captured = {}  # {batch_size: bool}
+        self._cuda_graph_failed = {}  # {batch_size: bool}
         self._cuda_graph_warmup_count = 0
         self._cuda_graph_warmup_needed = 3  # number of warmup iterations
-        self._supported_batch_sizes = [1, 2]  # supported batch sizes
+        self._supported_batch_sizes = [1, 2, 4, 6, 8]  # supported batch sizes
 
         self.body_cont_dim = 260
         self.npose = (
@@ -261,6 +262,7 @@ class MHRHead(nn.Module):
             print(f"[MHRHead] CUDA Graph capture failed for batch_size={batch_size}: {e}")
             print(f"[MHRHead] Falling back to regular execution for this batch_size")
             self._cuda_graph_captured[batch_size] = False
+            self._cuda_graph_failed[batch_size] = True
             # Clean up failed graph object and CUDA state
             self._cuda_graphs.pop(batch_size, None)
             try:
@@ -295,8 +297,8 @@ class MHRHead(nn.Module):
         """Call MHR using CUDA Graph (auto-selects graph for the given batch_size)."""
         batch_size = shape_params.shape[0]
 
-        # Check if this batch_size is supported
-        if batch_size not in self._supported_batch_sizes:
+        # Check if this batch_size is supported (and hasn't previously failed capture)
+        if batch_size not in self._supported_batch_sizes or self._cuda_graph_failed.get(batch_size, False):
             return self.mhr(shape_params, model_params, expr_params, self.apply_correctives)
 
         # Initialize static buffers (if needed)

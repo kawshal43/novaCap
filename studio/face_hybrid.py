@@ -94,6 +94,31 @@ def wav2arkit_status() -> dict[str, Any]:
     }
 
 
+def _register_cuda_dll_dirs():
+    """Make PyTorch's bundled CUDA/cuDNN DLLs visible to ONNX Runtime on Windows without importing torch."""
+    if os.name != "nt":
+        return
+    try:
+        import sysconfig
+        purelib = Path(sysconfig.get_paths()["purelib"])
+        for rel in (
+            Path("torch") / "lib",
+            Path("nvidia") / "cudnn" / "bin",
+            Path("nvidia") / "cublas" / "bin",
+            Path("nvidia") / "cuda_runtime" / "bin",
+        ):
+            d = purelib / rel
+            if d.is_dir():
+                try:
+                    os.add_dll_directory(str(d))
+                except Exception:
+                    pass
+                if str(d) not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
+
 def _get_wav2arkit_session():
     global _ORT_SESSION
     if _ORT_SESSION is not None:
@@ -103,11 +128,31 @@ def _get_wav2arkit_session():
             f"wav2arkit ONNX weights missing in {WAV2ARKIT_DIR}. "
             "Expected wav2arkit_cpu.onnx and wav2arkit_cpu.onnx.data."
         )
+    _register_cuda_dll_dirs()
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # CPUExecutionProvider is fast (100+ fps) and keeps 0 MB VRAM used during face inference
+    opts.log_severity_level = 3
+
+    use_cuda = (
+        os.environ.get("NOVACAP_WAV2ARKIT_CPU", "0") != "1"
+        and "CUDAExecutionProvider" in ort.get_available_providers()
+    )
+    if use_cuda:
+        try:
+            _ORT_SESSION = ort.InferenceSession(
+                str(WAV2ARKIT_ONNX),
+                sess_options=opts,
+                providers=[
+                    ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}),
+                    "CPUExecutionProvider",
+                ],
+            )
+            return _ORT_SESSION
+        except Exception:
+            pass
+
     _ORT_SESSION = ort.InferenceSession(
         str(WAV2ARKIT_ONNX),
         sess_options=opts,

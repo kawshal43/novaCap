@@ -47,6 +47,13 @@ def _set_windows_keep_awake(enable: bool):
         pass
 
 
+SPEED_PRESET_IMG_SIZE = {
+    "quality": 512,   # Full native resolution (lossless accuracy)
+    "fast": 384,      # ~1.5x faster backbone (ideal for 3-6 cam 3D merge)
+    "turbo": 320,     # ~2x faster backbone (previews & large film batches)
+}
+
+
 @dataclass
 class CaptureConfig:
     capture_body: bool = True
@@ -54,6 +61,8 @@ class CaptureConfig:
     refine_hands: bool = False
     make_overlay: bool = True
     backend: str = "GPU"          # GPU | AUTO | CPU
+    speed_preset: str = "quality" # quality (512) | fast (384) | turbo (320)
+    batch_size: int = 0           # 0 = Auto optimal (8 body / 4 hands on CUDA)
     capture_skip: int = 0         # 0..5
     fov_mode: str = "FIRST"       # FIRST | EVERY | MANUAL
     focal_mm: float = 35.0
@@ -97,7 +106,7 @@ class ProgressEvent:
     eta_sec: float = -1.0
 
 
-def build_subprocess_env(backend: str = "GPU") -> dict[str, str]:
+def build_subprocess_env(backend: str = "GPU", speed_preset: str = "quality") -> dict[str, str]:
     """Build an offline-first subprocess environment pointing at local checkpoints."""
     env = os.environ.copy()
     env["BLENDCAP_CHECKPOINTS"] = str(CHECKPOINTS_DIR)
@@ -112,16 +121,29 @@ def build_subprocess_env(backend: str = "GPU") -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
 
+    preset_key = (speed_preset or "quality").strip().lower()
+    img_sz = SPEED_PRESET_IMG_SIZE.get(preset_key, 512)
+    env["IMG_SIZE"] = str(img_sz)
+
     b = (backend or "GPU").upper()
     if b == "GPU":
         env["USE_ORT"] = "0"
+        env["NOVACAP_FAST_GPU"] = "1"
+        env["NOVACAP_BACKBONE_GRAPH"] = "1"
+        env["MHR_USE_CUDA_GRAPH"] = "1"
         env.pop("BLENDCAP_FORCE_CPU", None)
         env.pop("BLENDCAP_ORT_CPU", None)
     elif b == "CPU":
         env["BLENDCAP_FORCE_CPU"] = "1"
         env["BLENDCAP_ORT_CPU"] = "1"
         env["USE_ORT"] = "0"
+        env["NOVACAP_FAST_GPU"] = "0"
+        env["NOVACAP_BACKBONE_GRAPH"] = "0"
+        env["MHR_USE_CUDA_GRAPH"] = "0"
     else:
+        env["NOVACAP_FAST_GPU"] = "1"
+        env["NOVACAP_BACKBONE_GRAPH"] = "1"
+        env["MHR_USE_CUDA_GRAPH"] = "1"
         env.pop("BLENDCAP_FORCE_CPU", None)
         env.pop("BLENDCAP_ORT_CPU", None)
     return env
@@ -239,6 +261,7 @@ def _cam_cache_signature(
     refine_hands: bool,
     capture_skip: int,
     multi_person: bool,
+    speed_preset: str = "quality",
 ) -> dict[str, Any]:
     try:
         mtime = int(os.path.getmtime(video_path))
@@ -255,6 +278,7 @@ def _cam_cache_signature(
         "refine_hands": bool(refine_hands),
         "capture_skip": int(capture_skip),
         "multi_person": bool(multi_person),
+        "speed_preset": (speed_preset or "quality").strip().lower(),
     }
 
 
@@ -432,6 +456,9 @@ class PipelineRunner:
                 if len(lines_tail) > 80:
                     lines_tail.pop(0)
 
+                if "[NOVACAP_CAM_START " in line:
+                    frame_t0 = None
+                    frame_n0 = 0
                 m_prog = _PROGRESS_RE.search(line)
                 if m_prog:
                     sub_pct = min(100.0, max(0.0, float(m_prog.group(1))))
@@ -1002,7 +1029,7 @@ class PipelineRunner:
 
         d = Path(take.take_dir)
         d.mkdir(parents=True, exist_ok=True)
-        env = build_subprocess_env(cap_cfg.backend)
+        env = build_subprocess_env(cap_cfg.backend, cap_cfg.speed_preset)
 
         steps: list[tuple[str, float]] = []
         if cap_cfg.capture_body:
@@ -1045,8 +1072,10 @@ class PipelineRunner:
                 cmd += ["--focal-mm", f"{cap_cfg.focal_mm:.2f}"]
             if cap_cfg.multi_person:
                 cmd.append("--people")
+            if cap_cfg.batch_size > 0:
+                cmd += ["--batch-size", str(cap_cfg.batch_size)]
 
-            rc, _ = self._run_step("Body Capture (CUDA)", cmd, env, cursor, spans["body"])
+            rc, _ = self._run_step(f"Body Capture ({cap_cfg.speed_preset.upper()} · CUDA)", cmd, env, cursor, spans["body"])
             cursor += spans["body"]
             if self._cancelled:
                 return False, "Capture cancelled."
@@ -1142,7 +1171,7 @@ class PipelineRunner:
 
         d = Path(take.take_dir)
         d.mkdir(parents=True, exist_ok=True)
-        env = build_subprocess_env(cap_cfg.backend)
+        env = build_subprocess_env(cap_cfg.backend, cap_cfg.speed_preset)
         face_mode = _resolve_face_mode(take, cap_cfg)
         mhr_model = CHECKPOINTS_DIR / "sam-3d-body-dinov3" / "assets" / "mhr_model.pt"
 
@@ -1155,7 +1184,8 @@ class PipelineRunner:
         w_bvh = 8.0 if (run_bvh_after and bvh_cfg is not None) else 0.0
         tot_w = max(1.0, w_body_all + w_merge + w_face + w_ovl + w_bvh)
 
-        s_body_each = (w_body_all / tot_w * 100.0) / n_cams
+        s_body_total = w_body_all / tot_w * 100.0
+        s_body_each = s_body_total / n_cams
         s_merge = w_merge / tot_w * 100.0
         s_face = w_face / tot_w * 100.0
         s_ovl = w_ovl / tot_w * 100.0
@@ -1163,13 +1193,16 @@ class PipelineRunner:
         cursor = 0.0
 
         self._on_log(
-            f"\n=== Nova Cap Multi-Cam Studio ({n_cams} Body Cams, {n_frames} shared frames @ {fps:.2f} fps, Face={face_mode}) ==="
+            f"\n=== Nova Cap Multi-Cam Studio ({n_cams} Body Cams, {n_frames} shared frames @ {fps:.2f} fps, "
+            f"Preset={cap_cfg.speed_preset.upper()}, Face={face_mode}) ==="
         )
 
         # Sequential per-camera folders named strictly cam_a, cam_b, ..., cam_f in merge order
         # so pipeline/modes.py & pipeline/capture_camera.py always find cam_a..cam_f!
         merge_dirs: list[Path] = []
         cam_meta_for_ovl: list[tuple[str, Path, dict[str, Any]]] = []
+        uncached_jobs: list[dict[str, Any]] = []
+        uncached_meta: list[tuple[str, Path, dict[str, Any]]] = []
         cache_hits = 0
 
         for idx, cam in enumerate(enabled):
@@ -1188,47 +1221,69 @@ class PipelineRunner:
                 refine_hands=cap_cfg.refine_hands,
                 capture_skip=cap_cfg.capture_skip,
                 multi_person=cap_cfg.multi_person,
+                speed_preset=cap_cfg.speed_preset,
             )
 
             if cap_cfg.capture_body:
                 if not cap_cfg.force_recapture and _cam_cache_matches(cam_dir, sig):
                     cache_hits += 1
                     self._on_log(f"[Cache Hit] Cam {orig_id} (-> slot {merge_letter}) already captured — reusing mhr_frames.npz")
+                    cursor += s_body_each
                     self._on_progress(
-                        ProgressEvent(cursor + s_body_each, f"Cam {orig_id} (Cached)", "Reusing cached GPU body capture")
+                        ProgressEvent(cursor, f"Cam {orig_id} (Cached)", "Reusing cached GPU body capture")
                     )
                 else:
-                    cmd = [
-                        str(VENV_PYTHON),
-                        str(ROOT_DIR / "save_mhr_data.py"),
-                        "--video", cam["video_path"],
-                        "--output", str(cam_dir / "mhr_frames.npz"),
-                        "--start-frame", str(c_start),
-                        "--max-frames", str(n_frames),
-                        "--focal-mm", f"{focal:.2f}",
-                    ]
-                    if not cap_cfg.refine_hands:
-                        cmd.append("--no-hands")
-                    if cap_cfg.capture_skip > 0:
-                        cmd += ["--capture-skip", str(cap_cfg.capture_skip)]
-                    if cap_cfg.multi_person:
-                        cmd.append("--people")
-                    rc, _ = self._run_step(
-                        f"Body Cam {orig_id} ({idx + 1}/{n_cams})",
-                        cmd,
-                        env,
-                        cursor,
-                        s_body_each,
-                    )
-                    if self._cancelled:
-                        return False, "Multi-cam capture cancelled."
-                    if rc != 0 or not (cam_dir / "mhr_frames.npz").is_file():
-                        return False, f"Body capture failed on Cam {orig_id} (exit {rc})."
-                    _write_cam_cache(cam_dir, sig)
-                cursor += s_body_each
+                    uncached_jobs.append({
+                        "cam_id": orig_id,
+                        "video": cam["video_path"],
+                        "output": str(cam_dir / "mhr_frames.npz"),
+                        "start_frame": c_start,
+                        "max_frames": n_frames,
+                        "focal_mm": round(focal, 2),
+                        "no_hands": not cap_cfg.refine_hands,
+                        "capture_skip": cap_cfg.capture_skip,
+                        "no_fov_cache": False,
+                        "people": cap_cfg.multi_person,
+                        "batch_size": cap_cfg.batch_size,
+                    })
+                    uncached_meta.append((orig_id, cam_dir, sig))
 
-            # If face_mode == "body_cams", capture face per body camera before merge!
-            if face_mode == "body_cams":
+            merge_dirs.append(cam_dir)
+            cam_meta_for_ovl.append((merge_letter, cam_dir, cam))
+
+        # 1b. Single-Load Multi-Cam GPU Worker: loads SAM 3D Body + YOLO11 ONCE for all uncached cameras!
+        if cap_cfg.capture_body and uncached_jobs:
+            uncached_span = s_body_each * len(uncached_jobs)
+            jobs_file = d / "multicam_jobs.json"
+            jobs_file.write_text(json.dumps(uncached_jobs, indent=2), encoding="utf-8")
+            cmd_mc = [
+                str(VENV_PYTHON),
+                str(ROOT_DIR / "save_mhr_data.py"),
+                "--jobs-json", str(jobs_file),
+            ]
+            cam_list_str = ", ".join(j["cam_id"] for j in uncached_jobs)
+            rc, _ = self._run_step(
+                f"Multi-Cam GPU Worker ({cam_list_str} · {cap_cfg.speed_preset.upper()})",
+                cmd_mc,
+                env,
+                cursor,
+                uncached_span,
+            )
+            cursor += uncached_span
+            if self._cancelled:
+                return False, "Multi-cam capture cancelled."
+            if rc != 0:
+                return False, f"Multi-cam GPU body worker failed (exit {rc})."
+            for orig_id, cam_dir, sig in uncached_meta:
+                if not (cam_dir / "mhr_frames.npz").is_file():
+                    return False, f"Body capture missing output for Cam {orig_id}."
+                _write_cam_cache(cam_dir, sig)
+
+        # 1c. If face_mode == "body_cams", capture face per body camera before merge!
+        if face_mode == "body_cams":
+            for idx, (merge_letter, cam_dir, cam) in enumerate(cam_meta_for_ovl):
+                orig_id = cam["id"]
+                c_start = int(win["cam_starts"][orig_id])
                 f_out = cam_dir / "face_frames.npz"
                 cmd_f = [
                     str(VENV_PYTHON),
@@ -1253,9 +1308,6 @@ class PipelineRunner:
                     self._on_log(f"[Info] Cam {orig_id}: no face detected (normal for side/back cameras).")
                     if f_out.is_file():
                         f_out.unlink()
-
-            merge_dirs.append(cam_dir)
-            cam_meta_for_ovl.append((merge_letter, cam_dir, cam))
 
         # 2. Merge all 2..6 cameras with BlendCap's anisotropic 3D fusion + fine sync!
         # Since every camera was already cut to its exact synchronized `c_start`, sync-offset is 0 for all!
@@ -1496,8 +1548,12 @@ class BatchQueueManager:
         n_frames = max(1, int(win["effective_frames"] or take.video_frames or 100))
         n_cams = len(take.enabled_cameras()) if take.take_type == "multicam" else 1
         skip = int(cap_cfg.get("capture_skip") or 0)
+        preset = str(cap_cfg.get("speed_preset") or "quality").lower()
+        refine = bool(cap_cfg.get("refine_hands", False))
+        spf_map = {"quality": 0.12, "fast": 0.08, "turbo": 0.06}
+        spf = spf_map.get(preset, 0.12) * (2.4 if refine else 1.0)
         eff_frames = n_frames / float(skip + 1)
-        est_sec = eff_frames * n_cams * 0.58 + 12.0
+        est_sec = eff_frames * n_cams * spf + 22.0
         fmode = str(cap_cfg.get("face_mode") or take.face_cam.get("mode") or "off")
         if fmode != "off":
             est_sec += n_frames * 0.04

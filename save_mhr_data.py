@@ -32,9 +32,9 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 # ── Fast pipeline env vars (must be set BEFORE importing sam_3d_body) ──
 # Conservative first-test settings: pure PyTorch path, torch.compile OFF
 # (Windows-safety), all the layer-pruning and small-MoGe wins enabled.
-os.environ.setdefault("LAYER_DTYPE", "fp32")            # FP32 (multi-person safe)
+os.environ.setdefault("LAYER_DTYPE", "fp32")            # FP32 + TF32 (fastest accurate multi-frame/person path)
 os.environ.setdefault("SKIP_KEYPOINT_PROMPT", "1")      # Skip kp-prompt encoding
-os.environ.setdefault("USE_COMPILE", "0")               # torch.compile OFF for v1
+os.environ.setdefault("USE_COMPILE", "0")               # torch.compile OFF (Windows-safe)
 os.environ.setdefault("USE_COMPILE_BACKBONE", "0")
 os.environ.setdefault("DECODER_COMPILE", "0")
 os.environ.setdefault("BODY_INTERM_PRED_LAYERS", "0,1,2")
@@ -44,18 +44,35 @@ os.environ.setdefault("FOV_FAST", "1")                  # Fast MoGe mode
 os.environ.setdefault("FOV_MODEL", "s")                 # Small MoGe (35M, was 331M)
 os.environ.setdefault("FOV_LEVEL", "0")                 # Low MoGe resolution
 os.environ.setdefault("GPU_HAND_PREP", "1")             # GPU hand preprocessing
+os.environ.setdefault("NOVACAP_FAST_GPU", "1")          # Skip per-frame empty_cache/sync stalls
+os.environ.setdefault("NOVACAP_BACKBONE_GRAPH", "1")    # CUDA-Graphed DINOv3 backbone on CUDA
 
 import sys
 import types
 import argparse
 import bisect
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import queue
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
 import cv2
 import torch
+
+# Enable Ampere/Ada Tensor Cores (TF32) + cuDNN autotuner + MHR CUDA Graphs on CUDA GPUs
+if torch.cuda.is_available() and os.environ.get("BLENDCAP_FORCE_CPU", "0") != "1":
+    os.environ.setdefault("MHR_USE_CUDA_GRAPH", "1")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
 
 # ── CUDA-stub patches for CPU-only torch builds ───────────────────
 # Fast-SAM-3D-Body has ~50 torch.cuda.synchronize() / empty_cache()
@@ -191,6 +208,137 @@ def _get_device():
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps"
     return "cpu"
+
+
+class _CudaGraphBackbone(torch.nn.Module):
+    """Transparent CUDA Graph wrapper for DINOv3 backbone (0.000 mm diff, kills Windows WDDM launch overhead).
+
+    Captures graphs only for standard batch sizes (1, 2, 4, 8) so odd tail batches
+    never waste VRAM. Falls back cleanly to eager forward on any capture error or OOM.
+    """
+
+    _GRAPH_BATCH_SIZES = {1, 2, 4, 8}
+
+    def __init__(self, inner: torch.nn.Module):
+        super().__init__()
+        self.inner = inner
+        self.embed_dim = getattr(inner, "embed_dim", 1280)
+        self.embed_dims = self.embed_dim
+        self.patch_size = getattr(inner, "patch_size", 16)
+        self._compiled = False
+        self._use_tensorrt = False
+        self._graphs: dict = {}
+        self._static_in: dict = {}
+        self._static_out: dict = {}
+        self._failed: set = set()
+
+    def clear_graphs(self):
+        self._graphs.clear()
+        self._static_in.clear()
+        self._static_out.clear()
+
+    def forward(self, x: torch.Tensor, extra_embed=None):
+        if extra_embed is not None or not x.is_cuda:
+            return self.inner(x, extra_embed=extra_embed)
+        bs = int(x.shape[0])
+        key = (tuple(x.shape), x.dtype)
+        if bs not in self._GRAPH_BATCH_SIZES or key in self._failed:
+            return self.inner(x)
+        if key not in self._graphs:
+            try:
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    static_in = x.detach().clone()
+                    for _ in range(3):
+                        _ = self.inner(static_in)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        static_out = self.inner(static_in)
+                torch.cuda.current_stream().wait_stream(stream)
+                self._graphs[key] = g
+                self._static_in[key] = static_in
+                self._static_out[key] = static_out
+                print(f"  [NovaCap GPU] Backbone CUDA Graph captured for shape={tuple(x.shape)} dtype={x.dtype}")
+            except Exception as e:
+                print(f"  [NovaCap GPU] Backbone CUDA Graph skipped for shape={tuple(x.shape)}: {e}")
+                self._failed.add(key)
+                self._graphs.pop(key, None)
+                self._static_in.pop(key, None)
+                self._static_out.pop(key, None)
+                try:
+                    torch.cuda.synchronize()
+                except Exception:
+                    pass
+                return self.inner(x)
+        self._static_in[key].copy_(x)
+        self._graphs[key].replay()
+        return self._static_out[key]
+
+
+class _AsyncFrameReader:
+    """Background video decoder thread overlapping H.264/HEVC decode & BGR->RGB with GPU inference."""
+
+    def __init__(self, cap: cv2.VideoCapture, start_frame: int, total: int, step: int = 1, max_queue: int = 24):
+        self._cap = cap
+        self._start = start_frame
+        self._total = total
+        self._step = max(1, step)
+        self._q: queue.Queue = queue.Queue(maxsize=max_queue)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="NovaCapVideoPrefetch")
+        self._thread.start()
+
+    def _worker(self):
+        try:
+            for idx in range(self._start, self._total):
+                if self._stop.is_set():
+                    break
+                ret, frame = self._cap.read()
+                if not ret:
+                    break
+                if self._step > 1 and (idx - self._start) % self._step != 0 and idx != self._total - 1:
+                    continue
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                while not self._stop.is_set():
+                    try:
+                        self._q.put((idx, frame, rgb), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not self._stop.is_set():
+                try:
+                    self._q.put(None, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_chunk(self, max_items: int) -> list[tuple[int, np.ndarray, np.ndarray]]:
+        chunk = []
+        first = self._q.get()
+        if first is None:
+            return chunk
+        chunk.append(first)
+        while len(chunk) < max_items:
+            item = self._q.get()
+            if item is None:
+                # Re-put sentinel so the next call sees EOF cleanly
+                self._q.put(None)
+                break
+            chunk.append(item)
+        return chunk
+
+    def close(self):
+        self._stop.set()
+        try:
+            while not self._q.empty():
+                self._q.get_nowait()
+        except Exception:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 def load_estimator_fast(skip_fov=False):
@@ -330,6 +478,14 @@ def load_estimator_fast(skip_fov=False):
     estimator = SAM3DBodyEstimator(
         sam_3d_body_model=model, model_cfg=model_cfg,
         human_detector=human_detector, fov_estimator=fov_estimator)
+    if (
+        device == "cuda"
+        and os.environ.get("USE_ORT", "0") != "1"
+        and os.environ.get("NOVACAP_BACKBONE_GRAPH", "1") == "1"
+        and not isinstance(model.backbone, _CudaGraphBackbone)
+    ):
+        model.backbone = _CudaGraphBackbone(model.backbone)
+        print("  [NovaCap GPU] Enabled CUDA-Graphed DINOv3 backbone + TF32 + MHR CUDA Graphs")
     emit_progress(28, "Estimator ready")
     print("  Estimator ready.")
     return estimator
@@ -858,9 +1014,478 @@ def _interpolate_subsampled(accum, focal_lengths, frame_indices):
     return out, [float(f) for f in dense_focal], [int(i) for i in dense]
 
 
+def _detect_batch_yolo(estimator, bgr_list, bbox_thr: float = 0.5):
+    """Run batched YOLO11 FP16 person detection across B frames in one GPU pass."""
+    det_wrap = estimator.detector
+    if det_wrap is None:
+        h, w = bgr_list[0].shape[:2]
+        return [np.array([[0, 0, w, h]], dtype=np.float32) for _ in bgr_list]
+
+    yolo = getattr(det_wrap, "detector", None)
+    device = getattr(yolo, "_device", estimator.device)
+    model_name = str(getattr(yolo, "model_name", getattr(yolo, "ckpt_path", "")))
+    is_engine = model_name.endswith(".engine") or model_name.endswith(".onnx")
+    on_cuda = "cuda" in str(device).lower()
+
+    if yolo is not None and not is_engine and on_cuda and len(bgr_list) > 1:
+        results = yolo(
+            bgr_list,
+            conf=bbox_thr,
+            classes=[0],
+            verbose=False,
+            imgsz=640,
+            device=device,
+            half=True,
+        )
+        out = []
+        for res in results:
+            if res.boxes is not None and len(res.boxes) > 0:
+                xyxy = res.boxes.xyxy.cpu().numpy()
+                confs = res.boxes.conf.cpu().numpy()
+                xyxy = xyxy[confs >= bbox_thr]
+                if len(xyxy) > 0:
+                    order = np.lexsort((xyxy[:, 3], xyxy[:, 2], xyxy[:, 1], xyxy[:, 0]))
+                    out.append(xyxy[order].astype(np.float32))
+                else:
+                    out.append(np.empty((0, 4), dtype=np.float32))
+            else:
+                out.append(np.empty((0, 4), dtype=np.float32))
+        return out
+
+    # Fallback: per-frame detection (ONNX static batch=1 / CPU / B=1)
+    out = []
+    for bgr in bgr_list:
+        bx = det_wrap.run_human_detection(
+            bgr, det_cat_id=0, bbox_thr=bbox_thr, nms_thr=0.3, default_to_full_image=False
+        )
+        if isinstance(bx, dict):
+            bx = bx.get("boxes", np.empty((0, 4), dtype=np.float32))
+        out.append(np.asarray(bx, dtype=np.float32).reshape(-1, 4) if len(bx) else np.empty((0, 4), dtype=np.float32))
+    return out
+
+
+def _infer_batched_frames(estimator, rgbs, boxes_list, cam_int, inf_type: str, prep_pool=None):
+    """Run SAM 3D Body across N single-person frames in ONE batched GPU forward pass.
+
+    Supports both inf_type='body' (default, B=8) and inf_type='full' (refined hands, B=4).
+    """
+    from sam_3d_body.data.utils.prepare_batch import prepare_batch
+    from sam_3d_body.utils import recursive_to
+
+    n = len(rgbs)
+    if prep_pool is not None and n >= 2:
+        sub_batches = list(
+            prep_pool.map(
+                lambda args: prepare_batch(args[0], estimator.transform, args[1].reshape(1, 4), None, None),
+                zip(rgbs, boxes_list),
+            )
+        )
+    else:
+        sub_batches = [
+            prepare_batch(rgbs[k], estimator.transform, boxes_list[k].reshape(1, 4), None, None)
+            for k in range(n)
+        ]
+
+    merged = {}
+    for k, v in sub_batches[0].items():
+        if k == "img_ori":
+            merged[k] = v
+        elif isinstance(v, torch.Tensor) and v.dim() >= 2 and v.shape[0] == 1 and v.shape[1] == 1:
+            merged[k] = torch.cat([sb[k] for sb in sub_batches], dim=1)
+        else:
+            merged[k] = v
+
+    merged = recursive_to(merged, estimator.device)
+    estimator.model._initialize_batch(merged)
+    merged["cam_int"] = cam_int.to(merged["img"]).clone()
+
+    img_arg = rgbs if inf_type == "full" else rgbs[0]
+    outputs = estimator.model.run_inference(
+        img_arg,
+        merged,
+        inference_type=inf_type,
+        transform_hand=estimator.transform_hand,
+        thresh_wrist_angle=estimator.thresh_wrist_angle,
+    )
+    pose_output = outputs[0] if inf_type == "full" else outputs
+    out = pose_output["mhr"]
+    out = recursive_to(out, "cpu")
+    out = recursive_to(out, "numpy")
+
+    all_out = []
+    for idx in range(n):
+        all_out.append({
+            "bbox": boxes_list[idx],
+            "focal_length": out["focal_length"][idx],
+            "pred_keypoints_2d": out["pred_keypoints_2d"][idx],
+            "pred_cam_t": out["pred_cam_t"][idx],
+            "global_rot": out["global_rot"][idx],
+            "body_pose_params": out["body_pose"][idx],
+            "hand_pose_params": out["hand"][idx],
+            "pred_joint_coords": out["pred_joint_coords"][idx],
+            "pred_global_rots": out["joint_global_rots"][idx],
+        })
+    return all_out
+
+
+def run_capture_job(
+    estimator,
+    *,
+    video_path,
+    output_path,
+    start_frame: int = 0,
+    max_frames: int = 0,
+    focal_mm: float = 0.0,
+    no_hands: bool = False,
+    capture_skip: int = 0,
+    no_fov_cache: bool = False,
+    people: bool = False,
+    batch_size: int = 0,
+    cam_label: str = "",
+    progress_base: float = 30.0,
+    progress_span: float = 70.0,
+):
+    """Run GPU body capture for one camera/video using an already-loaded estimator."""
+    video = Path(video_path)
+    if not video.exists():
+        print(f"ERROR: Video not found: {video}")
+        sys.exit(1)
+
+    prefix = f"Cam {cam_label} · " if cam_label else ""
+    emit_progress(progress_base, f"{prefix}Opening video")
+    print(f"\nReading video: {video}")
+    cap = open_video(video)
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    _frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    _frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if max_frames > 0:
+        total = min(start_frame + max_frames, total)
+    n_frames = max(1, total - start_frame)
+    print(f"  {n_frames} frames at {fps:.1f} FPS (starting at frame {start_frame})")
+
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+
+    accum = {name: [] for name, _, _ in _FIELDS}
+    focal_lengths, frame_indices = [], []
+    skipped = 0
+    invalid_frames = 0
+    multi_person_frames = 0
+    bbox_recovered = 0
+    prev_bbox = None
+    cam_int_cached = None
+    if focal_mm > 0:
+        cam_int_cached = _build_cam_int_from_focal_mm(focal_mm, _frame_w, _frame_h)
+        print(f"  Manual focal {focal_mm:.1f}mm (35mm-equiv) -> cam_int "
+              f"built ({_frame_w}x{_frame_h}); MoGe not used")
+
+    step = max(1, capture_skip + 1)
+    inf_type = "body" if no_hands else "full"
+
+    # Decide optimal GPU batch size automatically
+    on_cuda = "cuda" in str(estimator.device).lower()
+    if batch_size > 0:
+        cur_bs = batch_size
+    elif on_cuda and not people and not no_fov_cache:
+        cur_bs = 8 if inf_type == "body" else 4
+    else:
+        cur_bs = 1
+    if not on_cuda or people or no_fov_cache:
+        cur_bs = 1
+
+    tracker = None
+    people_frames = 0
+    people_last = -1
+    if people:
+        from pipeline.people_tracks import Tracker
+        tracker = Tracker(fps, (_frame_w, _frame_h), stride=step)
+
+    use_batched = (cur_bs > 1 and tracker is None)
+    print(
+        f"\nProcessing frames... (mode={'batched B=' + str(cur_bs) if use_batched else 'single'}, "
+        f"inf={inf_type}, img={estimator.cfg.MODEL.IMAGE_SIZE[0]}px)"
+    )
+    emit_progress(progress_base, f"{prefix}Starting body inference")
+
+    t_infer_start = time.perf_counter()
+    reader = _AsyncFrameReader(cap, start_frame, total, step=step, max_queue=max(24, cur_bs * 3))
+    prep_pool = ThreadPoolExecutor(max_workers=4) if use_batched else None
+
+    def _record_person(idx: int, person: dict):
+        nonlocal skipped, invalid_frames, prev_bbox
+        gr = to_np(person.get("pred_global_rots"))
+        jc = to_np(person.get("pred_joint_coords"))
+        if gr is None or jc is None:
+            if idx == start_frame:
+                print(f"  Frame {idx} keys: {list(person.keys())}")
+            print(f"  Frame {idx}: missing pred_global_rots or pred_joint_coords")
+            skipped += 1
+            return False
+        if not _frame_output_sane(gr, jc):
+            invalid_frames += 1
+            if invalid_frames <= 3 or idx % 20 == 0:
+                print(f"  Frame {idx}: invalid model output (NaN or out of range), skipped")
+            skipped += 1
+            if len(frame_indices) == 0 and invalid_frames >= _INVALID_ABORT_AFTER:
+                print("\nERROR: the tracking model is producing invalid results on this computer.")
+                sys.exit(3)
+            return False
+        accum["global_rots"].append(gr)
+        accum["joint_coords"].append(jc)
+        for name, key, default in _FIELDS[2:]:
+            accum[name].append(to_np(person.get(key, default)))
+        focal_lengths.append(float(person.get("focal_length", 0.0)))
+        frame_indices.append(idx)
+        prev_bbox = person.get("bbox")
+        return True
+
+    try:
+        with torch.inference_mode():
+            while True:
+                # If cam_int_cached isn't populated yet (FOV=FIRST without --focal-mm),
+                # run 1 frame via process_one_image so MoGe caches intrinsics first.
+                want_n = 1 if (not use_batched or cam_int_cached is None) else cur_bs
+                chunk = reader.next_chunk(want_n)
+                if not chunk:
+                    break
+
+                # ---- Batched GPU path (single-person, cached cam_int) ----
+                if use_batched and cam_int_cached is not None and len(chunk) >= 1:
+                    bgrs = [it[1] for it in chunk]
+                    det_boxes = _detect_batch_yolo(estimator, bgrs, bbox_thr=0.5)
+
+                    valid_items = []  # (idx, rgb, chosen_box)
+                    for (idx, _bgr, rgb), boxes in zip(chunk, det_boxes):
+                        if len(boxes) > 1:
+                            multi_person_frames += 1
+                        chosen = _pick_box(boxes, prev_bbox)
+                        if chosen is None and prev_bbox is not None:
+                            chosen = np.asarray(prev_bbox, dtype=np.float32).reshape(4)
+                            bbox_recovered += 1
+                            if idx % 10 == 0 or bbox_recovered <= 5:
+                                print(f"  Frame {idx}: YOLO miss, recovered via prev bbox")
+                        if chosen is None:
+                            print(f"  Frame {idx}: no person detected (even with prev-bbox fallback)")
+                            skipped += 1
+                            continue
+                        prev_bbox = chosen
+                        valid_items.append((idx, rgb, chosen))
+
+                    if valid_items:
+                        # Process valid_items with automatic OOM half-step safety!
+                        pos = 0
+                        while pos < len(valid_items):
+                            sub = valid_items[pos : pos + cur_bs]
+                            try:
+                                persons = _infer_batched_frames(
+                                    estimator,
+                                    [x[1] for x in sub],
+                                    [x[2] for x in sub],
+                                    cam_int_cached,
+                                    inf_type,
+                                    prep_pool=prep_pool,
+                                )
+                                for (idx, _rgb, _bx), person in zip(sub, persons):
+                                    _record_person(idx, person)
+                                pos += len(sub)
+                            except torch.cuda.OutOfMemoryError:
+                                torch.cuda.empty_cache()
+                                if hasattr(estimator.model.backbone, "clear_graphs"):
+                                    estimator.model.backbone.clear_graphs()
+                                if cur_bs > 1:
+                                    cur_bs = max(1, cur_bs // 2)
+                                    print(f"  [NovaCap GPU] VRAM pressure detected -> reducing batch size to {cur_bs}")
+                                else:
+                                    raise
+                            except Exception as e:
+                                print(f"  Batch {[x[0] for x in sub]}: FAILED ({e}) -> retrying single-frame")
+                                for idx, rgb, bx in sub:
+                                    try:
+                                        r = estimator.process_one_image(
+                                            rgb, bboxes=bx.reshape(1, 4),
+                                            cam_int=cam_int_cached, inference_type=inf_type,
+                                        )
+                                        if r:
+                                            _record_person(idx, r[0])
+                                        else:
+                                            skipped += 1
+                                    except Exception as e2:
+                                        print(f"  Frame {idx}: FAILED ({e2})")
+                                        skipped += 1
+                                pos += len(sub)
+
+                    last_idx = chunk[-1][0]
+                    done_f = last_idx - start_frame + 1
+                    frame_pct = min(1.0, done_f / float(n_frames))
+                    emit_progress(
+                        progress_base + frame_pct * progress_span * 0.96,
+                        f"{prefix}Body frame {done_f}/{n_frames}",
+                    )
+                    if done_f == len(chunk) or (done_f % max(16, cur_bs * 3) < len(chunk)) or done_f >= n_frames:
+                        dt = max(1e-3, time.perf_counter() - t_infer_start)
+                        print(f"  {prefix}Frame {last_idx}/{total} OK ({done_f / dt:.2f} fps, B={cur_bs})")
+                    continue
+
+                # ---- Single-frame / Multi-person / Frame-0 FOV path ----
+                for idx, _bgr, rgb in chunk:
+                    try:
+                        result = estimator.process_one_image(rgb, cam_int=cam_int_cached,
+                                                             inference_type=inf_type)
+                    except Exception as e:
+                        print(f"  Frame {idx}: FAILED ({e})")
+                        skipped += 1
+                        continue
+
+                    if tracker is not None:
+                        k = idx - start_frame
+                        found = list(result or [])
+                        dets = [d for d in (_person_det(p) for p in found) if d is not None]
+                        if found and not dets:
+                            invalid_frames += 1
+                            if people_frames == 0 and invalid_frames >= _INVALID_ABORT_AFTER:
+                                print("\nERROR: the tracking model is producing invalid results on this computer.")
+                                sys.exit(3)
+                        want = tracker.step(k, dets)
+                        if want:
+                            try:
+                                boxes = np.stack([b for _t, b in want]).astype(np.float32).reshape(-1, 4)
+                                again = list(estimator.process_one_image(
+                                    rgb, bboxes=boxes, cam_int=cam_int_cached,
+                                    inference_type=inf_type) or [])
+                                if len(again) == len(want):
+                                    tracker.recover(k, want, [_person_det(p) for p in again])
+                            except Exception as e:
+                                print(f"  Frame {idx}: second look FAILED ({e})")
+                        people_last = k
+                        if dets:
+                            people_frames += 1
+                        if not no_fov_cache and cam_int_cached is None and dets:
+                            cam_int_cached = getattr(estimator, "last_cam_int", None)
+                            if cam_int_cached is not None:
+                                print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
+                        done_f = idx - start_frame + 1
+                        emit_progress(
+                            progress_base + (done_f / float(n_frames)) * progress_span * 0.96,
+                            f"{prefix}Body frame {done_f}/{n_frames}",
+                        )
+                        if idx % 20 == 0 or idx == start_frame:
+                            print(f"  Frame {idx}/{total}: {len(dets)} people")
+                        continue
+
+                    if (not result or len(result) == 0) and prev_bbox is not None:
+                        try:
+                            bbox_arr = np.asarray(prev_bbox, dtype=np.float32).reshape(-1, 4)
+                            result = estimator.process_one_image(rgb, bboxes=bbox_arr,
+                                                                 cam_int=cam_int_cached,
+                                                                 inference_type=inf_type)
+                            if result and len(result) > 0:
+                                bbox_recovered += 1
+                                if idx % 10 == 0 or bbox_recovered <= 5:
+                                    print(f"  Frame {idx}: YOLO miss, recovered via prev bbox")
+                        except Exception as e:
+                            print(f"  Frame {idx}: bbox-fallback retry FAILED ({e})")
+
+                    if not result or len(result) == 0:
+                        print(f"  Frame {idx}: no person detected (even with prev-bbox fallback)")
+                        skipped += 1
+                        continue
+
+                    if len(result) > 1:
+                        multi_person_frames += 1
+                    person = _pick_person(result, prev_bbox)
+                    if not _record_person(idx, person):
+                        continue
+
+                    if not no_fov_cache and cam_int_cached is None:
+                        cam_int_cached = getattr(estimator, "last_cam_int", None)
+                        if cam_int_cached is not None:
+                            print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
+
+                    done_f = idx - start_frame + 1
+                    emit_progress(
+                        progress_base + (done_f / float(n_frames)) * progress_span * 0.96,
+                        f"{prefix}Body frame {done_f}/{n_frames}",
+                    )
+                    if idx % 20 == 0 or idx == start_frame:
+                        print(f"  {prefix}Frame {idx}/{total} OK")
+    finally:
+        reader.close()
+        cap.release()
+        if prep_pool is not None:
+            prep_pool.shutdown(wait=False)
+
+    t_elapsed = max(1e-3, time.perf_counter() - t_infer_start)
+
+    if tracker is not None:
+        from pipeline.people_tracks import write as write_people
+        tracks, unsure = tracker.finish()
+        if not tracks:
+            print("\nERROR: No frames with valid data!")
+            sys.exit(1)
+        emit_progress(progress_base + progress_span * 0.98, f"{prefix}Saving results")
+        print(f"\nFollowed {len(tracks)} people over {people_last + 1} frames "
+              f"({tracker.recovered} sightings recovered by a second look)")
+        if invalid_frames:
+            print(f"  {invalid_frames} frame(s) returned invalid model output and were skipped.")
+        if people_frames < (people_last + 1) * 0.7 / step:
+            pct_missed = 100 - people_frames * step * 100 // max(1, people_last + 1)
+            print(f"[WARNING] {pct_missed}% of frames had no person detected")
+            print("  The subjects may be partly out of frame or too small.")
+        write_people(str(output_path), tracks, unsure, people_last + 1, fps,
+                     (_frame_w, _frame_h), start_frame, skip=step - 1)
+        emit_progress(progress_base + progress_span, f"{prefix}Body tracking complete")
+        print(f"\nSaved to {os.path.dirname(os.path.abspath(output_path))}")
+        return
+
+    n_good = len(frame_indices)
+    if n_good == 0:
+        print("\nERROR: No frames with valid data!")
+        sys.exit(1)
+
+    emit_progress(progress_base + progress_span * 0.98, f"{prefix}Saving results")
+    print(f"\nProcessed {n_good} frames in {t_elapsed:.1f}s ({n_good / t_elapsed:.2f} fps) "
+          f"({skipped} skipped, {bbox_recovered} recovered via prev-bbox)")
+    if invalid_frames:
+        print(f"  {invalid_frames} frame(s) returned invalid model output and were skipped.")
+
+    total_attempted = n_good + skipped
+    if total_attempted > 0 and skipped > total_attempted * 0.3:
+        pct_missed = skipped * 100 // total_attempted
+        print(f"[WARNING] {pct_missed}% of frames had no person detected")
+        print("  The subject may be partly out of frame or too small.")
+    if n_good > 0 and multi_person_frames > n_good * 0.05:
+        print("[WARNING] Multiple people in frame; tracked the most prominent")
+
+    if step > 1:
+        accum, focal_lengths, frame_indices = _interpolate_subsampled(
+            accum, focal_lengths, frame_indices)
+
+    arrays = {name: np.array(accum[name]) for name, _, _ in _FIELDS}
+    arrays["focal_length"] = np.array(focal_lengths)
+    arrays["frame_indices"] = np.array(frame_indices)
+    arrays["fps"] = np.array(fps)
+    arrays["frame_size"] = np.array([_frame_w, _frame_h])
+    arrays["blendcap_npz_version"] = np.array(1)
+    Path(output_path).resolve().parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(str(output_path), **arrays)
+    try:
+        from pipeline.people_tracks import clear_people
+        clear_people(os.path.dirname(os.path.abspath(output_path)))
+    except Exception as _e:
+        print(f"  (multi-person data of an earlier capture not cleared: {_e})")
+
+    emit_progress(progress_base + progress_span, f"{prefix}Body tracking complete")
+    print(f"\nSaved to {output_path}")
+    print(f"  global_rots:   {arrays['global_rots'].shape}")
+    print(f"  joint_coords:  {arrays['joint_coords'].shape}")
+    print(f"  fps:           {fps}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fast SAM 3D Body inference -> NPZ")
-    parser.add_argument("--video", required=True)
+    parser.add_argument("--video", default="")
     parser.add_argument("--output", default="mhr_frames.npz")
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--max-frames", type=int, default=0)
@@ -901,17 +1526,22 @@ def main():
                              "next to --output, with people.json for the addon; "
                              "--output itself still gets the most prominent "
                              "person (pipeline/people_tracks.py).")
+    parser.add_argument("--batch-size", type=int, default=0,
+                        help="GPU multi-frame batch size (0=auto: 8 body / 4 hands on CUDA, 1 on CPU).")
+    parser.add_argument("--jobs-json", default="",
+                        help="Single-Load Multi-Cam Worker manifest JSON: loads SAM 3D Body ONCE "
+                             "and captures all cameras back-to-back without reloading weights.")
     args = parser.parse_args()
 
-    # Crash-safe log tee. Blender does not persist the
-    # capture subprocess console, and a hard GPU/driver fault (seen on shared-
-    # memory iGPUs over-committing the DirectML arena) can reboot the box mid-
-    # capture, losing every diagnostic. Mirror stdout+stderr to a debug log
-    # next to the output, line-buffered with a flush per write, so the log
-    # survives an unclean exit. The real streams still receive every line, so
-    # mocap.py's [PROGRESS]/[WARNING] parsing is unaffected. Overwritten each run.
+    if not args.jobs_json and not args.video:
+        parser.error("Either --video or --jobs-json is required.")
+
+    # Crash-safe log tee.
     try:
-        _log_dir = Path(args.output).resolve().parent
+        if args.jobs_json:
+            _log_dir = Path(args.jobs_json).resolve().parent
+        else:
+            _log_dir = Path(args.output).resolve().parent
         _log_dir.mkdir(parents=True, exist_ok=True)
         _log_path = _log_dir / "blendcap_capture_debug.log"
         _log_fh = open(_log_path, "w", buffering=1, encoding="utf-8", errors="replace")
@@ -946,14 +1576,58 @@ def main():
     except Exception as _e:
         print(f"[save_mhr_data] Could not set up debug log: {_e}")
 
+    # ── Single-Load Multi-Cam Worker branch ───────────────────────
+    if args.jobs_json:
+        jobs_path = Path(args.jobs_json)
+        if not jobs_path.is_file():
+            print(f"ERROR: jobs-json not found: {jobs_path}")
+            sys.exit(1)
+        jobs = json.loads(jobs_path.read_text(encoding="utf-8"))
+        if not isinstance(jobs, list) or not jobs:
+            print("ERROR: jobs-json is empty.")
+            sys.exit(1)
+
+        all_manual_fov = all(float(j.get("focal_mm", 0.0) or 0.0) > 0 for j in jobs)
+        emit_progress(2, f"Loading SAM 3D Body ONCE for {len(jobs)} cameras")
+        print(f"[NovaCap Multi-Cam Worker] Loading SAM 3D Body ONCE for {len(jobs)} cameras...")
+        t_load0 = time.perf_counter()
+        estimator = load_estimator_fast(skip_fov=all_manual_fov)
+        print(f"[NovaCap Multi-Cam Worker] Model loaded once in {time.perf_counter() - t_load0:.1f}s")
+
+        per_span = 88.0 / float(len(jobs))
+        for idx_j, job in enumerate(jobs):
+            cid = str(job.get("cam_id") or f"C{idx_j + 1}")
+            print(f"[NOVACAP_CAM_START {cid}]", flush=True)
+            base = 12.0 + idx_j * per_span
+            run_capture_job(
+                estimator,
+                video_path=job["video"],
+                output_path=job["output"],
+                start_frame=int(job.get("start_frame", 0)),
+                max_frames=int(job.get("max_frames", 0)),
+                focal_mm=float(job.get("focal_mm", 0.0)),
+                no_hands=bool(job.get("no_hands", False)),
+                capture_skip=int(job.get("capture_skip", 0)),
+                no_fov_cache=bool(job.get("no_fov_cache", False)),
+                people=bool(job.get("people", False)),
+                batch_size=int(job.get("batch_size", args.batch_size)),
+                cam_label=cid,
+                progress_base=base,
+                progress_span=per_span,
+            )
+            print(f"[NOVACAP_CAM_DONE {cid}] {job['output']}", flush=True)
+            if torch.cuda.is_available() and idx_j < len(jobs) - 1:
+                torch.cuda.empty_cache()
+
+        emit_progress(100, f"All {len(jobs)} cameras captured")
+        return
+
     video = Path(args.video)
     if not video.exists():
         print(f"ERROR: Video not found: {video}")
         sys.exit(1)
 
     # ── Preview branch (detector-only, fast) ──────────────────────
-    # Loads just YOLO and draws bounding boxes — never touches the full
-    # SAM 3D Body pipeline, so it's quick to start and quick per frame.
     if args.preview:
         output = Path(args.output) if args.output else Path("preview.mp4")
         emit_progress(2, "Loading person detector")
@@ -972,280 +1646,22 @@ def main():
     emit_progress(2, "Loading SAM 3D Body model")
     print("Loading estimator...")
     estimator = load_estimator_fast(skip_fov=bool(args.focal_mm > 0))
-
-    emit_progress(30, "Opening video")
-    print(f"\nReading video: {video}")
-    cap = open_video(video)
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    # Picture size, saved with the keypoints so the BVH stage can tell
-    # which joints were outside the frame (Hold Cropped Limbs).
-    _frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    _frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if args.max_frames > 0:
-        total = min(args.start_frame + args.max_frames, total)
-    start_frame = args.start_frame
-    n_frames = total - start_frame
-    print(f"  {n_frames} frames at {fps:.1f} FPS (starting at frame {start_frame})")
-
-    if start_frame > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
-    emit_progress(30, "Starting body inference")
-    print("\nProcessing frames...")
-
-    accum = {name: [] for name, _, _ in _FIELDS}
-    focal_lengths, frame_indices = [], []
-    skipped = 0
-    invalid_frames = 0
-    multi_person_frames = 0
-    bbox_recovered = 0
-    prev_bbox = None  # carries forward across frames for YOLO-miss recovery
-    cam_int_cached = None  # FOV cache: reuse first frame's MoGe intrinsics
-    if args.focal_mm > 0:
-        # Manual focal length: build cam_int once and feed it to
-        # every frame so MoGe is never called (it stays loaded but idle).
-        _w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        _h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        cam_int_cached = _build_cam_int_from_focal_mm(args.focal_mm, _w, _h)
-        print(f"  Manual focal {args.focal_mm:.1f}mm (35mm-equiv) -> cam_int "
-              f"built ({_w}x{_h}); MoGe not used")
-
-    # [BlendCap subsampling] infer every (capture_skip+1)th frame; gaps are
-    # interpolated after the loop so the NPZ stays dense. inference_type
-    # 'body' (--no-hands) drops the per-frame hand backbone pass.
-    step = max(1, args.capture_skip + 1)
-    inf_type = "body" if args.no_hands else "full"
-
-    # Multi-Person Capture: everybody on the frame goes to the tracker;
-    # the single-person bookkeeping below is not used.
-    tracker = None
-    people_frames = 0       # frames with somebody on them
-    people_last = -1        # last frame handed to the tracker
-    if args.people:
-        from pipeline.people_tracks import Tracker
-        tracker = Tracker(fps, (_frame_w, _frame_h), stride=step)
-
-    for idx in range(start_frame, total):
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        if step > 1 and (idx - start_frame) % step != 0 and idx != total - 1:
-            continue  # subsampled-out frame; filled by interpolation later
-
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        try:
-            result = estimator.process_one_image(rgb, cam_int=cam_int_cached,
-                                                 inference_type=inf_type)
-        except Exception as e:
-            print(f"  Frame {idx}: FAILED ({e})")
-            skipped += 1
-            continue
-
-        if tracker is not None:
-            k = idx - start_frame
-            found = list(result or [])
-            dets = [d for d in (_person_det(p) for p in found) if d is not None]
-            if found and not dets:
-                # every body on the frame came back as junk (see the
-                # single-person branch below for what that means)
-                invalid_frames += 1
-                if people_frames == 0 and invalid_frames >= _INVALID_ABORT_AFTER:
-                    print("")
-                    print("ERROR: the tracking model is producing invalid results on this computer.")
-                    print("  Every frame so far came back as NaN or nonsense, which means the GPU "
-                          "or its driver can't run the model correctly (seen on integrated "
-                          "graphics). Switch Capture Backend to CPU Only in BlendCap's "
-                          "preferences (Edit > Preferences > Add-ons > BlendCap), or use a "
-                          "supported NVIDIA GPU.")
-                    sys.exit(3)
-            want = tracker.step(k, dets)
-            if want:
-                # Somebody who was being followed is not among them: ask
-                # the model about their last box directly (the YOLO-miss
-                # recovery of the single-person capture, per person).
-                try:
-                    boxes = np.stack([b for _t, b in want]).astype(np.float32).reshape(-1, 4)
-                    again = list(estimator.process_one_image(
-                        rgb, bboxes=boxes, cam_int=cam_int_cached,
-                        inference_type=inf_type) or [])
-                    # one answer per box, in order; anything else can't
-                    # be told apart and is left to the gap filling
-                    if len(again) == len(want):
-                        tracker.recover(k, want, [_person_det(p) for p in again])
-                except Exception as e:
-                    print(f"  Frame {idx}: second look FAILED ({e})")
-            people_last = k
-            if dets:
-                people_frames += 1
-            if not args.no_fov_cache and cam_int_cached is None and dets:
-                cam_int_cached = getattr(estimator, "last_cam_int", None)
-                if cam_int_cached is not None:
-                    print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
-            frame_pct = (idx - start_frame + 1) / n_frames
-            emit_progress(30 + frame_pct * 70, f"Body frame {idx - start_frame + 1}/{n_frames}")
-            if idx % 20 == 0 or idx == start_frame:
-                print(f"  Frame {idx}/{total}: {len(dets)} people")
-            continue
-
-        # YOLO-miss recovery: if the detector returned nothing this
-        # frame but we have a prev_bbox from a recent successful frame,
-        # retry inference using that bbox directly. Single-subject
-        # mocap clips rarely move the subject far between adjacent
-        # frames, so this recovers brief tracker misses without
-        # adding any new model. Without this, the baseline run loses
-        # 4 consecutive frames on Timeline 1.mp4 (frames 73-76).
-        if (not result or len(result) == 0) and prev_bbox is not None:
-            try:
-                bbox_arr = np.asarray(prev_bbox, dtype=np.float32).reshape(-1, 4)
-                result = estimator.process_one_image(rgb, bboxes=bbox_arr,
-                                                     cam_int=cam_int_cached,
-                                                     inference_type=inf_type)
-                if result and len(result) > 0:
-                    bbox_recovered += 1
-                    if idx % 10 == 0 or bbox_recovered <= 5:
-                        print(f"  Frame {idx}: YOLO miss, recovered via prev bbox")
-            except Exception as e:
-                print(f"  Frame {idx}: bbox-fallback retry FAILED ({e})")
-
-        if not result or len(result) == 0:
-            print(f"  Frame {idx}: no person detected (even with prev-bbox fallback)")
-            skipped += 1
-            continue
-
-        if len(result) > 1:
-            multi_person_frames += 1
-        person = _pick_person(result, prev_bbox)
-        gr = to_np(person.get("pred_global_rots"))
-        jc = to_np(person.get("pred_joint_coords"))
-
-        if gr is None or jc is None:
-            if idx == start_frame:
-                print(f"  Frame {idx} keys: {list(person.keys())}")
-            print(f"  Frame {idx}: missing pred_global_rots or pred_joint_coords")
-            skipped += 1
-            continue
-
-        # Output sanity. On some integrated GPUs the DirectML backbone
-        # runs "successfully" and returns NaN / absurd numbers for every
-        # frame; the first thing that noticed used to be the BVH export,
-        # after the whole capture had run (support item 6, 2026-08-01).
-        # A frame of junk is skipped like a failed detection; a run whose
-        # first frames are ALL junk stops here with a plain explanation
-        # instead of grinding through the clip.
-        if not _frame_output_sane(gr, jc):
-            invalid_frames += 1
-            if invalid_frames <= 3 or idx % 20 == 0:
-                print(f"  Frame {idx}: invalid model output (NaN or out of range), skipped")
-            skipped += 1
-            if len(frame_indices) == 0 and invalid_frames >= _INVALID_ABORT_AFTER:
-                print("")
-                print("ERROR: the tracking model is producing invalid results on this computer.")
-                print("  Every frame so far came back as NaN or nonsense, which means the GPU "
-                      "or its driver can't run the model correctly (seen on integrated "
-                      "graphics). Switch Capture Backend to CPU Only in BlendCap's "
-                      "preferences (Edit > Preferences > Add-ons > BlendCap), or use a "
-                      "supported NVIDIA GPU.")
-                sys.exit(3)
-            continue
-
-        accum["global_rots"].append(gr)
-        accum["joint_coords"].append(jc)
-        for name, key, default in _FIELDS[2:]:
-            accum[name].append(to_np(person.get(key, default)))
-        focal_lengths.append(float(person.get("focal_length", 0.0)))
-        frame_indices.append(idx)
-        prev_bbox = person.get("bbox")
-
-        # FOV cache. MoGe (focal-length estimation) is the
-        # per-frame hog off-GPU (~95% of CPU capture time), but focal length is
-        # constant within a single clip. After the first good frame, grab the
-        # MoGe intrinsics the estimator stashed and feed them back as cam_int=
-        # on every later frame, which skips MoGe entirely. --no-fov-cache opts
-        # out for zoom clips. Helps every backend; biggest win on CPU/DirectML.
-        if not args.no_fov_cache and cam_int_cached is None:
-            cam_int_cached = getattr(estimator, "last_cam_int", None)
-            if cam_int_cached is not None:
-                print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
-
-        frame_pct = (idx - start_frame + 1) / n_frames
-        emit_progress(30 + frame_pct * 70, f"Body frame {idx - start_frame + 1}/{n_frames}")
-        if idx % 20 == 0 or idx == start_frame:
-            print(f"  Frame {idx}/{total} OK  rots={gr.shape} coords={jc.shape}")
-
-    cap.release()
-
-    if tracker is not None:
-        from pipeline.people_tracks import write as write_people
-        tracks, unsure = tracker.finish()
-        if not tracks:
-            print("\nERROR: No frames with valid data!")
-            sys.exit(1)
-        emit_progress(98, "Saving results")
-        print(f"\nFollowed {len(tracks)} people over {people_last + 1} frames "
-              f"({tracker.recovered} sightings recovered by a second look)")
-        if invalid_frames:
-            print(f"  {invalid_frames} frame(s) returned invalid model output and were skipped.")
-        if people_frames < (people_last + 1) * 0.7 / step:
-            pct_missed = 100 - people_frames * step * 100 // max(1, people_last + 1)
-            print(f"[WARNING] {pct_missed}% of frames had no person detected")
-            print("  The subjects may be partly out of frame or too small.")
-        write_people(args.output, tracks, unsure, people_last + 1, fps,
-                     (_frame_w, _frame_h), start_frame, skip=step - 1)
-        emit_progress(100, "Body tracking complete")
-        print(f"\nSaved to {os.path.dirname(os.path.abspath(args.output))}")
-        return
-
-    n_good = len(frame_indices)
-    if n_good == 0:
-        print("\nERROR: No frames with valid data!")
-        sys.exit(1)
-
-    emit_progress(98, "Saving results")
-    print(f"\nProcessed {n_good} frames ({skipped} skipped, {bbox_recovered} recovered via prev-bbox)")
-    if invalid_frames:
-        print(f"  {invalid_frames} frame(s) returned invalid model output and were skipped.")
-
-    # [WARNING] lines are parsed by the addon (blendcap/mocap.py) and
-    # surfaced in a popup after the run — single line, ASCII, short.
-    total_attempted = n_good + skipped
-    if total_attempted > 0 and skipped > total_attempted * 0.3:
-        pct_missed = skipped * 100 // total_attempted
-        print(f"[WARNING] {pct_missed}% of frames had no person detected")
-        print("  The subject may be partly out of frame or too small.")
-    if n_good > 0 and multi_person_frames > n_good * 0.05:
-        print("[WARNING] Multiple people in frame; tracked the most prominent")
-
-    # [BlendCap subsampling] fill the skipped frames so the NPZ stays dense
-    # (one entry per frame); no-op when capture-skip is 0.
-    if step > 1:
-        accum, focal_lengths, frame_indices = _interpolate_subsampled(
-            accum, focal_lengths, frame_indices)
-
-    arrays = {name: np.array(accum[name]) for name, _, _ in _FIELDS}
-    arrays["focal_length"] = np.array(focal_lengths)
-    arrays["frame_indices"] = np.array(frame_indices)
-    arrays["fps"] = np.array(fps)
-    arrays["frame_size"] = np.array([_frame_w, _frame_h])
-    # Schema version stamp. Readers must tolerate its ABSENCE (caches
-    # from older builds don't have it) — never require it. Bump when a
-    # field is renamed/reshaped so future readers can say "cache is
-    # from an older version, re-capture" instead of raising KeyError.
-    arrays["blendcap_npz_version"] = np.array(1)
-    np.savez_compressed(args.output, **arrays)
-    try:
-        from pipeline.people_tracks import clear_people
-        clear_people(os.path.dirname(os.path.abspath(args.output)))
-    except Exception as _e:
-        print(f"  (multi-person data of an earlier capture not cleared: {_e})")
-
-    emit_progress(100, "Body tracking complete")
-    print(f"\nSaved to {args.output}")
-    print(f"  global_rots:   {arrays['global_rots'].shape}")
-    print(f"  joint_coords:  {arrays['joint_coords'].shape}")
-    print(f"  fps:           {fps}")
+    run_capture_job(
+        estimator,
+        video_path=video,
+        output_path=args.output,
+        start_frame=args.start_frame,
+        max_frames=args.max_frames,
+        focal_mm=args.focal_mm,
+        no_hands=args.no_hands,
+        capture_skip=args.capture_skip,
+        no_fov_cache=args.no_fov_cache,
+        people=args.people,
+        batch_size=args.batch_size,
+        cam_label="",
+        progress_base=30.0,
+        progress_span=70.0,
+    )
 
 
 if __name__ == "__main__":

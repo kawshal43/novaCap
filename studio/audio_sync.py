@@ -498,19 +498,41 @@ def conform_video_to_cfr(
         est_frames = max(1, int(round(total_dur * float(fps_frac)))) if total_dur > 0 else 0
 
         out_c = av.open(str(dst), mode="w")
+        encoder_used = "libx264"
         try:
-            # Prefer libx264 with 1-second GOP for instant random-access seeking
-            try:
-                v_out = out_c.add_stream("libx264", rate=fps_frac)
-                v_out.options = {"preset": "veryfast", "crf": "20", "g": "30"}
-                v_out.gop_size = 30
-            except Exception:
-                v_out = out_c.add_stream("mpeg4", rate=fps_frac)
-                v_out.bit_rate = 8_000_000
-                v_out.gop_size = 30
-            v_out.width = out_w
-            v_out.height = out_h
-            v_out.pix_fmt = "yuv420p"
+            # Prefer NVIDIA NVENC hardware H.264 (~4-6x faster on RTX GPUs),
+            # falling back cleanly to libx264 (veryfast) -> mpeg4 with 1-second GOP.
+            v_out = None
+            if os.environ.get("NOVACAP_NO_NVENC", "0") != "1":
+                try:
+                    v_try = out_c.add_stream("h264_nvenc", rate=fps_frac)
+                    v_try.width = out_w
+                    v_try.height = out_h
+                    v_try.pix_fmt = "yuv420p"
+                    v_try.gop_size = 30
+                    v_try.options = {"preset": "p4", "cq": "20", "rc": "vbr"}
+                    v_try.codec_context.open()
+                    v_out = v_try
+                    encoder_used = "h264_nvenc"
+                except Exception:
+                    out_c.close()
+                    out_c = av.open(str(dst), mode="w")
+                    v_out = None
+
+            if v_out is None:
+                try:
+                    v_out = out_c.add_stream("libx264", rate=fps_frac)
+                    v_out.options = {"preset": "veryfast", "crf": "20", "g": "30"}
+                    v_out.gop_size = 30
+                    encoder_used = "libx264"
+                except Exception:
+                    v_out = out_c.add_stream("mpeg4", rate=fps_frac)
+                    v_out.bit_rate = 8_000_000
+                    v_out.gop_size = 30
+                    encoder_used = "mpeg4"
+                v_out.width = out_w
+                v_out.height = out_h
+                v_out.pix_fmt = "yuv420p"
 
             a_out = None
             resampler = None
@@ -594,11 +616,12 @@ def conform_video_to_cfr(
         in_c.close()
 
     if progress_cb:
-        progress_cb(100.0, f"CFR Conform complete ({out_idx}f @ {float(fps_frac):.2f} fps)")
+        progress_cb(100.0, f"CFR Conform complete ({out_idx}f @ {float(fps_frac):.2f} fps via {encoder_used})")
     return {
         "path": str(dst),
         "fps": float(fps_frac),
         "frames": out_idx,
         "width": out_w,
         "height": out_h,
+        "encoder": encoder_used,
     }

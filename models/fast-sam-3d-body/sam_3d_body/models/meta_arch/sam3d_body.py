@@ -36,6 +36,7 @@ logger = get_pylogger(__name__)
 _INTERM_DETAIL_TIMING = os.environ.get("INTERM_TIMING", "0") == "1"
 _INTERM_TIMING_WARMUP = 3
 _INTERM_TIMING_COUNT = [0]  # Use list to simulate mutable reference
+_DEBUG_TIMING = os.environ.get("NOVACAP_DEBUG_TIMING", "0") == "1"
 
 
 def _sync_time():
@@ -2310,7 +2311,8 @@ class SAM3DBody(BaseModel):
                 ]
             ),
         )
-        print(f"          [forward_pose_branch] data_preprocess: {time.time() - t0:.4f}s")
+        if _DEBUG_TIMING:
+            print(f"          [forward_pose_branch] data_preprocess: {time.time() - t0:.4f}s")
 
         # Debug: save preprocessed images (before entering backbone)
         _DEBUG_BACKBONE_INPUT = os.environ.get("DEBUG_BACKBONE_INPUT", "0") == "1"
@@ -2353,29 +2355,30 @@ class SAM3DBody(BaseModel):
         if len(self.hand_batch_idx):
             batch["ray_cond_hand"] = ray_cond[self.hand_batch_idx].clone()
         ray_cond = None
-        print(f"          [forward_pose_branch] ray_condition: {time.time() - t0:.4f}s")
-
-        t0 = time.time()
-        torch.cuda.synchronize()
-
-        print(f"          [DEBUG] FOV input image size: {x.shape[2]}x{x.shape[3]} (H x W)")
-        print(f"          [DEBUG] Model: SAM3DBody-Backbone ({self.cfg.MODEL.BACKBONE.TYPE}), input_dtype: {x.dtype}, compute_dtype: {self.backbone_dtype}")
-        print(f"          [DEBUG] Backbone input shape: {x.shape} (B, C, H, W)")
+        if _DEBUG_TIMING:
+            print(f"          [forward_pose_branch] ray_condition: {time.time() - t0:.4f}s")
+            t0 = time.time()
+            torch.cuda.synchronize()
+            print(f"          [DEBUG] FOV input image size: {x.shape[2]}x{x.shape[3]} (H x W)")
+            print(f"          [DEBUG] Model: SAM3DBody-Backbone ({self.cfg.MODEL.BACKBONE.TYPE}), input_dtype: {x.dtype}, compute_dtype: {self.backbone_dtype}")
+            print(f"          [DEBUG] Backbone input shape: {x.shape} (B, C, H, W)")
         image_embeddings = self.backbone(
             x.type(self.backbone_dtype), extra_embed=ray_cond
         )  # (B, C, H, W)
-        torch.cuda.synchronize()
-        print(f"          [forward_pose_branch] backbone: {time.time() - t0:.4f}s")
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            print(f"          [forward_pose_branch] backbone: {time.time() - t0:.4f}s")
 
         if isinstance(image_embeddings, tuple):
             image_embeddings = image_embeddings[-1]
         image_embeddings = image_embeddings.type(x.dtype)
         # image_embeddings: (B, C, H, W) -> flatten to (B, H*W, C) for decoder
         B, C, H, W = image_embeddings.shape
-        print(f"          [DEBUG] Backbone output shape: {image_embeddings.shape} (B, C, H, W) -> {H*W} image tokens")
+        if _DEBUG_TIMING:
+            print(f"          [DEBUG] Backbone output shape: {image_embeddings.shape} (B, C, H, W) -> {H*W} image tokens")
 
         # Mask condition if available
-        t0 = time.time()
+        t0 = time.time() if _DEBUG_TIMING else 0.0
         if self.cfg.MODEL.PROMPT_ENCODER.get("MASK_EMBED_TYPE", None) is not None:
             # v1: non-iterative mask conditioning
             if self.cfg.MODEL.PROMPT_ENCODER.get("MASK_PROMPT", "v1") == "v1":
@@ -2383,12 +2386,14 @@ class SAM3DBody(BaseModel):
                 image_embeddings = image_embeddings + mask_embeddings
             else:
                 raise NotImplementedError
-        print(f"          [forward_pose_branch] mask_condition: {time.time() - t0:.4f}s")
+        if _DEBUG_TIMING:
+            print(f"          [forward_pose_branch] mask_condition: {time.time() - t0:.4f}s")
 
         # Prepare input for promptable decoder
-        t0 = time.time()
+        t0 = time.time() if _DEBUG_TIMING else 0.0
         condition_info = self._get_decoder_condition(batch)
-        print(f"          [forward_pose_branch] decoder_condition: {time.time() - t0:.4f}s")
+        if _DEBUG_TIMING:
+            print(f"          [forward_pose_branch] decoder_condition: {time.time() - t0:.4f}s")
 
         # Initial estimate with a dummy prompt
         keypoints_prompt = torch.zeros((batch_size * num_person, 1, 3)).to(batch["img"])
@@ -2406,8 +2411,9 @@ class SAM3DBody(BaseModel):
             # ============================================================
             # COMBINED DECODER EXECUTION - both body and hand in one call
             # ============================================================
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
 
             # Run combined forward (can be torch.compiled for optimization)
             tokens_output, pose_output, tokens_output_hand, pose_output_hand = \
@@ -2421,8 +2427,9 @@ class SAM3DBody(BaseModel):
                     batch,
                 )
 
-            torch.cuda.synchronize()
-            print(f"          [forward_pose_branch] forward_decoders_combined (body+hand): {time.time() - t0:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [forward_pose_branch] forward_decoders_combined (body+hand): {time.time() - t0:.4f}s")
 
             # Handle list outputs
             if isinstance(pose_output, list):
@@ -2432,8 +2439,9 @@ class SAM3DBody(BaseModel):
 
         elif need_body:
             # Only body decoder needed
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
             # Mark step begin to avoid CUDA graph tensor reuse conflicts
             torch.compiler.cudagraph_mark_step_begin()
             tokens_output, pose_output = self.forward_decoder(
@@ -2444,8 +2452,9 @@ class SAM3DBody(BaseModel):
                 condition_info=condition_info[self.body_batch_idx],
                 batch=batch,
             )
-            torch.cuda.synchronize()
-            print(f"          [forward_pose_branch] forward_decoder_body: {time.time() - t0:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [forward_pose_branch] forward_decoder_body: {time.time() - t0:.4f}s")
             # When DO_INTERM_PREDS=True, pose_output is a list, take the last one
             # When DO_INTERM_PREDS=False, pose_output is already a dict
             if isinstance(pose_output, list):
@@ -2453,8 +2462,9 @@ class SAM3DBody(BaseModel):
 
         elif need_hand:
             # Only hand decoder needed
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
             # Mark step begin to avoid CUDA graph tensor reuse conflicts
             torch.compiler.cudagraph_mark_step_begin()
             tokens_output_hand, pose_output_hand = self.forward_decoder_hand(
@@ -2465,8 +2475,9 @@ class SAM3DBody(BaseModel):
                 condition_info=condition_info[self.hand_batch_idx],
                 batch=batch,
             )
-            torch.cuda.synchronize()
-            print(f"          [forward_pose_branch] forward_decoder_hand: {time.time() - t0:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [forward_pose_branch] forward_decoder_hand: {time.time() - t0:.4f}s")
             # When DO_INTERM_PREDS=True, pose_output_hand is a list, take the last one
             # When DO_INTERM_PREDS=False, pose_output_hand is already a dict
             if isinstance(pose_output_hand, list):
@@ -2479,7 +2490,8 @@ class SAM3DBody(BaseModel):
             "condition_info": condition_info,
             "image_embeddings": image_embeddings,
         }
-        print(f"          [forward_pose_branch] TOTAL: {time.time() - forward_total_start:.4f}s")
+        if _DEBUG_TIMING:
+            print(f"          [forward_pose_branch] TOTAL: {time.time() - forward_total_start:.4f}s")
 
         if self.cfg.MODEL.DECODER.get("DO_HAND_DETECT_TOKENS", False):
             if len(self.body_batch_idx):
@@ -2583,30 +2595,36 @@ class SAM3DBody(BaseModel):
             - YOLO-Pose body boxes array with shape [N, 4] (x1, y1, x2, y2)
             - Required when hand_box_source="yolo_pose" for computing hand box size
         """
-        run_inference_start = time.time()
-        print("        [run_inference] Starting...")
+        run_inference_start = time.time() if _DEBUG_TIMING else 0.0
+        if _DEBUG_TIMING:
+            print("        [run_inference] Starting...")
 
         # DEBUG flag for NaN tracing
-        _DEBUG_NAN = os.environ.get('DEBUG_NAN', '1') == '1'
+        _DEBUG_NAN = os.environ.get('DEBUG_NAN', '0') == '1'
 
-        height, width = img.shape[:2]
+        is_multi_img = isinstance(img, list)
+        height, width = (img[0] if is_multi_img else img).shape[:2]
         cam_int = batch["cam_int"].clone()
 
         if inference_type == "body":
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
             pose_output = self.forward_step(batch, decoder_type="body")
-            torch.cuda.synchronize()
-            print(f"          [run_inference] forward_step_body: {time.time() - t0:.4f}s")
-            print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [run_inference] forward_step_body: {time.time() - t0:.4f}s")
+                print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
             return pose_output
         elif inference_type == "hand":
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
             pose_output = self.forward_step(batch, decoder_type="hand")
-            torch.cuda.synchronize()
-            print(f"          [run_inference] forward_step_hand: {time.time() - t0:.4f}s")
-            print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [run_inference] forward_step_hand: {time.time() - t0:.4f}s")
+                print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
             return pose_output
         elif not inference_type == "full":
             ValueError("Invalid inference type: ", inference_type)
@@ -2775,15 +2793,18 @@ class SAM3DBody(BaseModel):
             # SEQUENTIAL EXECUTION PATH (original behavior)
             # ============================================================
             # Step 1. For full-body inference, we first inference with the body decoder.
-            t0 = time.time()
-            torch.cuda.synchronize()
+            if _DEBUG_TIMING:
+                t0 = time.time()
+                torch.cuda.synchronize()
             pose_output = self.forward_step(batch, decoder_type="body")
-            torch.cuda.synchronize()
-            print(f"          [run_inference] step1_body_decoder: {time.time() - t0:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [run_inference] step1_body_decoder: {time.time() - t0:.4f}s")
 
             # Get hand boxes - either from body decoder or YOLO-Pose
             if hand_box_source == "yolo_pose" and yolo_pose_keypoints is not None:
-                print("          [run_inference] Using YOLO-Pose hand boxes (replacing body decoder)")
+                if _DEBUG_TIMING:
+                    print("          [run_inference] Using YOLO-Pose hand boxes (replacing body decoder)")
                 left_xyxy, right_xyxy = self._get_hand_box_from_yolo_pose(
                     yolo_pose_keypoints, yolo_pose_body_boxes, batch
                 )
@@ -2799,32 +2820,59 @@ class SAM3DBody(BaseModel):
             )
 
             # Step 2. Re-run with both hands (merged batch for efficiency)
-            t0 = time.time()
+            t0 = time.time() if _DEBUG_TIMING else 0.0
 
-            ## Prepare left hand batch (flip image & box)
-            flipped_img = img[:, ::-1]
+            ## Flip left hand box x-coords
             tmp = left_xyxy.copy()
             left_xyxy[:, 0] = width - tmp[:, 2] - 1
             left_xyxy[:, 2] = width - tmp[:, 0] - 1
 
-            batch_lhand = prepare_batch(
-                flipped_img, transform_hand, left_xyxy, cam_int=cam_int.clone()
-            )
-            batch_lhand = recursive_to(batch_lhand, batch["img"].device)
+            if is_multi_img:
+                # Multi-frame batched hands: crop each frame's own RGB image and merge along dim=1
+                def _concat_hand_batches(sub_list):
+                    merged = {}
+                    for k, v in sub_list[0].items():
+                        if k == "img_ori":
+                            merged[k] = v
+                        elif isinstance(v, torch.Tensor) and v.dim() >= 2 and v.shape[0] == 1 and v.shape[1] == 1:
+                            merged[k] = torch.cat([sb[k] for sb in sub_list], dim=1)
+                        else:
+                            merged[k] = v
+                    return merged
 
-            ## Prepare right hand batch
-            batch_rhand = prepare_batch(
-                img, transform_hand, right_xyxy, cam_int=cam_int.clone()
-            )
-            batch_rhand = recursive_to(batch_rhand, batch["img"].device)
+                l_subs = [
+                    prepare_batch(img[i][:, ::-1], transform_hand, left_xyxy[i : i + 1], cam_int=cam_int.clone())
+                    for i in range(len(img))
+                ]
+                r_subs = [
+                    prepare_batch(img[i], transform_hand, right_xyxy[i : i + 1], cam_int=cam_int.clone())
+                    for i in range(len(img))
+                ]
+                batch_lhand = recursive_to(_concat_hand_batches(l_subs), batch["img"].device)
+                batch_rhand = recursive_to(_concat_hand_batches(r_subs), batch["img"].device)
+            else:
+                ## Prepare left hand batch (flip image & box)
+                flipped_img = img[:, ::-1]
+                batch_lhand = prepare_batch(
+                    flipped_img, transform_hand, left_xyxy, cam_int=cam_int.clone()
+                )
+                batch_lhand = recursive_to(batch_lhand, batch["img"].device)
+
+                ## Prepare right hand batch
+                batch_rhand = prepare_batch(
+                    img, transform_hand, right_xyxy, cam_int=cam_int.clone()
+                )
+                batch_rhand = recursive_to(batch_rhand, batch["img"].device)
 
             ## Merge both hand batches and run single forward pass
             batch_hands = self._merge_hand_batches(batch_lhand, batch_rhand)
-            self._initialize_batch(batch_hands)  # Re-initialize for merged batch [1, 2, ...]
-            torch.cuda.synchronize()
+            self._initialize_batch(batch_hands)  # Re-initialize for merged batch [1, 2*N, ...]
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
             merged_output = self.forward_step(batch_hands, decoder_type="hand")
-            torch.cuda.synchronize()
-            print(f"          [run_inference] step2_hands_merged_decoder: {time.time() - t0:.4f}s")
+            if _DEBUG_TIMING:
+                torch.cuda.synchronize()
+                print(f"          [run_inference] step2_hands_merged_decoder: {time.time() - t0:.4f}s")
 
         ## Split output back to left and right
         # Get number of persons for correct splitting
@@ -2871,9 +2919,10 @@ class SAM3DBody(BaseModel):
         # Restore batch parameters for body batch (undoing the merged hand batch initialization)
         self._initialize_batch(batch)
 
-        # Synchronize first to ensure all previous operations are complete
-        torch.cuda.synchronize()
-        t0 = time.time()
+        # Synchronize first only when timing is enabled
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+        t0 = time.time() if _DEBUG_TIMING else 0.0
         _ik_timing = {}
         _ik_detail = {}  # Finer-grained timing
 
@@ -3058,22 +3107,20 @@ class SAM3DBody(BaseModel):
                 keypoint_prompt[:, :, :2] + 0.5, min=0.0, max=1.0
             )  # [-0.5, 0.5] --> [0, 1]
 
-        torch.cuda.synchronize()
-        _ik_detail['criteria_prep'] = (time.time() - t0) * 1000
-
-        t_kp = time.time()
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_detail['criteria_prep'] = (time.time() - t0) * 1000
+            t_kp = time.time()
         # Environment variable SKIP_KEYPOINT_PROMPT=1 can skip keypoint prompting (saves ~30ms)
         skip_kp_prompt = os.environ.get('SKIP_KEYPOINT_PROMPT', '0') == '1'
         if not skip_kp_prompt and keypoint_prompt.numel() != 0:
             pose_output, _ = self.run_keypoint_prompt(
                 batch, pose_output, keypoint_prompt
             )
-        torch.cuda.synchronize()
-        _ik_detail['run_keypoint_prompt'] = (time.time() - t_kp) * 1000
-
-        ##############################################################################
-
-        t_drop = time.time()
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_detail['run_keypoint_prompt'] = (time.time() - t_kp) * 1000
+            t_drop = time.time()
         # Drop in hand pose
         left_hand_pose_params = lhand_output["mhr_hand"]["hand"][:, :54]
         right_hand_pose_params = rhand_output["mhr_hand"]["hand"][:, 54:]
@@ -3097,12 +3144,10 @@ class SAM3DBody(BaseModel):
             + rhand_output["mhr_hand"]["shape"][:, 40:]
         ) / 2
 
-        torch.cuda.synchronize()
-        _ik_detail['drop_in_hand'] = (time.time() - t_drop) * 1000
-
-        ############################ Doing IK ############################
-
-        t_fk = time.time()
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_detail['drop_in_hand'] = (time.time() - t_drop) * 1000
+            t_fk = time.time()
         # First, forward just FK
         joint_rotations = self.head_pose.mhr_forward(
             global_trans=pose_output["mhr"]["global_rot"] * 0,
@@ -3114,10 +3159,10 @@ class SAM3DBody(BaseModel):
             expr_params=pose_output["mhr"]["face"],
             return_joint_rotations=True,
         )[1]
-        torch.cuda.synchronize()
-        _ik_detail['mhr_fk'] = (time.time() - t_fk) * 1000
-
-        t_ik_calc = time.time()
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_detail['mhr_fk'] = (time.time() - t_fk) * 1000
+            t_ik_calc = time.time()
         # Get lowarm - use cached indices
         lowarm_joint_rotations = joint_rotations[:, self._lowarm_joint_idxs]  # B x 2 x 3 x 3
 
@@ -3203,14 +3248,11 @@ class SAM3DBody(BaseModel):
             / (valid_angle.squeeze(-1).sum(dim=1, keepdim=True) + 1e-8),
             pose_output["mhr"]["shape"][:, 40:],
         )
-        torch.cuda.synchronize()
-        _ik_detail['ik_calc'] = (time.time() - t_ik_calc) * 1000
-
-        ########################################################
-        _ik_timing['criteria_fusion'] = (time.time() - t0) * 1000
-
-        # Re-run forward
-        t_mhr = time.time()
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_detail['ik_calc'] = (time.time() - t_ik_calc) * 1000
+            _ik_timing['criteria_fusion'] = (time.time() - t0) * 1000
+            t_mhr = time.time()
 
         # DEBUG: Check for NaN in pose_output["mhr"] before mhr_forward
         if _DEBUG_NAN:
@@ -3255,12 +3297,11 @@ class SAM3DBody(BaseModel):
                 ...
             ] = 0  # pred_pose_raw is not valid anymore
             pose_output["mhr"]["mhr_model_params"] = mhr_model_params
-        torch.cuda.synchronize()
-        _ik_timing['mhr_rerun'] = (time.time() - t_mhr) * 1000
-
-        ########################################################
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_timing['mhr_rerun'] = (time.time() - t_mhr) * 1000
+            t_proj = time.time()
         # Project to 2D
-        t_proj = time.time()
         pred_keypoints_3d_proj = (
             pose_output["mhr"]["pred_keypoints_3d"]
             + pose_output["mhr"]["pred_cam_t"][:, None, :]
@@ -3279,25 +3320,25 @@ class SAM3DBody(BaseModel):
             pred_keypoints_3d_proj[:, :, :2] / pred_keypoints_3d_proj[:, :, [2]]
         )
         pose_output["mhr"]["pred_keypoints_2d"] = pred_keypoints_3d_proj[:, :, :2]
-        torch.cuda.synchronize()
-        _ik_timing['projection'] = (time.time() - t_proj) * 1000
-
-        # Print IK timing
-        print(f"  ┌─────────────────────────────────────────────────────────────")
-        print(f"  | [postprocess_ik breakdown]:")
-        print(f"  |   - criteria_fusion: {_ik_timing['criteria_fusion']:.3f} ms  (hand fusion condition computation)")
-        print(f"  |     - criteria_prep:       {_ik_detail.get('criteria_prep', 0):.3f} ms  (condition preparation)")
-        print(f"  |     - run_keypoint_prompt: {_ik_detail.get('run_keypoint_prompt', 0):.3f} ms  <- decoder forward!")
-        print(f"  |     - drop_in_hand:        {_ik_detail.get('drop_in_hand', 0):.3f} ms  (hand parameters)")
-        print(f"  |     - mhr_fk:              {_ik_detail.get('mhr_fk', 0):.3f} ms  (FK computation)")
-        print(f"  |     - ik_calc:             {_ik_detail.get('ik_calc', 0):.3f} ms  (IK fusion)")
-        print(f"  |   - mhr_rerun:       {_ik_timing['mhr_rerun']:.3f} ms  <- MHR re-inference")
-        print(f"  |   - projection:      {_ik_timing['projection']:.3f} ms  (2D projection)")
-        total_ik = sum(_ik_timing.values())
-        print(f"  |   total:             {total_ik:.3f} ms")
-        print(f"  └─────────────────────────────────────────────────────────────")
-        print(f"          [run_inference] step3_postprocess_ik: {time.time() - t0:.4f}s")
-        print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
+        if _DEBUG_TIMING:
+            torch.cuda.synchronize()
+            _ik_timing['projection'] = (time.time() - t_proj) * 1000
+            # Print IK timing
+            print(f"  ┌─────────────────────────────────────────────────────────────")
+            print(f"  | [postprocess_ik breakdown]:")
+            print(f"  |   - criteria_fusion: {_ik_timing['criteria_fusion']:.3f} ms  (hand fusion condition computation)")
+            print(f"  |     - criteria_prep:       {_ik_detail.get('criteria_prep', 0):.3f} ms  (condition preparation)")
+            print(f"  |     - run_keypoint_prompt: {_ik_detail.get('run_keypoint_prompt', 0):.3f} ms  <- decoder forward!")
+            print(f"  |     - drop_in_hand:        {_ik_detail.get('drop_in_hand', 0):.3f} ms  (hand parameters)")
+            print(f"  |     - mhr_fk:              {_ik_detail.get('mhr_fk', 0):.3f} ms  (FK computation)")
+            print(f"  |     - ik_calc:             {_ik_detail.get('ik_calc', 0):.3f} ms  (IK fusion)")
+            print(f"  |   - mhr_rerun:       {_ik_timing['mhr_rerun']:.3f} ms  <- MHR re-inference")
+            print(f"  |   - projection:      {_ik_timing['projection']:.3f} ms  (2D projection)")
+            total_ik = sum(_ik_timing.values())
+            print(f"  |   total:             {total_ik:.3f} ms")
+            print(f"  └─────────────────────────────────────────────────────────────")
+            print(f"          [run_inference] step3_postprocess_ik: {time.time() - t0:.4f}s")
+            print(f"        [run_inference] TOTAL: {time.time() - run_inference_start:.4f}s")
 
         return pose_output, batch_lhand, batch_rhand, lhand_output, rhand_output
 

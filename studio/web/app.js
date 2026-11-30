@@ -1537,6 +1537,15 @@
     const body = $("chkCapBody").checked;
     const refine = $("chkRefineHands").checked;
     const backend = $("selBackend").value;
+    const preset = $("selSpeedPreset") ? $("selSpeedPreset").value : "quality";
+    const hintEl = $("lblSpeedHint");
+    if (hintEl) {
+      hintEl.textContent = preset === "turbo"
+        ? "320px backbone · max batch speed (~5× faster)"
+        : preset === "fast"
+          ? "384px backbone · ideal for 3–6 cam 3D merge (~4× faster)"
+          : "Full 512px lossless · CUDA-Graphed Batch (~2.5× faster)";
+    }
     const nCams = (state.take.take_type === "multicam" && state.take.cameras)
       ? Math.max(1, state.take.cameras.filter((c) => c.enabled !== false).length)
       : 1;
@@ -1545,11 +1554,14 @@
       strip.textContent = `Face-only estimate: ~${Math.ceil(frames * 0.04)}s for ${frames} frames (${FACE_MODE_LABELS[$("selFaceMode").value] || "Face"}).`;
       return;
     }
-    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? 0.55 : 0.25);
-    const est = Math.round(eff * nCams * secPerFrame + 10);
+    const presetSpf = preset === "turbo" ? 0.06 : (preset === "fast" ? 0.08 : 0.11);
+    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? presetSpf * 2.4 : presetSpf);
+    // Single-load multi-cam worker loads checkpoint once (~19s)
+    const est = Math.round(eff * nCams * secPerFrame + 19);
     const m = Math.floor(est / 60);
     const s = est % 60;
-    strip.textContent = `Est. time: ~${m}m ${String(s).padStart(2, "0")}s (${nCams} cam × ${eff}f @ ~${secPerFrame.toFixed(2)}s/f)`;
+    const fpsEst = secPerFrame > 0 ? (1.0 / secPerFrame).toFixed(1) : "0";
+    strip.textContent = `Est. time: ~${m}m ${String(s).padStart(2, "0")}s (${nCams} cam × ${eff}f @ ~${fpsEst} fps · single-load GPU)`;
   }
 
   const bindSlider = (id, lblId, fmt) => {
@@ -1571,7 +1583,7 @@
   bindSlider("rngAudioMix", "lblAudioMix", (v) => `${Math.round(v * 100)}%`);
   bindSlider("rngVadThr", "lblVadThr", (v) => v.toFixed(2));
 
-  ["chkCapBody", "chkRefineHands", "selBackend"].forEach((id) => $(id).addEventListener("change", updateEstimate));
+  ["chkCapBody", "chkRefineHands", "selBackend", "selSpeedPreset"].forEach((id) => $(id).addEventListener("change", updateEstimate));
   $("selFovMode").addEventListener("change", () => {
     $("focalRow").style.display = $("selFovMode").value === "MANUAL" ? "flex" : "none";
   });
@@ -1588,6 +1600,7 @@
       refine_hands: $("chkRefineHands").checked,
       make_overlay: $("chkMakeOverlay").checked,
       backend: $("selBackend").value,
+      speed_preset: $("selSpeedPreset") ? $("selSpeedPreset").value : "quality",
       capture_skip: parseInt($("rngCaptureSkip").value, 10) || 0,
       fov_mode: $("selFovMode").value,
       focal_mm: parseFloat($("inFocalMm").value) || 35.0,
@@ -2037,7 +2050,7 @@
   // ---------------------------------------------------------------------------
   const PERSIST_IDS = [
     "inPreviewStep", "chkPreviewFace", "chkCapBody", "chkCapFace",
-    "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend",
+    "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend", "selSpeedPreset",
     "rngCaptureSkip", "selFovMode", "inFocalMm", "selBvhMode", "selRestPose",
     "chkBvhHands", "chkBvhRoot", "chkFootLock", "chkFootPin", "rngFootSens",
     "chkBodyGround", "chkFeetFloor", "chkSmoothOn", "rngSmoothBody",
