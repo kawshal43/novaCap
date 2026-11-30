@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nova Cap — Multi-Cam GPU Mocap &amp; Blender Studio</title>
+  <link rel="stylesheet" href="/static/studio.css" />
+</head>
+<body>
+<div class="app-shell">
+
+  <!-- TOP HEADER BAR -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24"><path d="M12 1.8l2.4 6.6 6.8 2.4-6.8 2.4L12 20l-2.4-6.8-6.8-2.4 6.8-2.4L12 1.8z"/></svg>
+        </div>
+        <span class="brand-title">NOVA CAP</span>
+        <span class="brand-tag">v3.0</span>
+      </div>
+
+      <div class="active-take-pill" id="activeTakePill" title="Active mocap take">
+        <span class="active-take-name" id="topTakeName">No Take Loaded</span>
+        <span class="active-take-meta" id="topTakeMeta"></span>
+      </div>
+
+      <button class="btn btn-primary btn-sm" id="btnTopOpenVideo" title="Open single performance video">+ Video</button>
+      <button class="btn btn-sm" id="btnTopMultiCam" title="Create or configure 2-6 Multi-Cam + Android HMC take">+ Multi-Cam</button>
+    </div>
+
+    <div class="topbar-center">
+      <div class="segmented" id="layoutSwitch">
+        <button class="seg-btn active" data-layout="split">Split</button>
+        <button class="seg-btn" data-layout="video">Video</button>
+        <button class="seg-btn" data-layout="3d">3D Stage</button>
+      </div>
+
+      <div class="segmented" id="videoTrackSwitch">
+        <button class="seg-btn active" data-track="source">Source</button>
+        <button class="seg-btn" data-track="sync" disabled title="Live synced grid of all cameras + HMC">Sync Grid</button>
+        <button class="seg-btn" data-track="preview" disabled>Analyze</button>
+        <button class="seg-btn" data-track="overlay" disabled>Overlay</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="gpu-capsule" id="gpuCapsule">
+        <span class="gpu-label" id="gpuLabel">GPU: Detecting...</span>
+        <div class="vram-track"><div class="vram-fill" id="vramFill"></div></div>
+        <span class="gpu-warn-badge" id="gpuWarn" title="Close Chrome or Blender during heavy capture for maximum speed">High VRAM</span>
+      </div>
+
+      <button class="bridge-pill" id="bridgePill" title="Click to open Nova Cap Blender Bridge">
+        <span class="status-dot"></span>
+        <span id="bridgePillText">Blender Offline</span>
+      </button>
+      <button class="icon-btn" id="btnHelpModal" title="Keyboard Shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <div class="workspace">
+
+    <!-- FAR-LEFT ROKOKO ICON RAIL -->
+    <nav class="nav-rail">
+      <button class="rail-btn" data-panel="cameras" title="Multi-Cam Studio (1-6 Cams) &amp; HMC Face Setup">
+        <svg viewBox="0 0 24 24"><rect x="2" y="5" width="13" height="14" rx="2"/><polygon points="15 10 22 6 22 18 15 14"/></svg>
+        <span>Cameras</span>
+      </button>
+      <button class="rail-btn active" data-panel="capture" title="Analyze &amp; GPU Mocap Capture">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+        <span>Capture</span>
+      </button>
+      <button class="rail-btn" data-panel="post" title="BVH Post-Processing &amp; Cleanup">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="17" r="2" fill="currentColor"/></svg>
+        <span>Cleanup</span>
+      </button>
+      <button class="rail-btn" data-panel="queue" title="Overnight Film Batch Queue">
+        <svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="16" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="12" y2="18"/><polygon points="16 14 21 17 16 20" fill="currentColor"/></svg>
+        <span>Queue</span>
+        <span class="rail-badge" id="queueRailBadge" style="display:none;">0</span>
+      </button>
+      <button class="rail-btn" data-panel="bridge" title="Live Blender 5.2 Bridge">
+        <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        <span>Bridge</span>
+      </button>
+      <button class="rail-btn" data-panel="takes" title="Takes Library">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 4v16"/></svg>
+        <span>Takes</span>
+      </button>
+      <div class="rail-spacer"></div>
+      <button class="rail-btn" data-panel="console" title="Live Pipeline Console">
+        <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Log</span>
+      </button>
+    </nav>
+
+    <!-- CENTER STAGE + TIMELINE -->
+    <main class="stage-col">
+      <div class="viewports" id="viewports">
+
+        <!-- LEFT: 2D VIDEO + LIVE 2D SKELETON HUD / SYNC GRID -->
+        <section class="vp-pane pane-video">
+          <div class="vp-hud-top">
+            <div class="hud-badge"><strong id="videoHudMode">2D SOURCE</strong> <span id="videoHudRes">—</span></div>
+            <div class="segmented">
+              <button class="seg-btn active" id="btnToggle2dHud" title="Draw live MHR-70 2D skeleton directly over video">2D Bones HUD</button>
+            </div>
+          </div>
+
+          <canvas id="videoCanvas"></canvas>
+
+          <div class="vp-empty" id="videoEmpty">
+            <div class="vp-empty-icon">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <polygon points="5 3 19 12 5 21 5 3"></polygon>
+              </svg>
+            </div>
+            <h3>Nova Cap Studio Ready</h3>
+            <p>Load a single clip or build a 2–6 camera studio take with optional Android HMC facial mocap &amp; hybrid lip-sync.</p>
+            <div style="display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; justify-content:center;">
+              <button class="btn btn-primary" id="btnEmptyOpenVideo">Open Single Video…</button>
+              <button class="btn" id="btnEmptyMultiCam">Setup Multi-Cam + HMC…</button>
+              <button class="btn" id="btnEmptyImportCache">Import Cache…</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT: 3D INTERACTIVE MOCAP STAGE -->
+        <section class="vp-pane pane-3d">
+          <div class="vp-hud-top">
+            <div class="hud-badge"><strong>3D STAGE</strong> <span id="stageSourceBadge">No Skeleton</span></div>
+            <div class="segmented" id="camPresetSwitch">
+              <button class="seg-btn active" data-cam="persp">3/4</button>
+              <button class="seg-btn" data-cam="front">Front</button>
+              <button class="seg-btn" data-cam="side">Side</button>
+              <button class="seg-btn" data-cam="top">Top</button>
+            </div>
+          </div>
+
+          <canvas id="stage3dCanvas"></canvas>
+
+          <div class="face-hud-panel" id="faceHudPanel">
+            <div class="face-hud-title"><span>ARKit 52 Face</span><span id="faceHudStatus">LIVE</span></div>
+            <div id="faceHudBars"></div>
+          </div>
+
+          <div class="vp-hud-bottom">
+            <div class="hud-badge">L-Drag: Orbit · R-Drag: Pan · Wheel: Zoom</div>
+            <div class="segmented">
+              <button class="seg-btn active" id="btn3dFollow">Follow</button>
+              <button class="seg-btn active" id="btn3dHands">Hands</button>
+              <button class="seg-btn active" id="btn3dShadow">Shadow</button>
+              <button class="seg-btn" id="btnFaceHudToggle" style="display:none; white-space:nowrap;">Face HUD</button>
+            </div>
+          </div>
+
+          <div class="vp-empty" id="stage3dEmpty" style="pointer-events:none; background:none;">
+            <p style="background:rgba(12,15,22,0.75); padding:8px 14px; border-radius:8px; border:1px solid var(--border);">
+              Run <strong>Mocap Capture</strong> or load a take to inspect the live 3D skeleton on the studio floor.
+            </p>
+          </div>
+        </section>
+
+      </div>
+
+      <!-- LIVE JOB PROGRESS STRIP -->
+      <div class="job-banner" id="jobBanner">
+        <div class="job-info">
+          <div class="job-steps" id="jobSteps">
+            <span class="step-pill" data-step="analyze">1. Analyze</span>
+            <span class="step-pill" data-step="body">2. Body CUDA</span>
+            <span class="step-pill" data-step="merge">3. Merge</span>
+            <span class="step-pill" data-step="face">4. Face ARKit</span>
+            <span class="step-pill" data-step="overlay">5. Overlay</span>
+            <span class="step-pill" data-step="bvh">6. BVH</span>
+          </div>
+          <div class="job-row">
+            <span class="job-stage" id="jobStage">Working...</span>
+            <span class="job-metrics" id="jobMetrics">0%</span>
+          </div>
+          <div class="job-track"><div class="job-fill" id="jobFill"></div></div>
+        </div>
+        <button class="btn btn-danger btn-sm" id="btnCancelJob">■ Cancel</button>
+      </div>
+
+      <!-- PRO ROKOKO TIMELINE DECK -->
+      <section class="timeline-deck">
+        <div class="transport-bar">
+          <div class="transport-group">
+            <button class="icon-btn" id="btnFirst" title="Jump to Start">⏮</button>
+            <button class="icon-btn" id="btnBack10" title="Back 10 frames">-10</button>
+            <button class="icon-btn" id="btnBack1" title="Previous frame (Left Arrow)">◀</button>
+            <button class="icon-btn play-btn" id="btnPlay" title="Play / Pause (Space)">▶ Play</button>
+            <button class="icon-btn" id="btnFwd1" title="Next frame (Right Arrow)">▶</button>
+            <button class="icon-btn" id="btnFwd10" title="Forward 10 frames">+10</button>
+            <button class="icon-btn" id="btnLast" title="Jump to End">⏭</button>
+
+            <div class="segmented" id="speedSwitch" style="margin-left:6px;">
+              <button class="seg-btn" data-speed="0.25">0.25×</button>
+              <button class="seg-btn" data-speed="0.5">0.5×</button>
+              <button class="seg-btn active" data-speed="1">1×</button>
+              <button class="seg-btn" data-speed="2">2×</button>
+            </div>
+          </div>
+
+          <div class="timecode" id="timecodeDisplay">00:00.00 <span>· F 0 / 0 · 24.0 fps</span></div>
+
+          <div class="transport-group">
+            <span class="trim-badge" id="trimSummary">Full Clip</span>
+            <button class="icon-btn" id="btnSetIn" title="Set Capture In Point (I)">[ In</button>
+            <button class="icon-btn" id="btnSetOut" title="Set Capture Out Point (O)">Out ]</button>
+            <button class="icon-btn" id="btnResetTrim" title="Reset Trim Range">Reset</button>
+          </div>
+        </div>
+
+        <div class="timeline-canvas-wrap" id="timelineWrap">
+          <canvas id="timelineCanvas"></canvas>
+        </div>
+      </section>
+    </main>
+
+    <!-- RIGHT CONTEXTUAL INSPECTOR PANEL -->
+    <aside class="inspector">
+      <div class="inspector-header">
+        <div>
+          <div class="inspector-title" id="inspectorTitle">Analyze &amp; GPU Capture</div>
+          <div class="inspector-sub" id="inspectorSub">SAM 3D Body · Multi-Cam A–F · Android HMC</div>
+        </div>
+        <button class="icon-btn" id="btnOpenTakeDir" title="Open Take Folder in Explorer">📂</button>
+      </div>
+
+      <div class="inspector-body">
+
+        <!-- VIEW 0: MULTI-CAM STUDIO (1-6 BODY CAMS + USER-SELECTABLE FACE / HMC) -->
+        <div class="panel-view" id="panel-cameras">
+          <div class="card">
+            <div class="card-title"><span>Studio Take &amp; Rig Presets</span><span>Up to 6 Body Cams</span></div>
+            <div class="row">
+              <div class="row-label"><span>Take Name</span></div>
+              <input type="text" id="inMcTakeName" placeholder="e.g. Scene01_Take02" style="width:190px;" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Rig Preset</span><small>Saved focal lengths</small></div>
+              <div style="display:flex; gap:4px;">
+                <select id="selRigPreset" style="width:140px;"></select>
+                <button class="btn btn-sm" id="btnApplyRigPreset" title="Apply saved camera focal lengths">Apply</button>
+                <button class="btn btn-sm" id="btnSaveRigPreset" title="Save current camera focal lengths as preset">💾</button>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:2px;">
+              <button class="btn btn-primary btn-sm" id="btnMcPickVideos" style="flex:1;">+ Add Body Videos (2–6)…</button>
+              <button class="btn btn-sm" id="btnMcNewEmpty" title="Start a fresh Multi-Cam take">New</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Body Cameras (A–F)</span><span id="mcCamCountLabel">0 / 6</span></div>
+            <div class="cam-deck" id="mcCameraDeck">
+              <div class="info-strip">Add 2 to 6 synchronized camera clips (Cam A is reference). Toggle any safety cam on or off per shot.</div>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-sm" id="btnAutoSyncAudio" style="flex:1;">🔊 Auto-Sync All by Sound</button>
+              <button class="btn btn-sm" id="btnViewSyncGrid" title="Open live synced tile preview to verify clap frame">▦ Sync Grid</button>
+            </div>
+            <button class="btn btn-sm" id="btnConformFps" style="display:none; margin-top:5px; border-color:rgba(245,158,11,0.5); color:var(--amber);">⚙ Auto-Conform VFR / Mixed FPS Cams to Match Cam A</button>
+            <div class="info-strip" id="mcOverlapStrip" style="margin-top:6px;">Shared overlap will calculate automatically when cameras are added.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Face Source (User Selectable)</span><span id="wav2arkitBadge" class="mini-badge">wav2arkit</span></div>
+            <div class="row">
+              <div class="row-label"><span>Face Pipeline</span></div>
+              <select id="selFaceMode" style="width:195px;">
+                <option value="off">Off (Body Only)</option>
+                <option value="body_cams">Default Body Camera(s) (Auto)</option>
+                <option value="body_cam_pick">Specific Body Camera (Pick A–F)</option>
+                <option value="hmc_video">Separate HMC Face Video (MediaPipe)</option>
+                <option value="hmc_hybrid">Separate HMC + Audio Lip-Sync (Best)</option>
+                <option value="audio_only">Audio-Only Lip-Sync (wav2arkit)</option>
+                <option value="arkit_csv">Import External ARKit 52 CSV</option>
+              </select>
+            </div>
+
+            <!-- Specific body cam picker -->
+            <div class="row" id="facePickCamRow" style="display:none;">
+              <div class="row-label"><span>Use Body Camera</span></div>
+              <select id="selFaceBodyCam" class="w-sm">
+                <option value="A">Cam A</option>
+                <option value="B">Cam B</option>
+                <option value="C">Cam C</option>
+                <option value="D">Cam D</option>
+                <option value="E">Cam E</option>
+                <option value="F">Cam F</option>
+              </select>
+            </div>
+
+            <!-- Dedicated HMC Face Video selector + Sync Slide -->
+            <div id="faceHmcSection" style="display:none; flex-direction:column; gap:7px; margin-top:4px;">
+              <div style="display:flex; gap:5px;">
+                <input type="text" id="inHmcVideoPath" class="w-full" placeholder="Android HMC close-up face video..." />
+                <button class="btn btn-sm" id="btnPickHmcVideo">Browse…</button>
+              </div>
+              <div class="row">
+                <div class="row-label"><span>HMC Sync Slide</span><small id="lblHmcSyncMeta">Frames vs Cam A</small></div>
+                <div class="sync-stepper">
+                  <button class="icon-btn btn-xs" id="btnHmcSlideMinus">-1</button>
+                  <input type="number" id="inHmcSyncOffset" class="w-xs" value="0" />
+                  <button class="icon-btn btn-xs" id="btnHmcSlidePlus">+1</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Hybrid / Audio Lip-Sync Controls -->
+            <div id="faceHybridSection" style="display:none; flex-direction:column; gap:7px; margin-top:4px; padding-top:6px; border-top:1px solid var(--border);">
+              <div class="row">
+                <div class="row-label"><span>Dialogue Audio</span></div>
+                <select id="selFaceAudioSrc" style="width:170px;">
+                  <option value="auto">Auto (from HMC / Cam A)</option>
+                  <option value="external">Separate Lav/Boom WAV…</option>
+                </select>
+              </div>
+              <div id="faceExtAudioRow" style="display:none; gap:5px;">
+                <input type="text" id="inExtAudioPath" class="w-full" placeholder="Clean .wav / .m4a dialogue audio..." />
+                <button class="btn btn-sm" id="btnPickExtAudio">Browse…</button>
+              </div>
+              <div class="slider-row">
+                <div class="slider-top"><span>Audio Lip-Sync Mix (Speech)</span><span class="slider-val" id="lblAudioMix">75%</span></div>
+                <input type="range" id="rngAudioMix" min="0" max="1" step="0.05" value="0.75" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-top"><span>Speech Gate (VAD Sensitivity)</span><span class="slider-val" id="lblVadThr">0.15</span></div>
+                <input type="range" id="rngVadThr" min="0.05" max="0.50" step="0.02" value="0.15" />
+              </div>
+              <div class="row">
+                <div class="row-label"><span>Lip Timing Trim (ms)</span><small>Shift audio vs video</small></div>
+                <input type="number" id="inAudioOffsetMs" class="w-sm" value="0" min="-500" max="500" step="10" />
+              </div>
+              <button class="btn btn-sm" id="btnInstantReblend" style="display:none;">⚡ Instant Re-Blend Face (&lt;0.2s)</button>
+            </div>
+
+            <!-- External ARKit 52 CSV importer -->
+            <div id="faceCsvSection" style="display:none; flex-direction:column; gap:6px; margin-top:4px;">
+              <div style="display:flex; gap:5px;">
+                <input type="text" id="inArkitCsvPath" class="w-full" placeholder="Live Link Face / MetaHuman .csv..." />
+                <button class="btn btn-sm" id="btnPickArkitCsv">Browse…</button>
+              </div>
+              <div class="info-strip">Imports any 52-column ARKit CSV directly into this take's face track &amp; Blender Bridge.</div>
+            </div>
+          </div>
+
+          <button class="btn btn-primary" id="btnSaveMultiCamTake" style="padding:10px;">✓ Save &amp; Activate Camera Setup</button>
+        </div>
+
+        <!-- VIEW 1: ANALYZE & CAPTURE -->
+        <div class="panel-view active" id="panel-capture">
+          <div class="info-strip" id="activeRoutingStrip">Active Routing: Single Camera · Face Off</div>
+
+          <div class="card">
+            <div class="card-title"><span>1. Fast Subject Analyze</span><span>YOLO11 Preview</span></div>
+            <div class="row">
+              <div class="row-label"><span>Sample Step</span><small>Check every Nth frame</small></div>
+              <input type="number" id="inPreviewStep" class="w-sm" min="1" max="60" value="10" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Include Face Check</span><small>Verify MediaPipe face crop too</small></div>
+              <label class="switch"><input type="checkbox" id="chkPreviewFace" /><span class="switch-track"></span></label>
+            </div>
+            <button class="btn" id="btnRunAnalyze">▶ Run Fast Analyze Preview</button>
+            <div class="info-strip" id="analyzeResultStrip">Run Analyze to verify your performer is cleanly detected across the clip before full GPU capture.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>2. Capture Targets</span><span>Local Offline</span></div>
+            <div class="row">
+              <div class="row-label"><span>Body + Hands</span><small>SAM 3D Body on CUDA GPU</small></div>
+              <label class="switch"><input type="checkbox" id="chkCapBody" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Face ARKit 52</span><small id="lblQuickFaceMode">Default cam (configure in Cameras tab)</small></div>
+              <label class="switch"><input type="checkbox" id="chkCapFace" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Refine Hand Tracking</span><small>2× slower · close-up finger pass</small></div>
+              <label class="switch"><input type="checkbox" id="chkRefineHands" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Render 2D Overlay MP4</span><small>Single or Multiview A–F + Face</small></div>
+              <label class="switch"><input type="checkbox" id="chkMakeOverlay" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Multi-Person Mode</span><small>Track every actor in frame</small></div>
+              <label class="switch"><input type="checkbox" id="chkMultiPerson" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row" id="forceRecapRow" style="display:none;">
+              <div class="row-label"><span>Force Re-Capture All Cams</span><small>Ignore cached per-cam NPZ files</small></div>
+              <label class="switch"><input type="checkbox" id="chkForceRecap" /><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>3. GPU &amp; Speed</span><span>RTX Acceleration</span></div>
+            <div class="row">
+              <div class="row-label"><span>Compute Backend</span></div>
+              <select id="selBackend">
+                <option value="GPU" selected>NVIDIA CUDA (Fastest)</option>
+                <option value="AUTO">Automatic</option>
+                <option value="CPU">CPU Only (Slow)</option>
+              </select>
+            </div>
+            <div class="slider-row">
+              <div class="slider-top">
+                <span>Capture Skip (Frame Subsample)</span>
+                <span class="slider-val" id="lblCaptureSkip">0 (Every frame)</span>
+              </div>
+              <input type="range" id="rngCaptureSkip" min="0" max="5" step="1" value="0" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Camera FOV Mode</span></div>
+              <select id="selFovMode">
+                <option value="FIRST" selected>First Frame (Fast)</option>
+                <option value="EVERY">Every Frame (Zooming)</option>
+                <option value="MANUAL">Manual Focal (mm)</option>
+              </select>
+            </div>
+            <div class="row" id="focalRow" style="display:none;">
+              <div class="row-label"><span>Focal Length (35mm eq.)</span></div>
+              <input type="number" id="inFocalMm" class="w-sm" min="12" max="200" step="1" value="35" />
+            </div>
+            <div class="info-strip" id="gpuEstimateStrip">Load a video to estimate CUDA capture time.</div>
+          </div>
+
+          <button class="btn btn-primary" id="btnRunFull" style="padding:11px;">● Capture + Build BVH (Full Pipeline)</button>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm" id="btnRunCapOnly" style="flex:1;">Capture NPZ Only</button>
+            <button class="btn btn-sm" id="btnAddToQueue" style="flex:1;" title="Queue this take for overnight batch rendering">+ Add to Queue</button>
+          </div>
+        </div>
+
+        <!-- VIEW 2: BVH POST-PROCESS -->
+        <div class="panel-view" id="panel-post">
+          <div class="card">
+            <div class="card-title"><span>Quick Cleanup Presets</span><span>1-Click Tune</span></div>
+            <div class="preset-grid" id="cleanupPresets">
+              <button class="preset-btn active" data-preset="balanced">Balanced<small>Default general mocap</small></button>
+              <button class="preset-btn" data-preset="dance">Fast Dance<small>Snappy motion · lighter smooth</small></button>
+              <button class="preset-btn" data-preset="cinematic">Cinematic<small>Silky smooth · strong pin</small></button>
+              <button class="preset-btn" data-preset="acrobatics">Jump / Action<small>No foot lock · body ground</small></button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Skeleton &amp; Export</span><span>Non-Destructive</span></div>
+            <div class="row">
+              <div class="row-label"><span>Export Mode</span></div>
+              <select id="selBvhMode">
+                <option value="body" selected>Body + Hands</option>
+                <option value="both">Body + Hands + Face Bones</option>
+                <option value="face">Face Bones Only</option>
+                <option value="hands">Hands Only</option>
+                <option value="root">Root Motion Only</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Rest Pose</span></div>
+              <select id="selRestPose">
+                <option value="tpose" selected>T-Pose (Best for Retarget)</option>
+                <option value="frame0">Frame 0</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Include Finger Bones</span></div>
+              <label class="switch"><input type="checkbox" id="chkBvhHands" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Root Locomotion (XZ)</span></div>
+              <label class="switch"><input type="checkbox" id="chkBvhRoot" checked /><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Foot Locking &amp; Floor Contact</span><span>Anti-Footskate</span></div>
+            <div class="row">
+              <div class="row-label"><span>Foot Locking</span><small>Detect planted feet on floor</small></div>
+              <label class="switch"><input type="checkbox" id="chkFootLock" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Foot Pinning</span><small>Lock XZ sliding while planted</small></div>
+              <label class="switch"><input type="checkbox" id="chkFootPin" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="slider-row">
+              <div class="slider-top">
+                <span>Foot Contact Sensitivity</span>
+                <span class="slider-val" id="lblFootSens">0.50</span>
+              </div>
+              <input type="range" id="rngFootSens" min="0.10" max="1.00" step="0.05" value="0.50" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Body Grounding</span><small>Prevent knees/hips dipping below floor</small></div>
+              <label class="switch"><input type="checkbox" id="chkBodyGround" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Feet Define Floor</span></div>
+              <label class="switch"><input type="checkbox" id="chkFeetFloor" /><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Temporal Smoothing (Seconds)</span></div>
+            <div class="row">
+              <div class="row-label"><span>Enable Smoothing</span></div>
+              <label class="switch"><input type="checkbox" id="chkSmoothOn" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Body Rotations</span><span class="slider-val" id="lblSmoothBody">0.23s</span></div>
+              <input type="range" id="rngSmoothBody" min="0" max="0.60" step="0.01" value="0.23" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Root XZ Motion</span><span class="slider-val" id="lblSmoothRoot">0.27s</span></div>
+              <input type="range" id="rngSmoothRoot" min="0" max="0.60" step="0.01" value="0.27" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Vertical (Jump/Squat)</span><span class="slider-val" id="lblSmoothVert">0.08s</span></div>
+              <input type="range" id="rngSmoothVert" min="0" max="0.30" step="0.01" value="0.08" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Head &amp; Neck</span><span class="slider-val" id="lblSmoothHead">0.23s</span></div>
+              <input type="range" id="rngSmoothHead" min="0" max="0.60" step="0.01" value="0.23" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Clean Tracking Glitches</span></div>
+              <label class="switch"><input type="checkbox" id="chkCleanTrack" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Hold Cropped Limbs</span></div>
+              <label class="switch"><input type="checkbox" id="chkHoldCropped" /><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Hands &amp; Face Boost</span></div>
+            <div class="row">
+              <div class="row-label"><span>Rebuild Finger Motion</span><small>Multi-cam 2D keypoint hand solver</small></div>
+              <label class="switch"><input type="checkbox" id="chkHandSolver" /><span class="switch-track"></span></label>
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Finger Curl Boost</span><span class="slider-val" id="lblFingerBoost">1.0×</span></div>
+              <input type="range" id="rngFingerBoost" min="1.0" max="4.0" step="0.1" value="1.0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-top"><span>Face Expression Boost</span><span class="slider-val" id="lblFaceBoost">1.0×</span></div>
+              <input type="range" id="rngFaceBoost" min="0.5" max="2.5" step="0.1" value="1.0" />
+            </div>
+          </div>
+
+          <button class="btn btn-success" id="btnRebuildBvh" style="padding:11px;">⚙ Generate / Rebuild BVH &amp; Refresh 3D</button>
+        </div>
+
+        <!-- VIEW 3: OVERNIGHT FILM BATCH QUEUE -->
+        <div class="panel-view" id="panel-queue">
+          <div class="card">
+            <div class="card-title"><span>Overnight Studio Queue</span><span id="queueEstLabel">0 min</span></div>
+            <div class="info-strip" id="queueStatusStrip">Queue multiple Single or Multi-Cam shots and run unattended — Windows idle sleep is prevented automatically.</div>
+            <div style="display:flex; gap:6px; margin-top:4px;">
+              <button class="btn btn-primary btn-sm" id="btnQueueStart" style="flex:1;">▶ Start Queue</button>
+              <button class="btn btn-danger btn-sm" id="btnQueueStop" disabled>■ Stop</button>
+              <button class="btn btn-sm" id="btnQueueClear">Clear Done</button>
+            </div>
+          </div>
+          <div class="queue-list" id="queueList">
+            <div class="info-strip">Queue is empty. Load a take and click <strong>+ Add to Queue</strong> in the Capture tab.</div>
+          </div>
+        </div>
+
+        <!-- VIEW 4: BLENDER BRIDGE -->
+        <div class="panel-view" id="panel-bridge">
+          <div class="card">
+            <div class="card-title"><span>Live Blender Connection</span><span>127.0.0.1</span></div>
+            <div class="row">
+              <div class="row-label"><span>Bridge Port</span></div>
+              <div style="display:flex; gap:6px;">
+                <input type="number" id="inBridgePort" class="w-sm" value="19876" min="1024" max="65535" />
+                <button class="btn btn-sm" id="btnRefreshBridge">↻</button>
+                <button class="btn btn-sm" id="btnLaunchBlender">Launch Blender</button>
+              </div>
+            </div>
+            <div class="info-strip" id="bridgeStatusBox">Checking live connection to Blender 5.2...</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Take Payload Ready</span><span id="payloadTakeName">—</span></div>
+            <div class="payload-grid">
+              <div class="payload-chip" id="chipBvh"><span>BVH Rig</span><span class="chip-state">—</span></div>
+              <div class="payload-chip" id="chipCam"><span>Camera JSON</span><span class="chip-state">—</span></div>
+              <div class="payload-chip" id="chipFace"><span>Face ARKit</span><span class="chip-state">—</span></div>
+              <div class="payload-chip" id="chipOvl"><span>2D Overlay</span><span class="chip-state">—</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Import Target Settings</span><span>Blender 5.2</span></div>
+            <div class="row">
+              <div class="row-label"><span>Import BVH Armature</span><small>Uses BlendCap bone shaping + tags</small></div>
+              <label class="switch"><input type="checkbox" id="chkBrBvh" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Armature Name</span></div>
+              <input type="text" id="inBrName" placeholder="Auto from take stem" style="width:190px;" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Set Retarget Source Rig</span><small>Auto-fills BlendCap Retargeting panel</small></div>
+              <label class="switch"><input type="checkbox" id="chkBrRetarget" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Target Character Rig</span><small>Optional Retarget Target</small></div>
+              <select id="selBrTargetRig" style="width:185px;">
+                <option value="">(Keep Current)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Import Studio Camera(s)</span><small>Calibrated lens &amp; room pose</small></div>
+              <label class="switch"><input type="checkbox" id="chkBrCam" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row" id="brCamViewRow">
+              <div class="row-label"><span>Camera View</span><small>Pick one or all calibrated cams</small></div>
+              <select id="selBrCamView" style="width:185px;">
+                <option value="a">Camera A (Primary)</option>
+                <option value="all">All Studio Cameras (Collection)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Show Video in Camera</span></div>
+              <label class="switch"><input type="checkbox" id="chkBrCamBg" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Load 2D Overlay Plane</span></div>
+              <label class="switch"><input type="checkbox" id="chkBrOvl" /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Sync Scene FPS</span></div>
+              <label class="switch"><input type="checkbox" id="chkBrSyncFps" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Apply ARKit Face Keys</span><small>52 blendshapes via 5.2 channelbag</small></div>
+              <label class="switch"><input type="checkbox" id="chkBrFace" /><span class="switch-track"></span></label>
+            </div>
+            <select id="selBrMesh" class="w-full">
+              <option value="">(Active Mesh in Blender)</option>
+            </select>
+          </div>
+
+          <button class="btn btn-bridge" id="btnPushBlender">🚀 Send Mocap Data to Blender</button>
+          <div class="info-strip" id="bridgePushResult" style="display:none;"></div>
+        </div>
+
+        <!-- VIEW 5: TAKES LIBRARY -->
+        <div class="panel-view" id="panel-takes">
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-primary btn-sm" id="btnTakesNew" style="flex:1;">+ Video</button>
+            <button class="btn btn-sm" id="btnTakesNewMulti">+ Multi-Cam</button>
+            <button class="btn btn-sm" id="btnTakesImportCache">Cache…</button>
+            <button class="btn btn-sm" id="btnTakesRefresh">↻</button>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <input type="text" id="inPasteVideoPath" class="w-full" placeholder="Paste full video path &amp; press Enter..." />
+          </div>
+          <input type="text" id="inTakesSearch" class="w-full" placeholder="Filter saved takes..." />
+          <div class="takes-list" id="takesList"></div>
+        </div>
+
+        <!-- VIEW 6: LIVE CONSOLE -->
+        <div class="panel-view" id="panel-console">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:11.5px; color:var(--text-dim);">Live Nova Cap Pipeline Output</span>
+            <button class="btn btn-sm" id="btnClearLog">Clear</button>
+          </div>
+          <div class="console-box" id="consoleBox">Nova Cap v3.0 initialized. Ready on CUDA GPU.</div>
+        </div>
+
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div class="toast-host" id="toastHost"></div>
+
+<div class="modal-backdrop" id="shortcutsModal">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3>Nova Cap Shortcuts</h3>
+      <button class="icon-btn" id="btnCloseShortcuts">✕</button>
+    </div>
+    <div class="kbd-list">
+      <div class="kbd-row"><span>Play / Pause Playback</span><kbd>Space</kbd></div>
+      <div class="kbd-row"><span>Step 1 Frame Back / Forward</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+      <div class="kbd-row"><span>Jump 10 Frames Back / Forward</span><span><kbd>Shift</kbd> + <kbd>←</kbd> / <kbd>→</kbd></span></div>
+      <div class="kbd-row"><span>Set Trim In / Out Point</span><span><kbd>I</kbd> / <kbd>O</kbd></span></div>
+      <div class="kbd-row"><span>Switch Split / Video / 3D Layout</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span></div>
+      <div class="kbd-row"><span>Reset 3D Stage Camera</span><kbd>R</kbd></div>
+      <div class="kbd-row"><span>Orbit / Pan / Zoom 3D Stage</span><span><kbd>L-Drag</kbd> / <kbd>R-Drag</kbd> / <kbd>Wheel</kbd></span></div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/viewport3d.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

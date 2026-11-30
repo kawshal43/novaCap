@@ -1,0 +1,18 @@
+# Nova Cap / BlendCap — keep heavy runtimes, model checkpoints, and private studio footage out of git
+installer/
+_offline_stash/
+venv/
+.tools/
+checkpoints/
+studio_takes/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+blendcap.zip
+install_marker.json
+install.log
+*.blend1
+.DS_Store
+Thumbs.db
+.obsidian/

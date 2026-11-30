@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "blendcap_bridge"
+version = "1.2.0"
+name = "Nova Cap Bridge"
+tagline = "Localhost bridge for Nova Cap multi-cam GPU mocap studio"
+maintainer = "Nova Cap Studio Local"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = [
+  "Animation",
+  "Rigging",
+  "Pipeline",
+]
+
+[permissions]
+network = "Localhost HTTP server (127.0.0.1) for Nova Cap"
+files = "Import BVH, camera sidecars, overlays, and face NPZ"
