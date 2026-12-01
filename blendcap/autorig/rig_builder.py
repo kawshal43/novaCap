@@ -438,11 +438,24 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
 
     # Stamp metadata so Nova Cap knows this is a native 1:1 Nova Cap Auto-Rig!
     arm_obj["novacap_autorig"] = True
-    arm_obj["novacap_autorig_version"] = "1.0"
+    arm_obj["novacap_autorig_version"] = "1.1"
     props.generated_rig = arm_obj
 
+    # Generate dynamic Hair bone chains (Ponytail / Pigtails / Long Hair / Bangs / Custom) if enabled!
+    hair_note = ""
+    if getattr(props, "include_hair_rig", True):
+        from .hair_rig import (
+            generate_hair_bones_on_armature,
+            get_assigned_hair_objects,
+            get_custom_hair_guides,
+        )
+        if get_assigned_hair_objects(props) or get_custom_hair_guides():
+            ok_h, _, h_bones = generate_hair_bones_on_armature(context, arm_obj)
+            if ok_h and h_bones:
+                hair_note = f" incl. {len(h_bones)} Hair bones"
+
     n_bones = len(arm_data.bones)
-    msg = f"Generated '{arm_obj.name}' ({n_bones} native Nova Cap bones). Tweak in Edit Mode or click Bind & Auto-Weight."
+    msg = f"Generated '{arm_obj.name}' ({n_bones} native Nova Cap bones{hair_note}). Tweak in Edit Mode or click Bind & Auto-Weight."
     props.status_message = msg
     return True, msg, arm_obj
 

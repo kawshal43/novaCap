@@ -433,10 +433,15 @@ def auto_detect_character_meshes(context) -> Dict[str, str]:
     tongue_objs = [o for o in candidates if o != body and "tongue" in o.name.lower()]
     props.tongue_mesh = tongue_objs[0] if tongue_objs else None
 
+    # 5. Hair meshes & Blender Curves hair objects
+    from .hair_rig import auto_detect_hair_objects
+    hair_objs = auto_detect_hair_objects(context)
+
     summary = (
         f"Body={body.name} | Eyes={props.eye_mode}"
         f" | Teeth={props.teeth_mode}"
         f" | Tongue={props.tongue_mesh.name if props.tongue_mesh else 'None'}"
+        f" | Hair={len(hair_objs)}"
     )
     props.status_message = summary
     return {"summary": summary}

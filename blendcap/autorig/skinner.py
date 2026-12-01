@@ -467,12 +467,11 @@ def _skin_body_mesh(
             if b_min.x < -0.10 and b_max.x > 0.10:
                 m.show_render = False
 
-    # Temporarily disable deform on Root, Eyes, Teeth, and Tongue bones so body skin never sticks to them!
+    # Temporarily disable deform on Root, Eyes, Teeth, Tongue, and Hair_* bones so body skin never sticks to them!
     saved_deform: Dict[str, bool] = {}
-    for bname in NON_BODY_SKIN_BONES:
-        b = arm_obj.data.bones.get(bname)
-        if b is not None:
-            saved_deform[bname] = b.use_deform
+    for b in arm_obj.data.bones:
+        if b.name in NON_BODY_SKIN_BONES or b.name.startswith("Hair_"):
+            saved_deform[b.name] = b.use_deform
             b.use_deform = False
 
     active_deform_bones = [b.name for b in arm_obj.data.bones if b.use_deform]
@@ -774,8 +773,11 @@ def _skin_extra_meshes(
     body_obj: bpy.types.Object,
     arm_obj: bpy.types.Object,
 ) -> List[str]:
-    """Auto-bind remaining visible character meshes (hair, clothes, brows, tearline, eye occlusion)."""
+    """Auto-bind remaining visible character meshes (clothes, brows, tearline, eye occlusion, unassigned hair)."""
+    from .hair_rig import HAIR_KEYWORDS, get_assigned_hair_objects, skin_hair_object
+
     handled = {body_obj, props.tongue_mesh}
+    handled.update(get_assigned_hair_objects(props))
     if props.eye_mode == "COMBINED":
         handled.add(props.eye_combined_mesh)
     elif props.eye_mode == "SEPARATE":
@@ -806,9 +808,9 @@ def _skin_extra_meshes(
             continue
 
         nl = obj.name.lower()
-        is_hair = any(k in nl for k in _HAIR_KEYWORDS)
+        is_hair = any(k in nl for k in HAIR_KEYWORDS)
         if is_hair:
-            _skin_hair_mesh(obj, arm_obj, clean_old=props.clean_old_armatures)
+            skin_hair_object(obj, arm_obj, clean_old=props.clean_old_armatures)
             bound_names.append(f"{obj.name}(hair)")
         else:
             _transfer_body_weights_kdtree(body_obj, obj, arm_obj, clean_old=props.clean_old_armatures)
@@ -876,12 +878,16 @@ def bind_character_to_novacap_rig(context) -> Tuple[bool, str]:
     # 4. Tongue (Smooth 3-bone chain)
     tongue_info = _skin_tongue(props, arm_obj)
 
-    # 5. Extra Meshes (Clothes / Hair / Brows / TearLine / EyeOcclusion)
+    # 5. Hair Meshes & Curves (100% Rigid Scalp Lock + Dynamic Hair Chains!)
+    from .hair_rig import skin_all_hair_objects
+    hair_info = skin_all_hair_objects(context, arm_obj)
+
+    # 6. Extra Meshes (Clothes / Brows / TearLine / EyeOcclusion)
     extras: List[str] = []
     if props.bind_extra_meshes:
         extras = _skin_extra_meshes(context, props, body_obj, arm_obj)
 
-    # 6. Auto-link to Nova Cap Retargeter (1:1 Native Map!)
+    # 7. Auto-link to Nova Cap Retargeter (1:1 Native Map!)
     if props.auto_link_retarget:
         link_rig_to_novacap_retarget(context, arm_obj)
 
@@ -892,7 +898,7 @@ def bind_character_to_novacap_rig(context) -> Tuple[bool, str]:
 
     summary = (
         f"Bound '{body_obj.name}' ({body_stats['total']}v, {body_stats['repaired']} fallback) | "
-        f"Eyes: {eye_info} | Teeth: {teeth_info} | Tongue: {tongue_info} | Extras: {len(extras)}"
+        f"Eyes: {eye_info} | Teeth: {teeth_info} | Tongue: {tongue_info} | Hair: {hair_info} | Extras: {len(extras)}"
     )
     props.status_message = summary
     return True, summary
