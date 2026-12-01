@@ -1,8 +1,8 @@
-"""BlendCap Studio Bridge — Localhost HTTP bridge for Blender 4.2+ / 5.2.
+"""Nova Cap Bridge — Localhost HTTP bridge for Blender 4.2+ / 5.2.
 
-Receives mocap takes (BVH armature, matched capture camera, 2D overlay plane,
-and ARKit 52 face shape keys) from the external BlendCap Studio Windows app
-over 127.0.0.1 and integrates directly with the BlendCap extension when present.
+Receives mocap takes (BVH armature, calibrated multi-camera rig A–F, 2D overlay plane,
+and ARKit 52 face shape keys) from the external Nova Cap Windows studio app
+over 127.0.0.1 and integrates directly with the Nova Cap Blender extension when present.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
@@ -20,7 +20,7 @@ import time
 import bpy
 from mathutils import Matrix, Vector
 
-BRIDGE_VERSION = "1.2.0"
+BRIDGE_VERSION = "1.2.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 19876
 DEFAULT_STUDIO_ROOT = r"E:\2026\BlendCap-main\BlendCap-main"
@@ -69,7 +69,7 @@ def _get_prefs():
 def _find_blendcap_pkg() -> str | None:
     try:
         for key in bpy.context.preferences.addons.keys():
-            if key == "blendcap" or key.endswith(".blendcap"):
+            if key in ("novacap", "blendcap") or key.endswith(".novacap") or key.endswith(".blendcap"):
                 return key
     except Exception:
         pass
@@ -580,7 +580,7 @@ def start_server(port: int | None = None) -> bool:
         srv = _BridgeHTTPServer((DEFAULT_HOST, p), _BridgeHandler)
     except Exception as exc:
         _SERVER_ERROR = str(exc)
-        print(f"[BlendCap Bridge] Failed to bind {DEFAULT_HOST}:{p}: {exc}")
+        print(f"[Nova Cap Bridge] Failed to bind {DEFAULT_HOST}:{p}: {exc}")
         return False
 
     _SERVER = srv
@@ -590,12 +590,12 @@ def start_server(port: int | None = None) -> bool:
         target=srv.serve_forever,
         kwargs={"poll_interval": 0.25},
         daemon=True,
-        name="BlendCapBridgeHTTP",
+        name="NovaCapBridgeHTTP",
     )
     _SERVER_THREAD.start()
     if not bpy.app.timers.is_registered(_drain_jobs):
         bpy.app.timers.register(_drain_jobs, first_interval=0.05, persistent=True)
-    print(f"[BlendCap Bridge] Listening on http://{DEFAULT_HOST}:{p}")
+    print(f"[Nova Cap Bridge] Listening on http://{DEFAULT_HOST}:{p}")
     _tag_redraw()
     return True
 
@@ -616,14 +616,14 @@ def stop_server():
             bpy.app.timers.unregister(_drain_jobs)
         except Exception:
             pass
-    print("[BlendCap Bridge] Server stopped.")
+    print("[Nova Cap Bridge] Server stopped.")
     _tag_redraw()
 
 
 # ---------------------------------------------------------------------------
 # Preferences, Operators & 3D Viewport UI Panel
 # ---------------------------------------------------------------------------
-class BLENDCAP_BRIDGE_Preferences(bpy.types.AddonPreferences):
+class NOVACAP_BRIDGE_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
     port: bpy.props.IntProperty(  # type: ignore
@@ -631,17 +631,17 @@ class BLENDCAP_BRIDGE_Preferences(bpy.types.AddonPreferences):
         default=DEFAULT_PORT,
         min=1024,
         max=65535,
-        description="Localhost TCP port (127.0.0.1) for External BlendCap Studio",
+        description="Localhost TCP port (127.0.0.1) for Nova Cap Studio",
     )
     auto_start: bpy.props.BoolProperty(  # type: ignore
         name="Auto-start Bridge when Blender opens",
         default=True,
     )
     studio_root: bpy.props.StringProperty(  # type: ignore
-        name="BlendCap Studio Folder",
+        name="Nova Cap Studio Folder",
         subtype="DIR_PATH",
         default=DEFAULT_STUDIO_ROOT,
-        description="Folder containing Launch_BlendCap_Studio.bat",
+        description="Folder containing Launch_Nova_Cap.bat",
     )
 
     def draw(self, context):
@@ -652,32 +652,32 @@ class BLENDCAP_BRIDGE_Preferences(bpy.types.AddonPreferences):
         row = layout.row(align=True)
         if _SERVER is not None:
             row.label(text=f"Status: Listening on {DEFAULT_HOST}:{_SERVER_PORT}", icon="CHECKMARK")
-            row.operator("blendcap_bridge.toggle_server", text="Stop Bridge", icon="PAUSE")
+            row.operator("novacap_bridge.toggle_server", text="Stop Bridge", icon="PAUSE")
         else:
             row.label(text="Status: Stopped", icon="ERROR")
-            row.operator("blendcap_bridge.toggle_server", text="Start Bridge", icon="PLAY")
+            row.operator("novacap_bridge.toggle_server", text="Start Bridge", icon="PLAY")
 
 
-class BLENDCAP_BRIDGE_OT_toggle_server(bpy.types.Operator):
-    bl_idname = "blendcap_bridge.toggle_server"
-    bl_label = "Toggle BlendCap Studio Bridge"
-    bl_description = "Start or stop the localhost bridge server for External BlendCap Studio"
+class NOVACAP_BRIDGE_OT_toggle_server(bpy.types.Operator):
+    bl_idname = "novacap_bridge.toggle_server"
+    bl_label = "Toggle Nova Cap Bridge"
+    bl_description = "Start or stop the localhost bridge server for Nova Cap Studio"
 
     def execute(self, context):
         if _SERVER is not None:
             stop_server()
-            self.report({"INFO"}, "BlendCap Studio Bridge stopped.")
+            self.report({"INFO"}, "Nova Cap Bridge stopped.")
         else:
             if start_server():
-                self.report({"INFO"}, f"BlendCap Studio Bridge listening on {DEFAULT_HOST}:{_SERVER_PORT}")
+                self.report({"INFO"}, f"Nova Cap Bridge listening on {DEFAULT_HOST}:{_SERVER_PORT}")
             else:
                 self.report({"ERROR"}, f"Could not start bridge: {_SERVER_ERROR}")
                 return {"CANCELLED"}
         return {"FINISHED"}
 
 
-class BLENDCAP_BRIDGE_OT_launch_studio(bpy.types.Operator):
-    bl_idname = "blendcap_bridge.launch_studio"
+class NOVACAP_BRIDGE_OT_launch_studio(bpy.types.Operator):
+    bl_idname = "novacap_bridge.launch_studio"
     bl_label = "Launch Nova Cap"
     bl_description = "Open the standalone Windows Nova Cap studio app for multi-cam GPU mocap"
 
@@ -701,10 +701,10 @@ class BLENDCAP_BRIDGE_OT_launch_studio(bpy.types.Operator):
         return {"CANCELLED"}
 
 
-class BLENDCAP_BRIDGE_OT_import_manifest(bpy.types.Operator):
-    bl_idname = "blendcap_bridge.import_manifest"
+class NOVACAP_BRIDGE_OT_import_manifest(bpy.types.Operator):
+    bl_idname = "novacap_bridge.import_manifest"
     bl_label = "Import Take JSON"
-    bl_description = "Manually import a BlendCap Studio take.json file"
+    bl_description = "Manually import a Nova Cap take.json file"
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")  # type: ignore
     filter_glob: bpy.props.StringProperty(default="*.json", options={"HIDDEN"})  # type: ignore
@@ -749,12 +749,12 @@ class BLENDCAP_BRIDGE_OT_import_manifest(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class VIEW3D_PT_blendcap_studio_bridge(bpy.types.Panel):
+class VIEW3D_PT_novacap_bridge(bpy.types.Panel):
     bl_label = "Nova Cap Bridge"
-    bl_idname = "VIEW3D_PT_blendcap_studio_bridge"
+    bl_idname = "VIEW3D_PT_novacap_bridge"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "BlendCap"
+    bl_category = "Nova Cap"
     bl_order = 0
 
     def draw(self, context):
@@ -763,17 +763,17 @@ class VIEW3D_PT_blendcap_studio_bridge(bpy.types.Panel):
         row = box.row(align=True)
         if _SERVER is not None:
             row.label(text=f"Listening: {DEFAULT_HOST}:{_SERVER_PORT}", icon="RADIOBUT_ON")
-            row.operator("blendcap_bridge.toggle_server", text="", icon="PAUSE")
+            row.operator("novacap_bridge.toggle_server", text="", icon="PAUSE")
         else:
             row.label(text="Bridge Stopped", icon="RADIOBUT_OFF")
-            row.operator("blendcap_bridge.toggle_server", text="Start", icon="PLAY")
+            row.operator("novacap_bridge.toggle_server", text="Start", icon="PLAY")
             if _SERVER_ERROR:
                 box.label(text=_SERVER_ERROR[:48], icon="ERROR")
 
         col = layout.column(align=True)
         col.scale_y = 1.2
-        col.operator("blendcap_bridge.launch_studio", text="Launch Nova Cap", icon="WINDOW")
-        col.operator("blendcap_bridge.import_manifest", text="Import Take JSON…", icon="IMPORT")
+        col.operator("novacap_bridge.launch_studio", text="Launch Nova Cap", icon="WINDOW")
+        col.operator("novacap_bridge.import_manifest", text="Import Take JSON…", icon="IMPORT")
 
         if _LAST_IMPORT:
             info = layout.box()
@@ -787,11 +787,11 @@ class VIEW3D_PT_blendcap_studio_bridge(bpy.types.Panel):
 
 
 _CLASSES = (
-    BLENDCAP_BRIDGE_Preferences,
-    BLENDCAP_BRIDGE_OT_toggle_server,
-    BLENDCAP_BRIDGE_OT_launch_studio,
-    BLENDCAP_BRIDGE_OT_import_manifest,
-    VIEW3D_PT_blendcap_studio_bridge,
+    NOVACAP_BRIDGE_Preferences,
+    NOVACAP_BRIDGE_OT_toggle_server,
+    NOVACAP_BRIDGE_OT_launch_studio,
+    NOVACAP_BRIDGE_OT_import_manifest,
+    VIEW3D_PT_novacap_bridge,
 )
 
 

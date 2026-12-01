@@ -9,7 +9,8 @@ Runs fully offline on your local GPU: video in, clean BVH animation + ARKit 52 f
 ## Features
 
 - **Zero-VRAM External Studio UI** (`Launch_Nova_Cap.bat`): Desktop web studio (`http://127.0.0.1:8765`) with split 2D Video / Live Sync Grid / Interactive 3D Stage, live MHR-70 2D HUD, ARKit 52 face meters, Pro Trim Timeline with YOLO detection heatmap, and one-click Cleanup Presets.
-- **1–6 Synchronized Body Cameras (`A–F`)**: Single-camera or multi-camera capture with anisotropic 3D fusion, per-camera safety toggles, saved Studio Rig Presets, smart per-camera GPU cache reuse, and automatic PyAV **VFR → CFR conforming** for variable-frame-rate phone footage.
+- **1–6 Synchronized Body Cameras (`A–F`)**: Single-camera or multi-camera capture with anisotropic 3D fusion, per-camera safety toggles, saved Studio Rig Presets, smart per-camera GPU cache reuse, and automatic PyAV **`h264_nvenc` VFR → CFR conforming** for variable-frame-rate phone footage.
+- **RTX GPU Acceleration Engine**: CUDA-Graphed DINOv3 backbone + extended `MHRHead` CUDA Graphs, TF32 Tensor Cores, multi-frame GPU batching (with automatic VRAM OOM fallback), async video prefetch, **Single-Load Multi-Cam Worker** (loads weights once for Cams `A–F`), CUDA `wav2arkit` lip-sync, and selectable **Speed Presets** (`Quality 512px` lossless default · `Fast 384px` · `Turbo 320px`).
 - **User-Selectable Face Capture Pipeline**:
   - **Hybrid HMC + Audio (`wav2arkit`)**: Dedicated Android Head-Mounted Camera (MediaPipe upper/full face) fused with speech-gated `wav2arkit` ONNX lip-sync (`< 0.2s` instant live re-blend without re-running video inference).
   - **Dedicated HMC Video**, **Default Body Cams**, **Specific Body Cam (`A–F`)**, **Audio-Only Lip-Sync**, **External ARKit 52 CSV Import** (Live Link Face / MetaHuman Animator), or **Off**.
@@ -17,7 +18,7 @@ Runs fully offline on your local GPU: video in, clean BVH animation + ARKit 52 f
 - **Multi-Person & Full Finger Tracking**: Track multiple performers across cameras, with full finger pose capture and dedicated hand-rebuild controls.
 - **Built-in Post-Processing & Rig Retargeting**: Foot grounding/locking, depth-noise filtering, smoothing, tracking-failure repair, and FK/IK retargeting onto Rigify, Auto-Rig Pro, CloudRig, Mixamo, or custom rigs.
 - **Overnight Film Batch Queue**: Unattended sequential multi-take processing with Windows idle-sleep prevention.
-- **Live Blender 5.2 Bridge v1.2** (`bridge/` / `blendcap_bridge.zip`): One-click localhost push into Blender with BVH armature, auto-retarget wiring, **All Studio Cameras (`A–F`)** collection, 2D overlay plane, and Blender 5.2 slotted-action ARKit 52 shape keys.
+- **Blender 4.2+ / 5.2 Add-ons (`novacap.zip` & `novacap_bridge.zip`)**: Both extensions appear under the **`Nova Cap`** sidebar tab in Blender — one-click localhost push of BVH armature, auto-retarget wiring, **All Studio Cameras (`A–F`)** collection, 2D overlay plane, and Blender 5.2 slotted-action ARKit 52 shape keys.
 
 ---
 
@@ -41,8 +42,8 @@ flowchart LR
 | `studio/` | Nova Cap Studio server, PyAV audio sync & CFR conformer, hybrid face fusion, take manager, batch runner, and web UI (`studio/web/`) |
 | `save_mhr_data.py`, `save_face_data.py` | GPU body/hand (SAM 3D Body + YOLO11) and facial (MediaPipe) inference workers |
 | `npz_to_bvh.py`, `pipeline/` | Multi-camera 3D fusion (`A–F`), multi-person tracking, foot locking, hand rebuild, smoothing, and BVH export |
-| `blendcap/` | Blender add-on core and FK/IK retargeting engine (`blendcap/retarget/`) |
-| `bridge/` | Nova Cap Bridge v1.2 Blender extension (`blendcap_bridge.zip`) |
+| `blendcap/`, `novacap.zip` | **Nova Cap** Blender add-on (retargeting engine, BVH tools, and `Nova Cap` sidebar tab) |
+| `bridge/`, `novacap_bridge.zip` | **Nova Cap Bridge** Blender extension (live localhost studio sync into Blender) |
 
 ---
 
@@ -51,11 +52,13 @@ flowchart LR
 1. **Launch Nova Cap Studio** (Windows):
    - Double-click `Launch_Nova_Cap.bat` (or `Launch_Nova_Cap_Console.bat` for live terminal logs).
    - Opens the studio UI in your browser at `http://127.0.0.1:8765`.
-2. **Install the Blender Bridge** (optional, for one-click Blender sync):
-   - Install `blendcap_bridge.zip` in Blender (`Edit → Preferences → Get Extensions → Install from Disk`), or via CLI:
+2. **Install the Blender Add-ons** (Blender 4.2+ / 5.2):
+   - Install **`novacap.zip`** (main Nova Cap retargeting & mocap add-on) and **`novacap_bridge.zip`** (live studio bridge) via `Edit → Preferences → Get Extensions → Install from Disk`, or via CLI:
      ```powershell
-     blender --command extension install-file -r user_default -e blendcap_bridge.zip
+     blender --command extension install-file -r user_default -e novacap.zip
+     blender --command extension install-file -r user_default -e novacap_bridge.zip
      ```
+   - Both appear under the **`Nova Cap`** tab in Blender's 3D Viewport sidebar (`N`).
 3. **Capture a Take**:
    - Create a take, load 1–6 body camera videos (`A–F`), optionally conform mixed-FPS footage and run **Auto-Sync Audio**, choose your preferred **Face Source**, and click **Run Capture**.
 

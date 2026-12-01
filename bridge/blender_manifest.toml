@@ -1,11 +1,13 @@
 schema_version = "1.0.0"
 
-id = "blendcap_bridge"
-version = "1.2.0"
+id = "novacap_bridge"
+version = "1.2.1"
 name = "Nova Cap Bridge"
 tagline = "Localhost bridge for Nova Cap multi-cam GPU mocap studio"
-maintainer = "Nova Cap Studio Local"
+maintainer = "Nova Cap"
 type = "add-on"
+
+website = "https://github.com/kawshal43/novaCap"
 
 blender_version_min = "4.2.0"
 

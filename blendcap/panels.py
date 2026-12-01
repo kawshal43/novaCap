@@ -1619,15 +1619,15 @@ def draw_blendcap_ui(self, context):
 # UI PANELS
 # ============================================================
 class VIEW3D_PT_blendcap_ui(bpy.types.Panel):
-    bl_label = "BlendCap"
+    bl_label = "Nova Cap"
     bl_idname = "VIEW3D_PT_blendcap_ui"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = 'BlendCap'
+    bl_category = 'Nova Cap'
     def draw(self, context): draw_blendcap_ui(self, context)
 
 class OUTPUT_PT_blendcap_ui(bpy.types.Panel):
-    bl_label = "BlendCap"
+    bl_label = "Nova Cap"
     bl_idname = "OUTPUT_PT_blendcap_ui"
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'

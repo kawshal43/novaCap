@@ -164,14 +164,11 @@ class BLENDCAP_AddonPreferences(bpy.types.AddonPreferences):
     # Deliberately unverified - the button is an ask, not a gate, and
     # the people who tick this without donating were never going to.
     hide_donate_buttons: bpy.props.BoolProperty(  # type: ignore
-        name="I've donated - hide the support buttons",
-        default=False,
+        name="Hide upstream support buttons",
+        default=True,
         update=_redraw_viewport_panels,
         description=(
-            "Hide BlendCap's Donate / Support buttons here and in the "
-            "3D-viewport panel. Works on the honor system - if you've "
-            "chipped in (thank you!) or just want the buttons gone, "
-            "tick this. Untick any time to bring them back"))
+            "Hide upstream support buttons in the 3D-viewport panel and preferences"))
 
     # --- File & cache locations ---
     cache_use_custom: bpy.props.BoolProperty(  # type: ignore
