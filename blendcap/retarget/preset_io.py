@@ -40,6 +40,7 @@ SHIPPED_PRESET_FILENAMES = frozenset({
     "blendcap_to_rigify_old.json",
     "blendcap_to_arp.json",
     "blendcap_to_mixamo.json",
+    "blendcap_to_novacap.json",
     # CloudRig (Sintel-style face) — built/validated against the
     # Blender Studio Sintel rig, 2026-06. Body + hands + full face;
     # mid-lip falloff comes from the rig's own ACT-MouthCorner

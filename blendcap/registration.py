@@ -104,6 +104,7 @@ from .panels import (
     OUTPUT_PT_blendcap_ui,
 )
 from . import retarget
+from . import autorig as _autorig
 from . import people_ui as _people_ui
 from .scene_camera import BLENDCAP_OT_add_camera
 
@@ -1165,6 +1166,12 @@ def register():
     except Exception as e:
         print(f"[BlendCap] updater not started: {e}")
 
+    # Nova Cap Smart Auto-Rigger (Smart Markers -> Native Rig -> Auto-Weight)
+    try:
+        _autorig.register()
+    except Exception as e:
+        print(f"[Nova Cap] Smart Auto-Rig failed to register: {e}")
+
     # Old copy re-enabled after Blender's install of a zip failed?
     _check_failed_install()
 
@@ -1173,6 +1180,10 @@ def unregister():
     # Being switched off by Blender's installer? Note it, so register()
     # can tell a failed install from a successful one.
     _note_install_disable()
+    try:
+        _autorig.unregister()
+    except Exception as e:
+        print(f"[Nova Cap] Smart Auto-Rig unregister error: {e}")
     # Stop a live consent watcher/timer cleanly before its operator
     # class disappears.
     try:

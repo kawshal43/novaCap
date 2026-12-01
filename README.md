@@ -16,9 +16,10 @@ Runs fully offline on your local GPU: video in, clean BVH animation + ARKit 52 f
   - **Dedicated HMC Video**, **Default Body Cams**, **Specific Body Cam (`A–F`)**, **Audio-Only Lip-Sync**, **External ARKit 52 CSV Import** (Live Link Face / MetaHuman Animator), or **Off**.
 - **Indoor Audio Auto-Sync**: Echo-resilient PyAV 3-band onset cross-correlation aligning Body Cams `B–F`, HMC Face Cam, and external lav/boom `.wav` tracks against Cam A.
 - **Multi-Person & Full Finger Tracking**: Track multiple performers across cameras, with full finger pose capture and dedicated hand-rebuild controls.
-- **Built-in Post-Processing & Rig Retargeting**: Foot grounding/locking, depth-noise filtering, smoothing, tracking-failure repair, and FK/IK retargeting onto Rigify, Auto-Rig Pro, CloudRig, Mixamo, or custom rigs.
+- **Built-in Smart Auto-Rigger (Native 1:1 Nova Cap Skeleton)**: Auto-Rig Pro–style 3D viewport cursor marker placement (body, face, and 30 fingers, with X-mirror symmetry, guided 6-point click mode, and 1-click Auto-Place) that generates Nova Cap's exact native BVH bone hierarchy (`97` bones including gaze look-at eyes, jaw, upper/lower teeth, 3-bone tongue, and facial expression bones). Supports **both Combined (1-mesh) and Separate (2-mesh) Eyes & Teeth**, automatic heat + geodesic closed-mouth lip skinning, particle-hair stack preservation, and a bundled 1:1 native retarget preset (`Nova Cap → Nova Cap Auto-Rig`).
+- **Built-in Post-Processing & Rig Retargeting**: Foot grounding/locking, depth-noise filtering, smoothing, tracking-failure repair, and FK/IK retargeting onto native Nova Cap Auto-Rigs, Rigify, Auto-Rig Pro, CloudRig, Mixamo, or custom rigs.
 - **Overnight Film Batch Queue**: Unattended sequential multi-take processing with Windows idle-sleep prevention.
-- **Blender 4.2+ / 5.2 Add-ons (`novacap.zip` & `novacap_bridge.zip`)**: Both extensions appear under the **`Nova Cap`** sidebar tab in Blender — one-click localhost push of BVH armature, auto-retarget wiring, **All Studio Cameras (`A–F`)** collection, 2D overlay plane, and Blender 5.2 slotted-action ARKit 52 shape keys.
+- **Blender 4.2+ / 5.2 Add-ons (`novacap.zip` & `novacap_bridge.zip`)**: Both extensions appear under the **`Nova Cap`** sidebar tab in Blender — Smart Auto-Rigger, one-click localhost push of BVH armature, auto-retarget wiring, **All Studio Cameras (`A–F`)** collection, 2D overlay plane, and Blender 5.2 slotted-action ARKit 52 shape keys.
 
 ---
 
@@ -42,7 +43,7 @@ flowchart LR
 | `studio/` | Nova Cap Studio server, PyAV audio sync & CFR conformer, hybrid face fusion, take manager, batch runner, and web UI (`studio/web/`) |
 | `save_mhr_data.py`, `save_face_data.py` | GPU body/hand (SAM 3D Body + YOLO11) and facial (MediaPipe) inference workers |
 | `npz_to_bvh.py`, `pipeline/` | Multi-camera 3D fusion (`A–F`), multi-person tracking, foot locking, hand rebuild, smoothing, and BVH export |
-| `blendcap/`, `novacap.zip` | **Nova Cap** Blender add-on (retargeting engine, BVH tools, and `Nova Cap` sidebar tab) |
+| `blendcap/`, `novacap.zip` | **Nova Cap** Blender add-on (Smart Auto-Rigger in `blendcap/autorig/`, 1:1 retargeting engine, BVH tools, and `Nova Cap` sidebar tab) |
 | `bridge/`, `novacap_bridge.zip` | **Nova Cap Bridge** Blender extension (live localhost studio sync into Blender) |
 
 ---

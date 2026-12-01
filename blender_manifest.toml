@@ -2,9 +2,9 @@ schema_version = "1.0.0"
 
 # Unique add-on id (lowercase). Becomes the module name bl_ext.<repo>.novacap.
 id = "novacap"
-version = "3.1.0"
+version = "3.2.0"
 name = "Nova Cap"
-tagline = "Multi-cam GPU performance capture & FK/IK retargeting"
+tagline = "Multi-cam GPU mocap, Smart Auto-Rigger & FK/IK retargeting"
 maintainer = "Nova Cap"
 type = "add-on"
 
