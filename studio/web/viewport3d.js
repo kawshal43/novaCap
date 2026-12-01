@@ -1,33 +1,889 @@
 /**
- * Rokoko-style interactive 3D Mocap Stage (Zero-VRAM Canvas 3D Projection).
+ * Nova Cap Interactive 3D Mocap Stage — Three.js WebGL2 Skinned Character + X-Ray Skeleton.
+ *
+ * Renders the rigged Nova Cap preview character (/static/assets/preview_character.glb)
+ * driven live by BVH bone quaternions (or direction-aim IK for raw NPZ captures) plus
+ * facial Jaw/Eye/Tongue animation from BVH or ARKit 52 HUD tracks.
+ *
+ * Modes:
+ *   - "character" : Solid studio-lit rigged character + soft floor shadow + foot-contact rings
+ *   - "xray"      : Translucent character + glowing internal Nova Cap skeleton overlay
+ *   - "bones"     : Pure 3D glowing skeleton + joints + head halo
+ *
  * Supports Orbit (LMB drag), Pan (RMB or Shift+LMB drag), Zoom (wheel),
- * Follow-Root camera, ground shadow projection, and foot-contact ring pulse.
+ * Follow-Root camera, camera presets (3/4, Front, Side, Top, Face), and automatic
+ * graceful fallback if WebGL2 is unavailable.
  */
 class RokokoStage3D {
   constructor(canvas) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
 
-    // Camera spherical orbit state
-    this.yaw = 0.42;        // radians around Y
-    this.pitch = 0.24;      // elevation radians
-    this.distance = 3.6;    // meters
-    this.target = [0, 0.92, 0];
+    // Camera spherical orbit state (Y-up right-handed meters)
+    this.yaw = 0.36;
+    this.pitch = 0.16;
+    this.distance = 2.85;
+    this.target = [0, 0.90, 0];
 
     this.followRoot = true;
     this.showHands = true;
     this.showShadow = true;
+    this.displayMode = "character"; // "character" | "xray" | "bones"
+    this._activePreset = "persp";
 
-    this.skel = null;       // {source, fps, total_frames, stride, hip_index, joints, edges, positions}
+    this.skel = null;
+    this.faceHud = null;
     this.frameIndex = 0;
 
-    // Mouse interaction
+    // Mouse interaction state
     this._dragMode = null;
     this._lastX = 0;
     this._lastY = 0;
 
+    // Three.js WebGL2 state (initialized asynchronously from local offline bundle)
+    this.THREE = null;
+    this.renderer = null;
+    this.scene = null;
+    this.camera = null;
+    this.keyLight = null;
+    this.gridGroup = null;
+    this.shadowPlane = null;
+
+    // Rigged Character state
+    this.charRoot = null;
+    this.charMeshes = [];
+    this.charOrigMats = new Map();
+    this.charBones = new Map();
+    this.charOrder = [];
+    this.charBindWorldQ = new Map();
+    this.charBindLocalQ = new Map();
+    this.charBindLocalPos = new Map();
+    this.charBindWorldPos = new Map();
+    this.charBindDir = new Map();
+    this.charHipsParentInv = null;
+    this.charHipsY = 0.89;
+    this.effectiveBindQ = new Map();
+    this.bvhJointMap = new Map();
+    this.bvhRotIdxMap = new Map();
+    this.heightScale = 1.0;
+
+    // 3D Skeleton overlay & foot contact ring pools
+    this.skelGroup = null;
+    this.boneMeshes = [];
+    this.jointMeshes = [];
+    this.headHaloMesh = null;
+    this.ringGroup = null;
+    this.footRings = [];
+
+    this._ready = false;
+    this._destroyed = false;
+    this._fallback2d = null;
+    this._w = 640;
+    this._h = 480;
+
     this._bindEvents();
-    this.resize();
+    this._initWebGL();
+  }
+
+  async _initWebGL() {
+    try {
+      const [THREE, gltfMod] = await Promise.all([
+        import("/static/vendor/three/three.module.min.js"),
+        import("/static/vendor/three/GLTFLoader.js"),
+      ]);
+      if (this._destroyed) return;
+      this.THREE = THREE;
+      const { GLTFLoader } = gltfMod;
+
+      const renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: true,
+        alpha: false,
+        powerPreference: "high-performance",
+      });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.16;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer = renderer;
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x0b0f18);
+      scene.fog = new THREE.FogExp2(0x0b0f18, 0.065);
+      this.scene = scene;
+
+      const camera = new THREE.PerspectiveCamera(38, 1.33, 0.05, 60);
+      this.camera = camera;
+
+      // Cinema 3-point studio lighting (warm key + cyan rim + soft cool fill)
+      const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1b1e2e, 1.05);
+      scene.add(hemi);
+
+      const key = new THREE.DirectionalLight(0xfff4e6, 2.35);
+      key.position.set(2.4, 4.4, 3.2);
+      key.castShadow = true;
+      key.shadow.mapSize.set(1024, 1024);
+      key.shadow.camera.near = 0.5;
+      key.shadow.camera.far = 14.0;
+      key.shadow.camera.left = -2.4;
+      key.shadow.camera.right = 2.4;
+      key.shadow.camera.top = 2.4;
+      key.shadow.camera.bottom = -2.4;
+      key.shadow.bias = -0.0005;
+      key.shadow.normalBias = 0.015;
+      scene.add(key);
+      scene.add(key.target);
+      this.keyLight = key;
+
+      const rim = new THREE.DirectionalLight(0x38bdf8, 1.15);
+      rim.position.set(-2.6, 2.8, -2.6);
+      scene.add(rim);
+
+      const fill = new THREE.DirectionalLight(0xc4b5fd, 0.55);
+      fill.position.set(-2.2, 1.6, 2.0);
+      scene.add(fill);
+
+      // Studio floor shadow receiver + infinite-feel procedural grid
+      const shadowGeo = new THREE.PlaneGeometry(24, 24);
+      const shadowMat = new THREE.ShadowMaterial({ opacity: 0.44 });
+      const shadowPlane = new THREE.Mesh(shadowGeo, shadowMat);
+      shadowPlane.rotation.x = -Math.PI * 0.5;
+      shadowPlane.position.y = 0.0005;
+      shadowPlane.receiveShadow = true;
+      scene.add(shadowPlane);
+      this.shadowPlane = shadowPlane;
+
+      this.gridGroup = this._buildStudioGrid(THREE);
+      scene.add(this.gridGroup);
+
+      // Subtle glossy dark studio floor disc under grid
+      const discGeo = new THREE.CircleGeometry(7.5, 48);
+      const discMat = new THREE.MeshStandardMaterial({
+        color: 0x0f1420,
+        roughness: 0.88,
+        metalness: 0.08,
+      });
+      const floorDisc = new THREE.Mesh(discGeo, discMat);
+      floorDisc.rotation.x = -Math.PI * 0.5;
+      floorDisc.position.y = -0.001;
+      floorDisc.receiveShadow = true;
+      scene.add(floorDisc);
+
+      // 3D Skeleton & Foot-contact groups
+      this.skelGroup = new THREE.Group();
+      scene.add(this.skelGroup);
+      this.ringGroup = new THREE.Group();
+      scene.add(this.ringGroup);
+      this._initFootRingPool(THREE);
+
+      this._ready = true;
+      this.resize();
+      this.render();
+
+      // Load rigged Nova Cap preview character GLB!
+      const loader = new GLTFLoader();
+      loader.load(
+        "/static/assets/preview_character.glb",
+        (gltf) => {
+          if (this._destroyed) return;
+          this._setupCharacter(gltf.scene);
+          this._recomputeRestAlignment();
+          this._applyDisplayMode();
+          this.render();
+        },
+        undefined,
+        (err) => {
+          console.warn("[Nova Cap 3D] Character GLB load failed, falling back to Bones mode:", err);
+          this.displayMode = "bones";
+          this.render();
+        }
+      );
+    } catch (err) {
+      console.warn("[Nova Cap 3D] WebGL2 init failed, using 2D Canvas fallback:", err);
+      this._fallback2d = this.canvas.getContext("2d");
+      this.resize();
+      this.render();
+    }
+  }
+
+  _buildStudioGrid(THREE) {
+    const group = new THREE.Group();
+    const half = 6;
+    const step = 0.5;
+
+    const minorPts = [];
+    const majorPts = [];
+    const xAxisPts = [];
+    const zAxisPts = [];
+
+    for (let v = -half; v <= half + 0.001; v += step) {
+      const isZero = Math.abs(v) < 0.01;
+      const isMajor = Math.abs(v - Math.round(v)) < 0.01;
+      // Line along Z at x = v
+      const tgtZ = isZero ? zAxisPts : (isMajor ? majorPts : minorPts);
+      tgtZ.push(v, 0.001, -half, v, 0.001, half);
+      // Line along X at z = v
+      const tgtX = isZero ? xAxisPts : (isMajor ? majorPts : minorPts);
+      tgtX.push(-half, 0.001, v, half, 0.001, v);
+    }
+
+    const addLines = (pts, color, opacity) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity });
+      group.add(new THREE.LineSegments(geo, mat));
+    };
+    addLines(minorPts, 0x94a3b8, 0.085);
+    addLines(majorPts, 0x94a3b8, 0.20);
+    addLines(xAxisPts, 0xf43f5e, 0.42);
+    addLines(zAxisPts, 0x38bdf8, 0.42);
+    return group;
+  }
+
+  _initFootRingPool(THREE) {
+    const geo = new THREE.RingGeometry(0.055, 0.072, 28);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    for (let i = 0; i < 4; i++) {
+      const m = new THREE.Mesh(geo, mat);
+      m.rotation.x = -Math.PI * 0.5;
+      m.position.y = 0.004;
+      m.visible = false;
+      this.ringGroup.add(m);
+      this.footRings.push(m);
+    }
+  }
+
+  _setupCharacter(root) {
+    const THREE = this.THREE;
+    this.charRoot = root;
+    this.charMeshes = [];
+    this.charOrigMats.clear();
+    this.charBones.clear();
+
+    // Collect all SkinnedMeshes and configure crisp shadows, materials & disable frustum clipping!
+    root.traverse((obj) => {
+      if (obj.isMesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+        obj.frustumCulled = false;
+        this.charMeshes.push(obj);
+
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of mats) {
+          if (!mat) continue;
+          if (mat.alphaTest > 0 || mat.alphaMap) {
+            mat.alphaTest = Math.max(mat.alphaTest || 0, 0.30);
+            mat.transparent = false;
+            mat.depthWrite = true;
+            mat.side = THREE.DoubleSide;
+          }
+          this.charOrigMats.set(mat, {
+            transparent: mat.transparent,
+            opacity: mat.opacity,
+            depthWrite: mat.depthWrite,
+          });
+        }
+        if (obj.isSkinnedMesh && obj.skeleton) {
+          for (const b of obj.skeleton.bones) {
+            if (!this.charBones.has(b.name)) {
+              this.charBones.set(b.name, b);
+            }
+          }
+        }
+      }
+    });
+
+    this.scene.add(root);
+    root.updateMatrixWorld(true);
+
+    // Build topological top-down traversal order (parents strictly before children)
+    const order = [];
+    const visited = new Set();
+    const visit = (b) => {
+      if (visited.has(b.name)) return;
+      if (b.parent && b.parent.isBone && this.charBones.has(b.parent.name)) {
+        visit(b.parent);
+      }
+      visited.add(b.name);
+      order.push(b);
+    };
+    for (const b of this.charBones.values()) visit(b);
+    this.charOrder = order;
+
+    // Cache exact bind-pose world & local transforms for EVERY bone
+    this.charBindWorldQ.clear();
+    this.charBindLocalQ.clear();
+    this.charBindLocalPos.clear();
+    this.charBindWorldPos.clear();
+    this.charBindDir.clear();
+
+    for (const b of this.charOrder) {
+      const wq = new THREE.Quaternion();
+      const wp = new THREE.Vector3();
+      b.getWorldQuaternion(wq);
+      b.getWorldPosition(wp);
+      this.charBindWorldQ.set(b.name, wq);
+      this.charBindWorldPos.set(b.name, wp);
+      this.charBindLocalQ.set(b.name, b.quaternion.clone());
+      this.charBindLocalPos.set(b.name, b.position.clone());
+    }
+
+    // Cache Hips parent inverse world matrix (Root bone may have non-identity glTF orientation!)
+    const hips = this.charBones.get("Hips");
+    if (hips) {
+      this.charHipsY = this.charBindWorldPos.get("Hips").y || 0.89;
+      if (hips.parent) {
+        hips.parent.updateWorldMatrix(true, false);
+        this.charHipsParentInv = hips.parent.matrixWorld.clone().invert();
+      }
+    }
+
+    // Compute primary bind-pose bone direction for each bone (parent -> primary child)
+    for (const b of this.charOrder) {
+      const childBones = b.children.filter((c) => c.isBone && this.charBones.has(c.name));
+      if (!childBones.length) continue;
+      let pick = null;
+      const ln = b.name.toLowerCase();
+      if (ln.endsWith("hand")) {
+        pick = childBones.find((c) => c.name.toLowerCase().includes("middle1")) || null;
+      } else if (ln === "hips") {
+        pick = childBones.find((c) => c.name.toLowerCase() === "spine") || null;
+      } else if (ln === "spine3") {
+        pick = childBones.find((c) => c.name.toLowerCase() === "neck") || null;
+      }
+      if (!pick) {
+        const bp = this.charBindWorldPos.get(b.name);
+        let bestLen = -1;
+        for (const c of childBones) {
+          const d = this.charBindWorldPos.get(c.name).distanceTo(bp);
+          if (d > bestLen) {
+            bestLen = d;
+            pick = c;
+          }
+        }
+      }
+      if (pick) {
+        const dir = this.charBindWorldPos.get(pick.name).clone().sub(this.charBindWorldPos.get(b.name));
+        if (dir.lengthSq() > 1e-8) {
+          this.charBindDir.set(b.name, dir.normalize());
+        }
+      }
+    }
+  }
+
+  _recomputeRestAlignment() {
+    if (!this.THREE || !this.charOrder.length) return;
+    const THREE = this.THREE;
+    this.effectiveBindQ.clear();
+    this.bvhJointMap.clear();
+    this.bvhRotIdxMap.clear();
+    this.heightScale = 1.0;
+
+    // Default: pure character bind pose
+    for (const b of this.charOrder) {
+      this.effectiveBindQ.set(b.name, this.charBindWorldQ.get(b.name).clone());
+    }
+    if (!this.skel || !this.skel.joints) return;
+
+    const joints = this.skel.joints;
+    for (let i = 0; i < joints.length; i++) {
+      this.bvhJointMap.set(joints[i].name, i);
+    }
+    if (this.skel.rot_joints) {
+      for (let ri = 0; ri < this.skel.rot_joints.length; ri++) {
+        const jIdx = this.skel.rot_joints[ri];
+        if (joints[jIdx]) {
+          this.bvhRotIdxMap.set(joints[jIdx].name, ri);
+        }
+      }
+    }
+
+    if (this.skel.rest_hips_y && this.skel.rest_hips_y > 0.25) {
+      const s = this.charHipsY / this.skel.rest_hips_y;
+      this.heightScale = Math.max(0.65, Math.min(1.5, s));
+    }
+
+    // Axial torso/head bones already stand upright +Y facing +Z in both BVH & GLB!
+    // Only shortest-arc-align limb & finger rest axes (bridges A-pose GLB <-> MHR/T-pose BVH cleanly).
+    const axialNoAlign = new Set([
+      "Root", "Hips", "Spine", "Spine1", "Spine2", "Spine3", "Neck", "Head",
+      "LeftShoulder", "RightShoulder",
+    ]);
+
+    const restDirs = this.skel.rest_dirs || [];
+    const tmpBvhDir = new THREE.Vector3();
+    const tmpFixQ = new THREE.Quaternion();
+
+    for (const b of this.charOrder) {
+      const bindW = this.charBindWorldQ.get(b.name);
+      if (axialNoAlign.has(b.name)) {
+        this.effectiveBindQ.set(b.name, bindW.clone());
+        continue;
+      }
+      const jIdx = this.bvhJointMap.get(b.name);
+      const charDir = this.charBindDir.get(b.name);
+      if (jIdx !== undefined && charDir && restDirs[jIdx]) {
+        const rd = restDirs[jIdx];
+        tmpBvhDir.set(rd[0], rd[1], rd[2]);
+        if (tmpBvhDir.lengthSq() > 1e-6) {
+          tmpBvhDir.normalize();
+          const dot = Math.max(-1, Math.min(1, charDir.dot(tmpBvhDir)));
+          // Guard against wild 180-deg flip on tiny noisy offsets
+          if (dot > 0.15) {
+            tmpFixQ.setFromUnitVectors(charDir, tmpBvhDir);
+            this.effectiveBindQ.set(b.name, tmpFixQ.clone().multiply(bindW));
+            continue;
+          }
+        }
+      }
+      this.effectiveBindQ.set(b.name, bindW.clone());
+    }
+  }
+
+  _resetCharacterToBind() {
+    if (!this.charOrder.length) return;
+    for (const b of this.charOrder) {
+      b.quaternion.copy(this.charBindLocalQ.get(b.name));
+      b.position.copy(this.charBindLocalPos.get(b.name));
+    }
+  }
+
+  _applyPoseToCharacter(frameIdx, pts) {
+    if (!this.THREE || !this.charRoot || !this.charOrder.length) return;
+    const THREE = this.THREE;
+
+    if (!this.skel || !pts) {
+      this._resetCharacterToBind();
+      return;
+    }
+
+    const hasRots = Boolean(this.skel.rotations && this.skel.rotations.length > frameIdx);
+    const frameRots = hasRots ? this.skel.rotations[frameIdx] : null;
+    const posedWorldQ = new Map();
+    const rootWorldQ = new THREE.Quaternion();
+    const qBvh = new THREE.Quaternion();
+    const qTargetW = new THREE.Quaternion();
+    const qParentInv = new THREE.Quaternion();
+
+    // 1. Place Hips cleanly in world space (auto-scaled so feet stay grounded on Y=0!)
+    const hipsBone = this.charBones.get("Hips");
+    const hipPt = pts[this.skel.hip_index];
+    if (hipsBone && hipPt && this.charHipsParentInv) {
+      const worldHip = new THREE.Vector3(
+        hipPt[0] * this.heightScale,
+        hipPt[1] * this.heightScale,
+        hipPt[2] * this.heightScale
+      );
+      hipsBone.position.copy(worldHip.applyMatrix4(this.charHipsParentInv));
+    }
+
+    if (hasRots && frameRots) {
+      // 2A. Exact 1:1 BVH world-quaternion driving (Body + 30 Fingers + Head!)
+      for (const b of this.charOrder) {
+        const nm = b.name;
+        let parentWQ = rootWorldQ;
+        if (b.parent && b.parent.isBone && posedWorldQ.has(b.parent.name)) {
+          parentWQ = posedWorldQ.get(b.parent.name);
+        } else if (b.parent) {
+          b.parent.getWorldQuaternion(parentWQ);
+        }
+
+        if (nm === "Root") {
+          b.quaternion.copy(this.charBindLocalQ.get(nm));
+          b.position.copy(this.charBindLocalPos.get(nm));
+          posedWorldQ.set(nm, this.charBindWorldQ.get(nm).clone());
+          continue;
+        }
+
+        const rIdx = this.bvhRotIdxMap.get(nm);
+        const effBind = this.effectiveBindQ.get(nm);
+        if (rIdx !== undefined && effBind && frameRots[rIdx]) {
+          // Optional hands toggle: keep fingers in relaxed rest pose if user hides hands
+          const isFinger = /Hand(Thumb|Index|Middle|Ring|Pinky)/i.test(nm);
+          if (isFinger && !this.showHands) {
+            const loc = this.charBindLocalQ.get(nm);
+            b.quaternion.copy(loc);
+            posedWorldQ.set(nm, parentWQ.clone().multiply(loc));
+            continue;
+          }
+          const rq = frameRots[rIdx];
+          qBvh.set(rq[0], rq[1], rq[2], rq[3]);
+          qTargetW.copy(qBvh).multiply(effBind);
+          qParentInv.copy(parentWQ).invert();
+          b.quaternion.copy(qParentInv).multiply(qTargetW);
+          posedWorldQ.set(nm, qTargetW.clone());
+        } else {
+          const loc = this.charBindLocalQ.get(nm);
+          b.quaternion.copy(loc);
+          posedWorldQ.set(nm, parentWQ.clone().multiply(loc));
+        }
+      }
+
+      // 3. Facial Animation: Jaw, LeftEye, RightEye, Tongue (BVH face_anim + ARKit HUD blend!)
+      this._applyFacialAnim(frameIdx, posedWorldQ);
+    } else {
+      // 2B. Fallback for raw NPZ captures (positions only -> clean direction-aim IK!)
+      this._applyPositionsOnlyIK(pts, posedWorldQ);
+      this._applyFacialAnim(frameIdx, posedWorldQ);
+    }
+  }
+
+  _applyFacialAnim(frameIdx, posedWorldQ) {
+    const THREE = this.THREE;
+    const fa = (this.skel && this.skel.face_anim) ? this.skel.face_anim : null;
+
+    // Resolve ARKit jawOpen if live Face HUD data is available (HMC / Audio lip-sync)
+    let arkitJawOpen = 0.0;
+    if (this.faceHud && this.faceHud.values && this.faceHud.values.length > 0) {
+      const fStride = Math.max(1, this.faceHud.stride || 1);
+      const fIdx = Math.max(0, Math.min(Math.floor(this.frameIndex / fStride), this.faceHud.values.length - 1));
+      const row = this.faceHud.values[fIdx];
+      const keys = this.faceHud.keys || [];
+      const jPos = keys.indexOf("jawOpen");
+      if (jPos >= 0 && row && row[jPos] !== undefined) {
+        arkitJawOpen = Math.max(0, Math.min(1, row[jPos]));
+      }
+    }
+
+    // Jaw rotation (local +X opens Jaw downward cleanly with LowerTeeth & Tongue!)
+    const jawBone = this.charBones.get("Jaw");
+    if (jawBone) {
+      const bindLoc = this.charBindLocalQ.get("Jaw");
+      jawBone.quaternion.copy(bindLoc);
+      if (fa && fa.jaw_rot && fa.jaw_rot[frameIdx]) {
+        const jq = fa.jaw_rot[frameIdx];
+        const qJawHead = new THREE.Quaternion(jq[0], jq[1], jq[2], jq[3]);
+        // Apply head-local jaw delta cleanly on top of Jaw bind orientation
+        const headW = posedWorldQ.get("Head");
+        const jawBindW = this.charBindWorldQ.get("Jaw");
+        const headBindW = this.charBindWorldQ.get("Head");
+        if (headW && jawBindW && headBindW) {
+          // Convert BVH head-local jaw delta into Jaw's local frame
+          const headBindInv = headBindW.clone().invert();
+          const jawInHeadBind = headBindInv.clone().multiply(jawBindW);
+          // qTargetInHead = qJawHead * jawInHeadBind
+          const qLocal = jawInHeadBind.clone().invert().multiply(qJawHead).multiply(jawInHeadBind);
+          jawBone.quaternion.copy(bindLoc).multiply(qLocal);
+        }
+      } else if (arkitJawOpen > 0.005) {
+        const openQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), arkitJawOpen * 0.42);
+        jawBone.quaternion.copy(bindLoc).multiply(openQ);
+      }
+    }
+
+    // Eye gaze (rotate LeftEye / RightEye smoothly around exact eyeball pivots!)
+    for (const [bName, fKey] of [["LeftEye", "eye_l_delta"], ["RightEye", "eye_r_delta"]]) {
+      const eyeBone = this.charBones.get(bName);
+      if (!eyeBone) continue;
+      const bindLoc = this.charBindLocalQ.get(bName);
+      eyeBone.quaternion.copy(bindLoc);
+      if (fa && fa[fKey] && fa[fKey][frameIdx]) {
+        const d = fa[fKey][frameIdx]; // [dx (+left), dy (+up), dz] in Head meters at ~0.10m lever
+        const yaw = Math.max(-0.55, Math.min(0.55, Math.atan2(d[0], 0.10)));
+        const pitch = Math.max(-0.45, Math.min(0.45, Math.atan2(d[1], 0.10)));
+        // On LeftEye/RightEye: local +Z = world +Y (up) -> +yaw looks left; local +X = world -X -> +pitch looks up!
+        const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
+        const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch);
+        eyeBone.quaternion.copy(bindLoc).multiply(qYaw).multiply(qPitch);
+      }
+    }
+  }
+
+  _applyPositionsOnlyIK(pts, posedWorldQ) {
+    const THREE = this.THREE;
+    const jMap = this.bvhJointMap;
+    const getP = (nm) => {
+      const idx = jMap.get(nm);
+      if (idx === undefined || !pts[idx]) return null;
+      const p = pts[idx];
+      return new THREE.Vector3(p[0], p[1], p[2]);
+    };
+
+    // Estimate Hips world orientation from LeftUpLeg/RightUpLeg & Spine
+    const pL = getP("LeftUpLeg");
+    const pR = getP("RightUpLeg");
+    const pH = getP("Hips");
+    const pS = getP("Spine2") || getP("Spine1") || getP("Spine");
+    const hipsBasis = new THREE.Quaternion();
+    if (pL && pR && pH && pS) {
+      const xAxis = pL.clone().sub(pR).normalize();
+      const yAxis = pS.clone().sub(pH).normalize();
+      const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+      const xOrtho = new THREE.Vector3().crossVectors(yAxis, zAxis).normalize();
+      const m = new THREE.Matrix4().makeBasis(xOrtho, yAxis, zAxis);
+      hipsBasis.setFromRotationMatrix(m);
+    }
+
+    const childPairs = {
+      Spine: "Spine1", Spine1: "Spine2", Spine2: "Spine3", Spine3: "Neck", Neck: "Head",
+      LeftArm: "LeftForeArm", LeftForeArm: "LeftHand",
+      RightArm: "RightForeArm", RightForeArm: "RightHand",
+      LeftUpLeg: "LeftLeg", LeftLeg: "LeftFoot", LeftFoot: "LeftToe",
+      RightUpLeg: "RightLeg", RightLeg: "RightFoot", RightFoot: "RightToe",
+    };
+
+    const qParentInv = new THREE.Quaternion();
+    const aimQ = new THREE.Quaternion();
+    const rootWQ = new THREE.Quaternion();
+
+    for (const b of this.charOrder) {
+      const nm = b.name;
+      let parentWQ = rootWQ;
+      if (b.parent && b.parent.isBone && posedWorldQ.has(b.parent.name)) {
+        parentWQ = posedWorldQ.get(b.parent.name);
+      } else if (b.parent) {
+        b.parent.getWorldQuaternion(parentWQ);
+      }
+
+      if (nm === "Hips") {
+        const targetW = hipsBasis.clone().multiply(this.charBindWorldQ.get(nm));
+        qParentInv.copy(parentWQ).invert();
+        b.quaternion.copy(qParentInv).multiply(targetW);
+        posedWorldQ.set(nm, targetW);
+        continue;
+      }
+
+      const childNm = childPairs[nm];
+      const pa = getP(nm);
+      const pb = childNm ? getP(childNm) : null;
+      const bindDir = this.charBindDir.get(nm);
+      if (pa && pb && bindDir) {
+        const liveDir = pb.clone().sub(pa);
+        if (liveDir.lengthSq() > 1e-6) {
+          liveDir.normalize();
+          aimQ.setFromUnitVectors(bindDir, liveDir);
+          const targetW = aimQ.clone().multiply(this.charBindWorldQ.get(nm));
+          qParentInv.copy(parentWQ).invert();
+          b.quaternion.copy(qParentInv).multiply(targetW);
+          posedWorldQ.set(nm, targetW);
+          continue;
+        }
+      }
+
+      const loc = this.charBindLocalQ.get(nm);
+      b.quaternion.copy(loc);
+      posedWorldQ.set(nm, parentWQ.clone().multiply(loc));
+    }
+  }
+
+  _rebuildSkeletonPool() {
+    if (!this.THREE || !this.skelGroup) return;
+    const THREE = this.THREE;
+    while (this.skelGroup.children.length > 0) {
+      this.skelGroup.remove(this.skelGroup.children[0]);
+    }
+    this.boneMeshes = [];
+    this.jointMeshes = [];
+    this.headHaloMesh = null;
+
+    if (!this.skel || !this.skel.joints || !this.skel.edges) return;
+
+    const colorMap = {
+      L: 0x38bdf8,
+      R: 0xa855f7,
+      C: 0xe2e8f0,
+      LH: 0x2dd4bf,
+      RH: 0xc084fc,
+      H: 0x94a3b8,
+    };
+
+    const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1);
+    const sphGeo = new THREE.SphereGeometry(1, 10, 8);
+    const mats = {};
+    for (const [k, hex] of Object.entries(colorMap)) {
+      mats[k] = new THREE.MeshStandardMaterial({
+        color: hex,
+        emissive: hex,
+        emissiveIntensity: 0.45,
+        roughness: 0.35,
+        metalness: 0.1,
+      });
+    }
+    const jointMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.3,
+      roughness: 0.25,
+    });
+
+    for (const [pIdx, cIdx, grp] of this.skel.edges) {
+      const isHand = grp === "LH" || grp === "RH" || grp === "H";
+      const mesh = new THREE.Mesh(cylGeo, mats[grp] || mats.C);
+      mesh.userData = { pIdx, cIdx, grp, isHand };
+      mesh.castShadow = !isHand;
+      this.skelGroup.add(mesh);
+      this.boneMeshes.push(mesh);
+    }
+
+    for (let i = 0; i < this.skel.joints.length; i++) {
+      const j = this.skel.joints[i];
+      const ln = j.name.toLowerCase();
+      if (ln === "root" || ln === "head_end") continue;
+      const isHand = j.group === "LH" || j.group === "RH" || j.group === "H";
+      const mesh = new THREE.Mesh(sphGeo, jointMat);
+      mesh.userData = { jIdx: i, name: ln, isHand };
+      this.skelGroup.add(mesh);
+      this.jointMeshes.push(mesh);
+    }
+
+    // Translucent stylized Head halo sphere for pure Bones mode
+    const haloGeo = new THREE.SphereGeometry(0.105, 18, 14);
+    const haloMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      transparent: true,
+      opacity: 0.22,
+      roughness: 0.3,
+      depthWrite: false,
+    });
+    this.headHaloMesh = new THREE.Mesh(haloGeo, haloMat);
+    this.skelGroup.add(this.headHaloMesh);
+
+    this._applyDisplayMode();
+  }
+
+  _updateSkeletonMeshes(pts) {
+    if (!this.THREE || !this.skelGroup) return;
+    const showSkel = (this.displayMode === "bones" || this.displayMode === "xray") && Boolean(pts);
+    this.skelGroup.visible = showSkel;
+    if (!showSkel) return;
+
+    const THREE = this.THREE;
+    const isXray = this.displayMode === "xray";
+    const s = this.heightScale;
+    const va = new THREE.Vector3();
+    const vb = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    const mid = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
+    const q = new THREE.Quaternion();
+
+    for (const m of this.boneMeshes) {
+      const { pIdx, cIdx, isHand } = m.userData;
+      if (!this.showHands && isHand) {
+        m.visible = false;
+        continue;
+      }
+      const pa = pts[pIdx];
+      const pb = pts[cIdx];
+      if (!pa || !pb) {
+        m.visible = false;
+        continue;
+      }
+      va.set(pa[0] * s, pa[1] * s, pa[2] * s);
+      vb.set(pb[0] * s, pb[1] * s, pb[2] * s);
+      dir.subVectors(vb, va);
+      const len = dir.length();
+      if (len < 0.002) {
+        m.visible = false;
+        continue;
+      }
+      m.visible = true;
+      mid.addVectors(va, vb).multiplyScalar(0.5);
+      m.position.copy(mid);
+      q.setFromUnitVectors(up, dir.divideScalar(len));
+      m.quaternion.copy(q);
+      const rad = isHand ? 0.0045 : 0.013;
+      m.scale.set(rad, len, rad);
+      m.material.depthTest = !isXray;
+      m.renderOrder = isXray ? 10 : 0;
+    }
+
+    let headPos = null;
+    for (const m of this.jointMeshes) {
+      const { jIdx, name, isHand } = m.userData;
+      if (!this.showHands && isHand) {
+        m.visible = false;
+        continue;
+      }
+      const p = pts[jIdx];
+      if (!p) {
+        m.visible = false;
+        continue;
+      }
+      m.visible = true;
+      m.position.set(p[0] * s, p[1] * s, p[2] * s);
+      const r = isHand ? 0.006 : 0.017;
+      m.scale.setScalar(r);
+      m.material.depthTest = !isXray;
+      m.renderOrder = isXray ? 11 : 0;
+      if (name === "head") headPos = m.position;
+    }
+
+    if (this.headHaloMesh) {
+      this.headHaloMesh.visible = this.displayMode === "bones" && Boolean(headPos);
+      if (headPos) {
+        this.headHaloMesh.position.set(headPos.x, headPos.y + 0.085, headPos.z);
+      }
+    }
+  }
+
+  _updateFootRings(pts) {
+    if (!this.footRings.length) return;
+    for (const r of this.footRings) r.visible = false;
+    if (!pts || !this.skel || !this.skel.joints) return;
+
+    const s = this.heightScale;
+    let used = 0;
+    for (let i = 0; i < this.skel.joints.length && used < this.footRings.length; i++) {
+      const nm = this.skel.joints[i].name.toLowerCase();
+      if ((nm.includes("foot") || nm.includes("toe") || nm.includes("ankle")) && !nm.endsWith("_end")) {
+        const p = pts[i];
+        if (!p) continue;
+        const y = p[1] * s;
+        if (y >= -0.05 && y <= 0.11) {
+          const ring = this.footRings[used++];
+          ring.position.set(p[0] * s, 0.004, p[2] * s);
+          ring.visible = true;
+        }
+      }
+    }
+  }
+
+  _applyDisplayMode() {
+    if (!this.charRoot) return;
+    const showChar = this.displayMode === "character" || this.displayMode === "xray";
+    const isXray = this.displayMode === "xray";
+    this.charRoot.visible = showChar;
+
+    for (const obj of this.charMeshes) {
+      obj.castShadow = this.showShadow && this.displayMode === "character";
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        const orig = this.charOrigMats.get(mat);
+        if (!orig) continue;
+        if (isXray) {
+          mat.transparent = true;
+          mat.opacity = 0.44;
+          mat.depthWrite = false;
+        } else {
+          mat.transparent = orig.transparent;
+          mat.opacity = orig.opacity;
+          mat.depthWrite = orig.depthWrite;
+        }
+        mat.needsUpdate = true;
+      }
+    }
+    if (this.shadowPlane) {
+      this.shadowPlane.visible = this.showShadow;
+    }
+  }
+
+  setDisplayMode(mode) {
+    if (mode !== "character" && mode !== "xray" && mode !== "bones") return;
+    this.displayMode = mode;
+    this._applyDisplayMode();
+    this.render();
+  }
+
+  setFaceHud(faceHud) {
+    this.faceHud = faceHud || null;
     this.render();
   }
 
@@ -66,28 +922,34 @@ class RokokoStage3D {
     c.addEventListener("wheel", (e) => {
       e.preventDefault();
       const factor = e.deltaY > 0 ? 1.1 : 0.91;
-      this.distance = Math.max(1.0, Math.min(14.0, this.distance * factor));
+      this.distance = Math.max(0.45, Math.min(14.0, this.distance * factor));
       this.render();
     }, { passive: false });
   }
 
   setPreset(preset) {
+    this._activePreset = preset;
     if (preset === "front") {
       this.yaw = 0.0;
-      this.pitch = 0.12;
-      this.distance = 3.5;
+      this.pitch = 0.08;
+      this.distance = 2.75;
     } else if (preset === "side") {
       this.yaw = Math.PI * 0.5;
-      this.pitch = 0.14;
-      this.distance = 3.5;
+      this.pitch = 0.10;
+      this.distance = 2.85;
     } else if (preset === "top") {
       this.yaw = 0.0;
       this.pitch = 1.38;
-      this.distance = 4.6;
+      this.distance = 4.2;
+    } else if (preset === "face") {
+      this.yaw = 0.12;
+      this.pitch = 0.05;
+      this.distance = 0.72;
+      this.followRoot = true;
     } else {
-      this.yaw = 0.42;
-      this.pitch = 0.24;
-      this.distance = 3.6;
+      this.yaw = 0.36;
+      this.pitch = 0.16;
+      this.distance = 2.85;
       this.followRoot = true;
     }
     this.render();
@@ -97,7 +959,9 @@ class RokokoStage3D {
     this.skel = skel;
     this.frameIndex = 0;
     this.followRoot = true;
-    // Auto-frame: close-up zoom for face-only rigs, studio distance for full body
+    this._recomputeRestAlignment();
+    this._rebuildSkeletonPool();
+
     if (skel && skel.positions && skel.positions.length > 0) {
       const f0 = skel.positions[0];
       let minY = Infinity, maxY = -Infinity;
@@ -107,14 +971,22 @@ class RokokoStage3D {
       }
       const spanY = maxY - minY;
       if (spanY > 0 && spanY < 0.65) {
-        this.distance = 1.1;
-        this.yaw = 0.25;
-        this.pitch = 0.12;
+        this._activePreset = "face";
+        this.distance = 0.75;
+        this.yaw = 0.18;
+        this.pitch = 0.08;
       } else {
-        this.distance = 3.6;
-        this.yaw = 0.42;
-        this.pitch = 0.24;
+        this._activePreset = "persp";
+        this.distance = 2.85;
+        this.yaw = 0.36;
+        this.pitch = 0.16;
       }
+    } else {
+      this._activePreset = "persp";
+      this.target = [0, 0.90, 0];
+      this.distance = 2.75;
+      this.yaw = 0.28;
+      this.pitch = 0.14;
     }
     this.render();
   }
@@ -125,336 +997,96 @@ class RokokoStage3D {
   }
 
   resize() {
+    if (!this.canvas || !this.canvas.parentElement) return;
     const rect = this.canvas.parentElement.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(10, Math.floor(rect.width));
     const h = Math.max(10, Math.floor(rect.height));
-    if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
+    this._w = w;
+    this._h = h;
+    if (this.renderer && this.camera) {
+      this.renderer.setSize(w, h, false);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+    } else if (this._fallback2d) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
     }
-    this._w = w;
-    this._h = h;
-    this._dpr = dpr;
-  }
-
-  _cameraBasis(target) {
-    const cp = Math.cos(this.pitch);
-    const sp = Math.sin(this.pitch);
-    const cy = Math.cos(this.yaw);
-    const sy = Math.sin(this.yaw);
-
-    const camPos = [
-      target[0] + this.distance * cp * sy,
-      target[1] + this.distance * sp,
-      target[2] + this.distance * cp * cy,
-    ];
-
-    // Forward vector (camera -> target)
-    let fx = target[0] - camPos[0];
-    let fy = target[1] - camPos[1];
-    let fz = target[2] - camPos[2];
-    const fl = Math.hypot(fx, fy, fz) || 1;
-    fx /= fl; fy /= fl; fz /= fl;
-
-    // Right = normalize(cross(forward, worldUp(0,1,0)))
-    let rx = -fz;
-    let ry = 0;
-    let rz = fx;
-    const rl = Math.hypot(rx, ry, rz) || 1;
-    rx /= rl; ry /= rl; rz /= rl;
-
-    // Up = cross(right, forward)
-    const ux = ry * fz - rz * fy;
-    const uy = rz * fx - rx * fz;
-    const uz = rx * fy - ry * fx;
-
-    return { camPos, f: [fx, fy, fz], r: [rx, ry, rz], u: [ux, uy, uz] };
-  }
-
-  _project(pt, cam, fovPx, cx, cy) {
-    const dx = pt[0] - cam.camPos[0];
-    const dy = pt[1] - cam.camPos[1];
-    const dz = pt[2] - cam.camPos[2];
-    const z = dx * cam.f[0] + dy * cam.f[1] + dz * cam.f[2];
-    if (z <= 0.12) return null;
-    const x = dx * cam.r[0] + dy * cam.r[1] + dz * cam.r[2];
-    const y = dx * cam.u[0] + dy * cam.u[1] + dz * cam.u[2];
-    const s = fovPx / z;
-    return { x: cx + x * s, y: cy - y * s, z, s };
   }
 
   render() {
     this.resize();
-    const ctx = this.ctx;
-    const w = this._w;
-    const h = this._h;
-    if (!ctx || w < 20 || h < 20) return;
-
-    ctx.save();
-    ctx.scale(this._dpr, this._dpr);
-
-    // Obsidian Rokoko studio radial backdrop
-    const grad = ctx.createRadialGradient(w * 0.5, h * 0.42, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
-    grad.addColorStop(0, "#121724");
-    grad.addColorStop(0.55, "#0b0e16");
-    grad.addColorStop(1, "#06080d");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Resolve active frame's joint array
-    let pts = null;
-    if (this.skel && this.skel.positions && this.skel.positions.length > 0) {
-      const stride = Math.max(1, this.skel.stride || 1);
-      const idx = Math.max(0, Math.min(Math.floor(this.frameIndex / stride), this.skel.positions.length - 1));
-      pts = this.skel.positions[idx];
-      if (this.followRoot && pts[this.skel.hip_index]) {
-        const hp = pts[this.skel.hip_index];
-        this.target = [hp[0], Math.max(0.65, hp[1] * 0.92), hp[2]];
-      }
-    }
-
-    const cam = this._cameraBasis(this.target);
-    const fovPx = Math.min(w, h) * 0.96;
-    const cx = w * 0.5;
-    const cy = h * 0.53;
-
-    // 1. Studio Floor Grid centered near target X/Z
-    const gx0 = Math.floor(this.target[0]);
-    const gz0 = Math.floor(this.target[2]);
-    const half = 4;
-    const step = 0.5;
-    for (let x = gx0 - half; x <= gx0 + half + 0.001; x += step) {
-      const a = this._project([x, 0, gz0 - half], cam, fovPx, cx, cy);
-      const b = this._project([x, 0, gz0 + half], cam, fovPx, cx, cy);
-      if (!a || !b) continue;
-      const isAxis = Math.abs(x) < 0.01;
-      const isMajor = Math.abs(x - Math.round(x)) < 0.01;
-      ctx.strokeStyle = isAxis ? "rgba(56, 189, 248, 0.35)" : (isMajor ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.065)");
-      ctx.lineWidth = isAxis ? 1.5 : 1;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-    }
-    for (let z = gz0 - half; z <= gz0 + half + 0.001; z += step) {
-      const a = this._project([gx0 - half, 0, z], cam, fovPx, cx, cy);
-      const b = this._project([gx0 + half, 0, z], cam, fovPx, cx, cy);
-      if (!a || !b) continue;
-      const isAxis = Math.abs(z) < 0.01;
-      const isMajor = Math.abs(z - Math.round(z)) < 0.01;
-      ctx.strokeStyle = isAxis ? "rgba(244, 63, 94, 0.35)" : (isMajor ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.065)");
-      ctx.lineWidth = isAxis ? 1.5 : 1;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-    }
-
-    if (!pts) {
-      this._drawAxisGizmo(ctx, cam, 36, h - 76);
-      ctx.restore();
+    if (!this._ready || !this.renderer || !this.scene || !this.camera) {
+      if (this._fallback2d) this._renderFallback2d();
       return;
     }
 
-    const joints = this.skel.joints;
-    const edges = this.skel.edges;
-    const proj = pts.map((p) => this._project(p, cam, fovPx, cx, cy));
-
-    // 2. Ground Shadow Silhouette on Y = 0
-    if (this.showShadow) {
-      ctx.lineCap = "round";
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.42)";
-      for (const [pIdx, cIdx, grp] of edges) {
-        if (!this.showHands && (grp === "LH" || grp === "RH" || grp === "H")) continue;
-        const pa = this._project([pts[pIdx][0], 0.002, pts[pIdx][2]], cam, fovPx, cx, cy);
-        const pb = this._project([pts[cIdx][0], 0.002, pts[cIdx][2]], cam, fovPx, cx, cy);
-        if (!pa || !pb) continue;
-        ctx.lineWidth = (grp === "LH" || grp === "RH") ? 1.5 : 4.2;
-        ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
-        ctx.stroke();
-      }
+    // Resolve active frame's joint array
+    let pts = null;
+    let idx = 0;
+    if (this.skel && this.skel.positions && this.skel.positions.length > 0) {
+      const stride = Math.max(1, this.skel.stride || 1);
+      idx = Math.max(0, Math.min(Math.floor(this.frameIndex / stride), this.skel.positions.length - 1));
+      pts = this.skel.positions[idx];
     }
 
-    // 3. Foot Contact Rings (Rokoko-style grounded foot indicators)
-    for (let i = 0; i < joints.length; i++) {
-      const nm = joints[i].name.toLowerCase();
-      if ((nm.includes("foot") || nm.includes("toe") || nm.includes("ankle")) && !nm.endsWith("_end")) {
-        const y = pts[i][1];
-        if (y >= -0.04 && y <= 0.095) {
-          const ringCenter = this._project([pts[i][0], 0.003, pts[i][2]], cam, fovPx, cx, cy);
-          if (ringCenter) {
-            const rad = Math.max(5, Math.min(20, 0.08 * ringCenter.s));
-            ctx.strokeStyle = "rgba(16, 185, 129, 0.72)";
-            ctx.lineWidth = 1.6;
-            ctx.beginPath();
-            ctx.ellipse(ringCenter.x, ringCenter.y, rad, rad * 0.48, 0, 0, Math.PI * 2);
-            ctx.stroke();
-          }
-        }
-      }
-    }
+    // Drive rigged 3D character + skeleton overlay + foot rings
+    this._applyPoseToCharacter(idx, pts);
+    this._updateSkeletonMeshes(pts);
+    this._updateFootRings(pts);
 
-    // 4. Depth-sorted Bones
-    const colorMap = {
-      L: "#38bdf8",
-      R: "#a855f7",
-      C: "#e2e8f0",
-      LH: "#2dd4bf",
-      RH: "#c084fc",
-      H: "#94a3b8",
-    };
+    // Update shadow toggle cleanly
+    if (this.shadowPlane) this.shadowPlane.visible = this.showShadow;
 
-    const drawEdges = [];
-    let headIdx = -1;
-    let headEndIdx = -1;
-    for (let i = 0; i < joints.length; i++) {
-      const ln = joints[i].name.toLowerCase();
-      if (ln === "head") headIdx = i;
-      else if (ln === "head_end") headEndIdx = i;
-    }
-
-    for (const [pIdx, cIdx, grp] of edges) {
-      if (!this.showHands && (grp === "LH" || grp === "RH" || grp === "H")) continue;
-      // Render stylized head halo instead of an internal Head -> Head_End stick
-      if (pIdx === headIdx && cIdx === headEndIdx) continue;
-      const a = proj[pIdx];
-      const b = proj[cIdx];
-      if (!a || !b) continue;
-      drawEdges.push({ a, b, grp, z: (a.z + b.z) * 0.5 });
-    }
-    drawEdges.sort((u, v) => v.z - u.z);
-
-    ctx.lineCap = "round";
-    for (const e of drawEdges) {
-      const isHand = e.grp === "LH" || e.grp === "RH" || e.grp === "H";
-      const baseW = isHand ? 2.1 : 5.4;
-      const lw = Math.max(1.2, Math.min(10, baseW * (3.2 / e.z)));
-      const col = colorMap[e.grp] || "#cbd5e1";
-
-      // Subtle outer glow
-      ctx.strokeStyle = col;
-      ctx.globalAlpha = isHand ? 0.82 : 0.94;
-      ctx.lineWidth = lw;
-      ctx.beginPath();
-      ctx.moveTo(e.a.x, e.a.y);
-      ctx.lineTo(e.b.x, e.b.y);
-      ctx.stroke();
-
-      // Inner bright core on major limbs
-      if (!isHand) {
-        ctx.strokeStyle = "rgba(255,255,255,0.45)";
-        ctx.lineWidth = Math.max(1, lw * 0.28);
-        ctx.beginPath();
-        ctx.moveTo(e.a.x, e.a.y);
-        ctx.lineTo(e.b.x, e.b.y);
-        ctx.stroke();
-      }
-    }
-    ctx.globalAlpha = 1.0;
-
-    // 5. Depth-sorted Joint Spheres + Head Halo
-    const drawJoints = [];
-    for (let i = 0; i < joints.length; i++) {
-      const j = joints[i];
-      if (!this.showHands && (j.group === "LH" || j.group === "RH" || j.group === "H")) continue;
-      const ln = j.name.toLowerCase();
-      if (ln === "root" || ln === "head_end") continue;
-      const p = proj[i];
-      if (!p) continue;
-      drawJoints.push({ i, j, p });
-    }
-    drawJoints.sort((u, v) => v.p.z - u.p.z);
-
-    for (const { i, j, p } of drawJoints) {
-      const nm = j.name.toLowerCase();
-      const isHand = j.group === "LH" || j.group === "RH" || j.group === "H";
-      const isHead = nm === "head";
-      const col = colorMap[j.group] || "#e2e8f0";
-      if (isHead) {
-        let hx = p.x;
-        let hy = p.y;
-        let r = Math.max(8, Math.min(26, 0.105 * p.s));
-        if (headEndIdx >= 0 && proj[headEndIdx]) {
-          const pe = proj[headEndIdx];
-          hx = (p.x + pe.x) * 0.5;
-          hy = (p.y + pe.y) * 0.5;
-          const dist = Math.hypot(pe.x - p.x, pe.y - p.y);
-          r = Math.max(8, Math.min(28, dist * 0.52));
-        } else {
-          hy = p.y - r * 0.4;
-        }
-        const hGrad = ctx.createRadialGradient(hx - r * 0.3, hy - r * 0.3, 1, hx, hy, r);
-        hGrad.addColorStop(0, "rgba(255, 255, 255, 0.32)");
-        hGrad.addColorStop(1, "rgba(148, 163, 184, 0.10)");
-        ctx.fillStyle = hGrad;
-        ctx.strokeStyle = "#e2e8f0";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(hx, hy, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+    // Follow camera smoothly on character Hips (or Head in Face close-up preset!)
+    if (this.followRoot) {
+      if (this._activePreset === "face" && this.charBones.has("Head")) {
+        const headB = this.charBones.get("Head");
+        this.charRoot.updateMatrixWorld(true);
+        const hp = new this.THREE.Vector3();
+        headB.getWorldPosition(hp);
+        this.target = [hp.x, hp.y + 0.05, hp.z];
+      } else if (pts && pts[this.skel.hip_index]) {
+        const hp = pts[this.skel.hip_index];
+        const s = this.heightScale;
+        this.target = [hp[0] * s, Math.max(0.62, hp[1] * s * 0.96), hp[2] * s];
       } else {
-        const r = Math.max(1.5, Math.min(6, (isHand ? 1.8 : 3.7) * (3.2 / p.z)));
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+        this.target = [0, 0.90, 0];
       }
     }
 
-    this._drawAxisGizmo(ctx, cam, 36, h - 76);
-    ctx.restore();
+    // Keep studio grid & directional key light centered near the moving performer
+    const gx = Math.floor(this.target[0]);
+    const gz = Math.floor(this.target[2]);
+    if (this.gridGroup) {
+      this.gridGroup.position.set(gx, 0, gz);
+    }
+    if (this.keyLight) {
+      this.keyLight.position.set(this.target[0] + 2.4, 4.4, this.target[2] + 3.2);
+      this.keyLight.target.position.set(this.target[0], 0.85, this.target[2]);
+      this.keyLight.target.updateMatrixWorld();
+    }
+
+    // Position perspective camera from spherical orbit coordinates
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    this.camera.position.set(
+      this.target[0] + this.distance * cp * sy,
+      this.target[1] + this.distance * sp,
+      this.target[2] + this.distance * cp * cy
+    );
+    this.camera.lookAt(this.target[0], this.target[1], this.target[2]);
+
+    this.renderer.render(this.scene, this.camera);
   }
 
-  _drawAxisGizmo(ctx, cam, gx, gy) {
-    const len = 22;
-    const axes = [
-      { v: [1, 0, 0], label: "X", col: "#f43f5e" },
-      { v: [0, 1, 0], label: "Y", col: "#10b981" },
-      { v: [0, 0, 1], label: "Z", col: "#38bdf8" },
-    ];
-    // Sort back-to-front by camera forward projection
-    const projected = axes.map((a) => {
-      const px = a.v[0] * cam.r[0] + a.v[1] * cam.r[1] + a.v[2] * cam.r[2];
-      const py = a.v[0] * cam.u[0] + a.v[1] * cam.u[1] + a.v[2] * cam.u[2];
-      const pz = a.v[0] * cam.f[0] + a.v[1] * cam.f[1] + a.v[2] * cam.f[2];
-      return { ...a, x: gx + px * len, y: gy - py * len, z: pz };
-    });
-    projected.sort((a, b) => b.z - a.z);
-
-    ctx.fillStyle = "rgba(12, 15, 22, 0.72)";
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.1)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(gx, gy, len + 7, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.lineCap = "round";
-    ctx.font = "bold 9px Consolas, monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    for (const a of projected) {
-      ctx.strokeStyle = a.col;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(gx, gy);
-      ctx.lineTo(a.x, a.y);
-      ctx.stroke();
-      ctx.fillStyle = a.col;
-      ctx.beginPath();
-      ctx.arc(a.x, a.y, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-      const lx = gx + (a.x - gx) * 1.28;
-      const ly = gy + (a.y - gy) * 1.28;
-      ctx.fillText(a.label, lx, ly);
-    }
+  _renderFallback2d() {
+    const ctx = this._fallback2d;
+    if (!ctx) return;
+    ctx.fillStyle = "#0b0f18";
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
   }
 }
 

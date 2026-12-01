@@ -130,12 +130,13 @@
         <!-- RIGHT: 3D INTERACTIVE MOCAP STAGE -->
         <section class="vp-pane pane-3d">
           <div class="vp-hud-top">
-            <div class="hud-badge"><strong>3D STAGE</strong> <span id="stageSourceBadge">No Skeleton</span></div>
+            <div class="hud-badge"><strong>3D STAGE</strong> <span id="stageSourceBadge">Character Ready</span></div>
             <div class="segmented" id="camPresetSwitch">
               <button class="seg-btn active" data-cam="persp">3/4</button>
               <button class="seg-btn" data-cam="front">Front</button>
               <button class="seg-btn" data-cam="side">Side</button>
               <button class="seg-btn" data-cam="top">Top</button>
+              <button class="seg-btn" data-cam="face">Face</button>
             </div>
           </div>
 
@@ -147,7 +148,11 @@
           </div>
 
           <div class="vp-hud-bottom">
-            <div class="hud-badge">L-Drag: Orbit · R-Drag: Pan · Wheel: Zoom</div>
+            <div class="segmented" id="stageModeSwitch" title="3D Stage display mode">
+              <button class="seg-btn active" data-mode="character">Character</button>
+              <button class="seg-btn" data-mode="xray">X-Ray</button>
+              <button class="seg-btn" data-mode="bones">Bones</button>
+            </div>
             <div class="segmented">
               <button class="seg-btn active" id="btn3dFollow">Follow</button>
               <button class="seg-btn active" id="btn3dHands">Hands</button>
@@ -156,9 +161,9 @@
             </div>
           </div>
 
-          <div class="vp-empty" id="stage3dEmpty" style="pointer-events:none; background:none;">
-            <p style="background:rgba(12,15,22,0.75); padding:8px 14px; border-radius:8px; border:1px solid var(--border);">
-              Run <strong>Mocap Capture</strong> or load a take to inspect the live 3D skeleton on the studio floor.
+          <div class="vp-empty" id="stage3dEmpty" style="pointer-events:none; background:none; align-items:flex-end; padding-bottom:54px;">
+            <p style="background:rgba(12,15,22,0.72); padding:6px 12px; border-radius:8px; border:1px solid var(--border); font-size:11.5px;">
+              Rigged Nova Cap character ready · Load a take or run <strong>Mocap Capture</strong> to animate live.
             </p>
           </div>
         </section>

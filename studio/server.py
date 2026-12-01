@@ -1379,7 +1379,10 @@ def api_bridge_push(req: BridgePushReq):
     return res
 
 
-# Mount static frontend
+# Mount static frontend (explicitly register .js & .glb MIME types for Windows ES modules & WebGL)
+import mimetypes as _mimetypes
+_mimetypes.add_type("application/javascript", ".js")
+_mimetypes.add_type("model/gltf-binary", ".glb")
 WEB_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 

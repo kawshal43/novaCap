@@ -8,7 +8,7 @@ Runs fully offline on your local GPU: video in, clean BVH animation + ARKit 52 f
 
 ## Features
 
-- **Zero-VRAM External Studio UI** (`Launch_Nova_Cap.bat`): Desktop web studio (`http://127.0.0.1:8765`) with split 2D Video / Live Sync Grid / Interactive 3D Stage, live MHR-70 2D HUD, ARKit 52 face meters, Pro Trim Timeline with YOLO detection heatmap, and one-click Cleanup Presets.
+- **Zero-VRAM External Studio UI** (`Launch_Nova_Cap.bat`): Desktop web studio (`http://127.0.0.1:8765`) with split 2D Video / Live Sync Grid / Interactive **WebGL2 3D Character Stage** (live rigged & textured Nova Cap preview character with `Character` / `X-Ray` / `Bones` view modes, 30-finger + jaw/eye animation, and `Face` close-up camera), live MHR-70 2D HUD, ARKit 52 face meters, Pro Trim Timeline with YOLO detection heatmap, and one-click Cleanup Presets.
 - **1–6 Synchronized Body Cameras (`A–F`)**: Single-camera or multi-camera capture with anisotropic 3D fusion, per-camera safety toggles, saved Studio Rig Presets, smart per-camera GPU cache reuse, and automatic PyAV **`h264_nvenc` VFR → CFR conforming** for variable-frame-rate phone footage.
 - **RTX GPU Acceleration Engine**: CUDA-Graphed DINOv3 backbone + extended `MHRHead` CUDA Graphs, TF32 Tensor Cores, multi-frame GPU batching (with automatic VRAM OOM fallback), async video prefetch, **Single-Load Multi-Cam Worker** (loads weights once for Cams `A–F`), CUDA `wav2arkit` lip-sync, and selectable **Speed Presets** (`Quality 512px` lossless default · `Fast 384px` · `Turbo 320px`).
 - **User-Selectable Face Capture Pipeline**:
@@ -95,4 +95,5 @@ Third-party components retain their original licenses (see [`licenses/`](license
 | `wav2arkit_cpu` (myned-ai) | Audio-to-ARKit 52 lip-sync ONNX | Apache-2.0 |
 | ICT-FaceKit (USC ICT) | Face expression basis | MIT |
 | PyAV / FFmpeg | Audio extraction, sync & CFR video conforming | BSD / LGPL |
+| Three.js (`r170`) | Offline WebGL2 3D character & skeleton preview stage | MIT |
 | PyTorch / ONNX Runtime | Inference runtimes | BSD-3-Clause / MIT |

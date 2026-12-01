@@ -88,6 +88,56 @@ def _euler_to_mat_batch(angles_deg: np.ndarray, order: list[str]) -> np.ndarray:
     return res
 
 
+def _mat_to_quat_batch(R: np.ndarray) -> np.ndarray:
+    """Vectorized (..., 3, 3) rotation matrices -> unit quaternions (..., 4) as [qx, qy, qz, qw]."""
+    orig_shape = R.shape[:-2]
+    m = R.reshape(-1, 3, 3).astype(np.float64)
+    n = m.shape[0]
+    q = np.zeros((n, 4), dtype=np.float64)
+
+    r00, r01, r02 = m[:, 0, 0], m[:, 0, 1], m[:, 0, 2]
+    r10, r11, r12 = m[:, 1, 0], m[:, 1, 1], m[:, 1, 2]
+    r20, r21, r22 = m[:, 2, 0], m[:, 2, 1], m[:, 2, 2]
+    tr = r00 + r11 + r22
+
+    c0 = tr > 0.0
+    c1 = (~c0) & (r00 >= r11) & (r00 >= r22)
+    c2 = (~c0) & (~c1) & (r11 >= r22)
+    c3 = (~c0) & (~c1) & (~c2)
+
+    if np.any(c0):
+        s = 2.0 * np.sqrt(np.maximum(1e-12, tr[c0] + 1.0))
+        q[c0, 3] = 0.25 * s
+        q[c0, 0] = (r21[c0] - r12[c0]) / s
+        q[c0, 1] = (r02[c0] - r20[c0]) / s
+        q[c0, 2] = (r10[c0] - r01[c0]) / s
+    if np.any(c1):
+        s = 2.0 * np.sqrt(np.maximum(1e-12, 1.0 + r00[c1] - r11[c1] - r22[c1]))
+        q[c1, 3] = (r21[c1] - r12[c1]) / s
+        q[c1, 0] = 0.25 * s
+        q[c1, 1] = (r01[c1] + r10[c1]) / s
+        q[c1, 2] = (r02[c1] + r20[c1]) / s
+    if np.any(c2):
+        s = 2.0 * np.sqrt(np.maximum(1e-12, 1.0 + r11[c2] - r00[c2] - r22[c2]))
+        q[c2, 3] = (r02[c2] - r20[c2]) / s
+        q[c2, 0] = (r01[c2] + r10[c2]) / s
+        q[c2, 1] = 0.25 * s
+        q[c2, 2] = (r12[c2] + r21[c2]) / s
+    if np.any(c3):
+        s = 2.0 * np.sqrt(np.maximum(1e-12, 1.0 + r22[c3] - r00[c3] - r11[c3]))
+        q[c3, 3] = (r10[c3] - r01[c3]) / s
+        q[c3, 0] = (r02[c3] + r20[c3]) / s
+        q[c3, 1] = (r12[c3] + r21[c3]) / s
+        q[c3, 2] = 0.25 * s
+
+    norms = np.linalg.norm(q, axis=-1, keepdims=True)
+    q = q / np.maximum(norms, 1e-12)
+    # Canonical hemisphere (qw >= 0) keeps interpolation & JSON clean
+    flip = q[:, 3] < 0.0
+    q[flip] = -q[flip]
+    return q.astype(np.float32).reshape(*orig_shape, 4)
+
+
 def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
     """Parse any BVH file and compute world 3D joint positions via vectorized FK."""
     with open(bvh_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -223,12 +273,59 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
             world_pos[:, j_idx] = world_pos[:, p] + np.einsum("nij,nj->ni", p_rot, local_pos)
             world_rot[:, j_idx] = p_rot @ local_rot
 
+    # Compute BVH rest-pose bone positions & primary bone directions (for exact A-pose/T-pose 3D character retargeting!)
+    rest_pos = np.zeros((j_count, 3), dtype=np.float32)
+    children_map: dict[int, list[int]] = {i: [] for i in range(j_count)}
+    for j_idx, j in enumerate(joints):
+        p = j["parent"]
+        off = np.asarray(j["offset"], dtype=np.float32)
+        if p < 0:
+            rest_pos[j_idx] = off
+        else:
+            rest_pos[j_idx] = rest_pos[p] + off
+            children_map[p].append(j_idx)
+
+    def _primary_child_dir(old_i: int) -> list[float] | None:
+        ch_list = children_map.get(old_i, [])
+        if not ch_list:
+            return None
+        jname = joints[old_i]["name"].lower()
+        # Pick anatomical primary child for multi-child hubs (Hand -> Middle1, Hips -> Spine, Spine3 -> Neck)
+        pick = None
+        if jname.endswith("hand"):
+            for c in ch_list:
+                if "middle1" in joints[c]["name"].lower():
+                    pick = c
+                    break
+        elif jname == "hips":
+            for c in ch_list:
+                if joints[c]["name"].lower() == "spine":
+                    pick = c
+                    break
+        elif jname == "spine3":
+            for c in ch_list:
+                if joints[c]["name"].lower() == "neck":
+                    pick = c
+                    break
+        if pick is None:
+            # Prefer non-end child with largest offset length
+            non_end = [c for c in ch_list if not joints[c]["is_end"]]
+            cands = non_end if non_end else ch_list
+            pick = max(cands, key=lambda c: float(np.linalg.norm(joints[c]["offset"])))
+        vec = np.asarray(joints[pick]["offset"], dtype=np.float32)
+        nrm = float(np.linalg.norm(vec))
+        if nrm < 1e-5:
+            return None
+        u = vec / nrm
+        return [round(float(u[0]), 4), round(float(u[1]), 4), round(float(u[2]), 4)]
+
     # Filter out dense facial micro-bones from the 3D body viewport to keep it crisp
     keep_indices = [i for i, j in enumerate(joints) if j["group"] != "F"]
     remap = {old: new for new, old in enumerate(keep_indices)}
 
     out_joints = []
     edges = []
+    rest_dirs = []
     for old_i in keep_indices:
         j = joints[old_i]
         new_i = remap[old_i]
@@ -239,6 +336,7 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
             "group": j["group"],
             "end": j["is_end"],
         })
+        rest_dirs.append(_primary_child_dir(old_i))
         if new_p >= 0:
             # Skip drawing the synthetic Root -> Hips vertical stalk if both exist
             p_name = joints[j["parent"]]["name"].lower()
@@ -246,20 +344,56 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
                 edges.append([new_p, new_i, j["group"]])
 
     pos_kept = world_pos[:, keep_indices, :]
-    # Round to mm precision for tiny fast JSON
-    pos_list = np.round(pos_kept, 3).tolist()
+    # Cast to float64 before rounding so JSON emits compact 3-decimal numbers (3x smaller payload!)
+    pos_list = np.round(pos_kept.astype(np.float64), 3).tolist()
 
-    # Track hip/root center for camera follow
+    # World quaternions [qx, qy, qz, qw] for all non-end kept bones (drives live skinned 3D character!)
+    rot_joint_indices = [new_i for new_i, old_i in enumerate(keep_indices) if not joints[old_i]["is_end"]]
+    rot_old_indices = [keep_indices[ni] for ni in rot_joint_indices]
+    rot_quats = _mat_to_quat_batch(world_rot[:, rot_old_indices, :, :])  # (F, J_rot, 4)
+    rot_list = np.round(rot_quats.astype(np.float64), 3).tolist()
+
+    # Extract compact head-local facial animation (Jaw, LeftEye, RightEye, Tongue) for 3D character!
+    name_to_old = {j["name"]: idx for idx, j in enumerate(joints)}
+    face_anim: dict[str, Any] = {}
+    head_old = name_to_old.get("Head")
+    if head_old is not None:
+        head_r_t = np.swapaxes(world_rot[:, head_old, :, :], -1, -2)  # (F, 3, 3)
+        head_p = world_pos[:, head_old, :]  # (F, 3)
+        jaw_old = name_to_old.get("Jaw")
+        if jaw_old is not None:
+            jaw_local_r = head_r_t @ world_rot[:, jaw_old, :, :]
+            face_anim["jaw_rot"] = np.round(_mat_to_quat_batch(jaw_local_r).astype(np.float64), 3).tolist()
+        for eye_key, eye_name in (("eye_l_delta", "LeftEye"), ("eye_r_delta", "RightEye")):
+            e_old = name_to_old.get(eye_name)
+            if e_old is not None:
+                e_in_head = np.einsum("nij,nj->ni", head_r_t, world_pos[:, e_old, :] - head_p)
+                e_rest_in_head = rest_pos[e_old] - rest_pos[head_old]
+                face_anim[eye_key] = np.round((e_in_head - e_rest_in_head[None, :]).astype(np.float64), 4).tolist()
+        tg_old = name_to_old.get("Tongue")
+        if tg_old is not None:
+            tg_local_r = head_r_t @ world_rot[:, tg_old, :, :]
+            face_anim["tongue_rot"] = np.round(_mat_to_quat_batch(tg_local_r).astype(np.float64), 3).tolist()
+
+    # Track hip/root center for camera follow + exact rest Hips height for floor-accurate character scaling
     hip_idx = next((i for i, j in enumerate(out_joints) if j["name"].lower() == "hips"), 0)
+    hip_old = keep_indices[hip_idx] if keep_indices else 0
+    rest_hips_y = round(float(rest_pos[hip_old, 1]), 4)
+
     return {
         "source": "bvh",
         "fps": fps,
         "total_frames": total_frames,
         "stride": stride,
         "hip_index": hip_idx,
+        "rest_hips_y": rest_hips_y,
         "joints": out_joints,
+        "rest_dirs": rest_dirs,
         "edges": edges,
         "positions": pos_list,
+        "rot_joints": rot_joint_indices,
+        "rotations": rot_list,
+        "face_anim": face_anim,
     }
 
 
@@ -447,6 +581,7 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
             detected = detected[::stride]
 
         cols = [i for i, _ in chosen]
+        keys = [k for k, _ in chosen]
         labels = [lbl for _, lbl in chosen]
         vals = np.clip(bs[:, cols], 0.0, 1.0)
         return {
@@ -454,6 +589,7 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
             "total_frames": total,
             "detected_frames": int(detected.sum()) * stride,
             "stride": stride,
+            "keys": keys,
             "labels": labels,
             "values": np.round(vals, 3).tolist(),
         }

@@ -220,12 +220,19 @@
     renderVideoCanvas();
   });
 
-  // 3D Camera Presets & Toggles
+  // 3D Camera Presets, Display Mode & Toggles
   document.querySelectorAll("#camPresetSwitch .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("#camPresetSwitch .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       stage3d.setPreset(btn.dataset.cam);
+    });
+  });
+  document.querySelectorAll("#stageModeSwitch .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#stageModeSwitch .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      stage3d.setDisplayMode(btn.dataset.mode);
     });
   });
   $("btn3dFollow").addEventListener("click", () => {
@@ -1345,6 +1352,7 @@
       state.faceHud = data.face_hud || null;
 
       stage3d.setSkeleton(state.skel3d);
+      stage3d.setFaceHud(state.faceHud);
       const start = state.take ? (state.take.start_frame || 0) : 0;
       stage3d.setFrame(state.curFrame, start);
 
