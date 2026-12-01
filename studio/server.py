@@ -10,7 +10,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -1384,6 +1384,17 @@ import mimetypes as _mimetypes
 _mimetypes.add_type("application/javascript", ".js")
 _mimetypes.add_type("model/gltf-binary", ".glb")
 WEB_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.middleware("http")
+async def _no_stale_app_cache(request: Request, call_next):
+    response = await call_next(request)
+    p = request.url.path
+    if p == "/" or (p.startswith("/static/") and not p.startswith("/static/vendor/") and not p.endswith(".glb")):
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 

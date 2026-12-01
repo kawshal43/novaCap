@@ -184,7 +184,7 @@ class RokokoStage3D {
       // Load rigged Nova Cap preview character GLB!
       const loader = new GLTFLoader();
       loader.load(
-        "/static/assets/preview_character.glb",
+        "/static/assets/preview_character.glb?v=3.2.0",
         (gltf) => {
           if (this._destroyed) return;
           this._setupCharacter(gltf.scene);
@@ -201,6 +201,7 @@ class RokokoStage3D {
       );
     } catch (err) {
       console.warn("[Nova Cap 3D] WebGL2 init failed, using 2D Canvas fallback:", err);
+      this._webglError = String(err && err.message ? err.message : err);
       this._fallback2d = this.canvas.getContext("2d");
       this.resize();
       this.render();
@@ -1085,8 +1086,16 @@ class RokokoStage3D {
   _renderFallback2d() {
     const ctx = this._fallback2d;
     if (!ctx) return;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
     ctx.fillStyle = "#0b0f18";
-    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    ctx.fillRect(0, 0, w, h);
+    if (this._webglError) {
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "14px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("WebGL2 unavailable: " + this._webglError, w * 0.5, h * 0.5);
+    }
   }
 }
 

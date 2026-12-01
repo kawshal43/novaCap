@@ -10,7 +10,7 @@ import time
 import urllib.request
 import webbrowser
 
-from . import ROOT_DIR
+from . import ROOT_DIR, STUDIO_VERSION
 
 DEFAULT_STUDIO_PORT = 19880
 
@@ -30,8 +30,12 @@ def _ensure_stdio_for_pythonw():
 
 def _is_studio_alive(port: int) -> bool:
     try:
+        import json
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.8) as r:
-            return r.status == 200
+            if r.status != 200:
+                return False
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            return data.get("version") == STUDIO_VERSION
     except Exception:
         return False
 
@@ -74,7 +78,9 @@ def _open_desktop_window(url: str) -> subprocess.Popen | None:
         f"--app={url}",
         f"--user-data-dir={profile_dir}",
         "--window-size=1540,940",
-        "--disable-gpu",                 # Keep 100% of RTX VRAM free for CUDA mocap
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
+        "--enable-unsafe-swiftshader",
         "--disable-extensions",
         "--no-first-run",
         "--no-default-browser-check",
