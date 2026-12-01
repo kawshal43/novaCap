@@ -150,28 +150,152 @@ def auto_detect_hair_objects(context) -> List[bpy.types.Object]:
 # ---------------------------------------------------------------------------
 # Skull Ellipsoid Estimation & Hair Geometry Analysis
 # ---------------------------------------------------------------------------
-def _estimate_skull_ellipsoid(arm_obj: bpy.types.Object) -> Tuple[Vector, Vector]:
-    """Return (center, radii=(rx, ry, rz)) of the character's skull in world space."""
-    amw = arm_obj.matrix_world
-    bones = arm_obj.data.bones
-    if "Head" in bones:
+def _is_valid_selected_hair(obj: bpy.types.Object, props) -> bool:
+    """Return True if a user-selected object is a valid Hair MESH or CURVES target."""
+    if obj is None or obj.type not in {"MESH", "CURVES"}:
+        return False
+    if obj.name.startswith(("WGT-", "NC_")):
+        return False
+    if obj.type == "MESH" and len(obj.data.vertices) < 16:
+        return False
+    excluded = {
+        props.body_mesh,
+        props.tongue_mesh,
+        props.eye_combined_mesh,
+        props.eye_left_mesh,
+        props.eye_right_mesh,
+        props.teeth_combined_mesh,
+        props.teeth_upper_mesh,
+        props.teeth_lower_mesh,
+    }
+    return obj not in excluded
+
+
+def get_selected_hair_objects(context, props=None) -> List[bpy.types.Object]:
+    """Return valid Hair MESH/CURVES objects currently selected in the 3D Viewport."""
+    if props is None:
+        props = context.scene.novacap_autorig
+    out: List[bpy.types.Object] = []
+    seen: Set[int] = set()
+    for obj in getattr(context, "selected_objects", ()):
+        if _is_valid_selected_hair(obj, props) and obj.as_pointer() not in seen:
+            seen.add(obj.as_pointer())
+            out.append(obj)
+    return out
+
+
+def _find_body_mesh_fallback(props=None) -> Optional[bpy.types.Object]:
+    body = getattr(props, "body_mesh", None) if props is not None else None
+    if body is not None and body.type == "MESH" and len(body.data.vertices) >= 32:
+        return body
+    if bpy.context and bpy.context.scene:
+        best_body = None
+        best_verts = 0
+        for o in bpy.context.scene.objects:
+            if o.type == "MESH" and not o.name.startswith(("WGT-", "NC_")):
+                nl = o.name.lower()
+                if "body" in nl and len(o.data.vertices) > best_verts:
+                    best_body = o
+                    best_verts = len(o.data.vertices)
+        if best_body is not None and best_verts >= 32:
+            return best_body
+    return None
+
+
+def _estimate_skull_ellipsoid(
+    arm_obj: Optional[bpy.types.Object] = None,
+    props=None,
+    hair_pts: Optional[np.ndarray] = None,
+) -> Tuple[Vector, Vector]:
+    """Return (center, radii=(rx, ry, rz)) of the character's skull in world space.
+
+    Measures the true physical cranium volume from the Body Mesh upper skull (immune to
+    high face vertex density!) so Auto-Mark produces identical millimeter-accurate results
+    both BEFORE and AFTER NovaCap_Rig is generated. Falls back cleanly to Armature Head,
+    Smart Markers, or Hair crown bounds when no body mesh is present.
+    """
+    # 1. Measure true physical cranium from Body Mesh (upper 8.5% above nose/mouth)
+    body = _find_body_mesh_fallback(props)
+    if body is not None:
+        n = len(body.data.vertices)
+        co = np.empty(n * 3, dtype=np.float32)
+        body.data.vertices.foreach_get("co", co)
+        co = co.reshape(n, 3)
+        mw = np.array(body.matrix_world, dtype=np.float32)
+        wco = co @ mw[:3, :3].T + mw[:3, 3]
+        z_min = float(wco[:, 2].min())
+        z_max = float(wco[:, 2].max())
+        H = max(0.4, z_max - z_min)
+        cran = wco[wco[:, 2] >= z_max - 0.085 * H]
+        if len(cran) >= 24:
+            x0, x1 = float(np.percentile(cran[:, 0], 2)), float(np.percentile(cran[:, 0], 98))
+            y0, y1 = float(np.percentile(cran[:, 1], 2)), float(np.percentile(cran[:, 1], 98))
+            cx = 0.5 * (x0 + x1)
+            cy = 0.5 * (y0 + y1)
+            rx = max(0.055, 0.5 * (x1 - x0))
+            ry = max(0.060, 0.5 * (y1 - y0))
+            head_len = max(0.14, 0.132 * H)
+            if arm_obj is not None and arm_obj.type == "ARMATURE" and "Head" in arm_obj.data.bones:
+                amw = arm_obj.matrix_world
+                h_head = amw @ arm_obj.data.bones["Head"].head_local
+                h_tail = amw @ arm_obj.data.bones["Head"].tail_local
+                head_len = max(0.14, (h_tail - h_head).length)
+                cz = float(h_head.lerp(h_tail, 0.52).z)
+            else:
+                cz = z_max - 0.48 * head_len
+            rz = max(0.065, 0.48 * head_len)
+            return Vector((cx, cy, cz)), Vector((rx, ry, rz))
+
+    # 2. Exact armature Head + Eyes (when no body mesh is present)
+    if arm_obj is not None and arm_obj.type == "ARMATURE" and "Head" in arm_obj.data.bones:
+        amw = arm_obj.matrix_world
+        bones = arm_obj.data.bones
         h_head = amw @ bones["Head"].head_local
         h_tail = amw @ bones["Head"].tail_local
         head_len = max(0.14, (h_tail - h_head).length)
-    else:
-        h_head = Vector((0.0, 0.0, 1.40))
-        h_tail = Vector((0.0, 0.0, 1.62))
-        head_len = 0.22
+        rx = 0.38 * head_len
+        if "LeftEye" in bones and "RightEye" in bones:
+            ipd = abs((amw @ bones["LeftEye"].head_local).x - (amw @ bones["RightEye"].head_local).x)
+            rx = max(rx, 1.15 * ipd)
+        ry = 0.46 * head_len
+        rz = 0.48 * head_len
+        center = h_head.lerp(h_tail, 0.52)
+        return center, Vector((rx, ry, rz))
 
-    # Estimate skull width from IPD or head height
-    rx = 0.36 * head_len
-    if "LeftEye" in bones and "RightEye" in bones:
-        ipd = abs((amw @ bones["LeftEye"].head_local).x - (amw @ bones["RightEye"].head_local).x)
-        rx = max(rx, 1.15 * ipd)
-    ry = 0.44 * head_len
-    rz = 0.48 * head_len
-    center = h_head.lerp(h_tail, 0.52)
-    return center, Vector((rx, ry, rz))
+    # 3. Placed Smart Markers (works before Generate Rig!)
+    m_neck = get_marker_pos("neck")
+    m_chin = get_marker_pos("chin")
+    m_top = get_marker_pos("head_top")
+    m_eye_l = get_marker_pos("eye_l")
+    m_eye_r = get_marker_pos("eye_r")
+    if m_neck is not None and (m_top is not None or m_chin is not None):
+        h_head = m_neck.lerp(m_chin, 0.25) if m_chin is not None else (m_neck + Vector((0.0, 0.0, 0.05)))
+        if m_top is not None:
+            h_tail = m_top
+        else:
+            h_tail = h_head + Vector((0.0, 0.0, max(0.18, abs(m_chin.z - m_neck.z) * 2.5 if m_chin else 0.21)))
+        head_len = max(0.14, (h_tail - h_head).length)
+        rx = 0.38 * head_len
+        if m_eye_l is not None and m_eye_r is not None:
+            rx = max(rx, 1.15 * abs(m_eye_l.x - m_eye_r.x))
+        ry = 0.46 * head_len
+        rz = 0.48 * head_len
+        center = h_head.lerp(h_tail, 0.52)
+        return center, Vector((rx, ry, rz))
+
+    # 4. Fallback from hair mesh crown itself (standalone hair-only scene!)
+    if hair_pts is not None and len(hair_pts) >= 16:
+        z_top = float(np.percentile(hair_pts[:, 2], 99))
+        crown = hair_pts[hair_pts[:, 2] >= float(np.percentile(hair_pts[:, 2], 70))]
+        if len(crown) >= 16:
+            cx = 0.5 * (float(np.percentile(crown[:, 0], 5)) + float(np.percentile(crown[:, 0], 95)))
+            cy = 0.5 * (float(np.percentile(crown[:, 1], 5)) + float(np.percentile(crown[:, 1], 80)))
+        else:
+            cx = float(np.median(hair_pts[:, 0]))
+            cy = float(np.median(hair_pts[:, 1]))
+        return Vector((cx, cy, z_top - 0.105)), Vector((0.095, 0.100, 0.100))
+
+    return Vector((0.0, 0.0, 1.52)), Vector((0.095, 0.100, 0.100))
 
 
 def _collect_hair_world_points(hair_objs: Sequence[bpy.types.Object]) -> np.ndarray:
@@ -190,6 +314,90 @@ def _collect_hair_world_points(hair_objs: Sequence[bpy.types.Object]) -> np.ndar
     if not chunks:
         return np.zeros((0, 3), dtype=np.float32)
     return np.concatenate(chunks, axis=0)
+
+
+def _trace_vertical_hair_polyline(
+    tail_pts: np.ndarray,
+    segments: int,
+    fallback_root: Vector,
+    fallback_dir: Vector,
+    fallback_len: float,
+    mid_x: Optional[float] = None,
+    snap_center_x: bool = False,
+) -> List[Vector]:
+    """Trace an exact (segments + 1) centerline polyline from hair-tie knot down to tip.
+
+    Isolates the upper attachment knot (hair tie / exit bulge) as pts[0], then steps
+    through descending Z cross-sections using the 20th-80th percentile Y midpoint so
+    the chain stays dead-center inside thick layered hair cards and ponytail arches.
+    """
+    n_pts = segments + 1
+    if len(tail_pts) < 8:
+        d = fallback_dir.normalized() if fallback_dir.length > 1e-4 else Vector((0.0, 0.3, -1.0)).normalized()
+        return [fallback_root + d * (fallback_len * i / segments) for i in range(n_pts)]
+
+    z_hi = float(np.percentile(tail_pts[:, 2], 97))
+    z_lo = float(np.percentile(tail_pts[:, 2], 2))
+    z_span = z_hi - z_lo
+    if z_span < 0.045:
+        # Almost horizontal or very short tuft -> trace radially from closest point to fallback_root
+        r_np = np.array([fallback_root.x, fallback_root.y, fallback_root.z], dtype=np.float32)
+        d0 = np.linalg.norm(tail_pts - r_np[None, :], axis=1)
+        near = tail_pts[np.argsort(d0)[:min(16, len(tail_pts))]]
+        m0 = np.median(near, axis=0)
+        root_p = Vector((float(m0[0]), float(m0[1]), float(m0[2])))
+        return _trace_chain_polyline(tail_pts, root_p, segments, fallback_dir, fallback_len)
+
+    # 1. Hair-tie / Upper Exit Knot (top 4%..18% of hanging tail height)
+    top_band = tail_pts[
+        (tail_pts[:, 2] >= z_hi - 0.18 * z_span) & (tail_pts[:, 2] <= z_hi - 0.03 * z_span)
+    ]
+    if len(top_band) < 6:
+        top_band = tail_pts[tail_pts[:, 2] >= z_hi - 0.25 * z_span]
+    if len(top_band) < 4:
+        top_band = tail_pts
+
+    rx = float(np.median(top_band[:, 0]))
+    if snap_center_x and mid_x is not None and abs(rx - mid_x) < 0.028:
+        rx = mid_x
+    ry = 0.5 * (float(np.percentile(top_band[:, 1], 20)) + float(np.percentile(top_band[:, 1], 80)))
+    rz = float(np.median(top_band[:, 2]))
+    root_pt = Vector((rx, ry, rz))
+
+    # 2. Tip Z (3rd percentile avoids single flyaway hair-card spikes)
+    z_tip = float(np.percentile(tail_pts[:, 2], 3))
+    if root_pt.z - z_tip < 0.03:
+        z_tip = z_lo
+
+    # 3. Trace descending Z cross-sections from hair-tie knot down to tip
+    pts: List[Vector] = [root_pt.copy()]
+    step_z = abs(root_pt.z - z_tip) / max(1, segments)
+    half_band = max(0.014, 0.56 * step_z)
+
+    for i in range(1, n_pts):
+        t = i / segments
+        zi = root_pt.z + (z_tip - root_pt.z) * t
+        sl = tail_pts[np.abs(tail_pts[:, 2] - zi) <= half_band]
+        if len(sl) < 6:
+            sl = tail_pts[np.abs(tail_pts[:, 2] - zi) <= half_band * 1.8]
+        if len(sl) >= 4:
+            px = float(np.median(sl[:, 0]))
+            if snap_center_x and mid_x is not None and abs(px - mid_x) < 0.035:
+                px = 0.30 * px + 0.70 * mid_x
+            py = 0.5 * (float(np.percentile(sl[:, 1], 20)) + float(np.percentile(sl[:, 1], 80)))
+            pts.append(Vector((px, py, zi)))
+        else:
+            prev = pts[-1]
+            pts.append(Vector((prev.x, prev.y, zi)))
+
+    # 4. Gentle 1-pass Laplacian smoothing on interior points (keeps root & tip exact!)
+    if len(pts) >= 3:
+        smoothed = [pts[0]]
+        for i in range(1, len(pts) - 1):
+            smoothed.append(pts[i].lerp(0.5 * (pts[i - 1] + pts[i + 1]), 0.22))
+        smoothed.append(pts[-1])
+        pts = smoothed
+    return pts
 
 
 def _trace_chain_polyline(
@@ -248,7 +456,7 @@ def _trace_chain_polyline(
 
 
 # ---------------------------------------------------------------------------
-# Custom Drawn Hair Guide Empties (ARP-style Click Root -> Tip!)
+# Smart Hair Marker Empties (Multi-Point Draggable Spheres NC_HMKR_<chain>_00..0N!)
 # ---------------------------------------------------------------------------
 def ensure_hair_guide_collection(scene: bpy.types.Scene) -> bpy.types.Collection:
     col = bpy.data.collections.get(HAIR_GUIDE_COLLECTION)
@@ -265,23 +473,93 @@ def ensure_hair_guide_collection(scene: bpy.types.Scene) -> bpy.types.Collection
     return col
 
 
-def get_custom_hair_guides() -> List[Tuple[str, Vector, Vector]]:
-    """Return [(chain_name, root_pos, tip_pos)] for all user-drawn NC_HMKR_* guide pairs."""
-    roots: Dict[str, Vector] = {}
-    tips: Dict[str, Vector] = {}
-    for obj in bpy.data.objects:
+def _parse_hair_marker_name(obj_name: str) -> Optional[Tuple[str, str]]:
+    """Parse 'NC_HMKR_<chain>_<suffix>' -> (chain_name, suffix) or None."""
+    if not obj_name.startswith(HAIR_GUIDE_PREFIX):
+        return None
+    rest = obj_name[len(HAIR_GUIDE_PREFIX):]
+    if "_" not in rest:
+        return None
+    cname, suffix = rest.rsplit("_", 1)
+    if not cname:
+        return None
+    if suffix in {"root", "tip"} or suffix.isdigit():
+        return cname, suffix
+    return None
+
+
+def get_hair_marker_chains(
+    scene: Optional[bpy.types.Scene] = None,
+) -> Dict[str, Tuple[List[Vector], bool]]:
+    """Return {chain_name: ([pt0, pt1, ...], is_legacy_pair)} for all NC_HMKR_* guides.
+
+    Supports both multi-point Smart Hair Markers (`NC_HMKR_Ponytail_00..0N`) and
+    legacy 2-point drawn guides (`_root` / `_tip`).
+    """
+    objs = scene.objects if scene is not None else bpy.data.objects
+    indexed: Dict[str, Dict[int, Vector]] = {}
+    legacy_roots: Dict[str, Vector] = {}
+    legacy_tips: Dict[str, Vector] = {}
+
+    for obj in objs:
+        parsed = _parse_hair_marker_name(obj.name)
+        if parsed is None:
+            continue
+        cname, suffix = parsed
+        pos = obj.matrix_world.translation.copy() if obj.parent is not None else obj.location.copy()
+        if suffix.isdigit():
+            indexed.setdefault(cname, {})[int(suffix)] = pos
+        elif suffix == "root":
+            legacy_roots[cname] = pos
+        elif suffix == "tip":
+            legacy_tips[cname] = pos
+
+    out: Dict[str, Tuple[List[Vector], bool]] = {}
+    for cname in sorted(indexed.keys()):
+        pts_map = indexed[cname]
+        pts = [pts_map[k] for k in sorted(pts_map.keys())]
+        if len(pts) >= 2 and (pts[-1] - pts[0]).length > 0.015:
+            out[cname] = (pts, False)
+
+    for cname in sorted(legacy_roots.keys()):
+        if cname in out:
+            continue
+        if cname in legacy_tips and (legacy_tips[cname] - legacy_roots[cname]).length > 0.015:
+            out[cname] = ([legacy_roots[cname], legacy_tips[cname]], True)
+    return out
+
+
+def get_custom_hair_guides(scene: Optional[bpy.types.Scene] = None) -> List[Tuple[str, Vector, Vector]]:
+    """Return [(chain_name, root_pos, tip_pos)] for all placed NC_HMKR_* hair marker chains."""
+    chains = get_hair_marker_chains(scene)
+    return [(cname, pts[0], pts[-1]) for cname, (pts, _) in chains.items()]
+
+
+def count_hair_marker_chains(scene: Optional[bpy.types.Scene] = None) -> int:
+    return len(get_hair_marker_chains(scene))
+
+
+def clear_hair_markers_for_chain(chain_name: str):
+    """Remove all existing NC_HMKR_<chain_name>_* markers cleanly."""
+    for obj in list(bpy.data.objects):
+        parsed = _parse_hair_marker_name(obj.name)
+        if parsed is not None and parsed[0] == chain_name:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def clear_hair_markers_for_sources(source_names: Set[str]):
+    """Remove existing NC_HMKR_* markers whose novacap_hair_source overlaps source_names."""
+    if not source_names:
+        return
+    for obj in list(bpy.data.objects):
         if not obj.name.startswith(HAIR_GUIDE_PREFIX):
             continue
-        rest = obj.name[len(HAIR_GUIDE_PREFIX):]
-        if rest.endswith("_root"):
-            roots[rest[:-5]] = obj.matrix_world.translation.copy()
-        elif rest.endswith("_tip"):
-            tips[rest[:-4]] = obj.matrix_world.translation.copy()
-    chains: List[Tuple[str, Vector, Vector]] = []
-    for cname in sorted(roots.keys()):
-        if cname in tips and (tips[cname] - roots[cname]).length > 0.015:
-            chains.append((cname, roots[cname], tips[cname]))
-    return chains
+        src_str = str(obj.get("novacap_hair_source", ""))
+        if not src_str:
+            continue
+        tags = {t.strip() for t in src_str.split(",") if t.strip()}
+        if tags & source_names:
+            bpy.data.objects.remove(obj, do_unlink=True)
 
 
 def clear_custom_hair_guides():
@@ -293,67 +571,113 @@ def clear_custom_hair_guides():
         bpy.data.collections.remove(col)
 
 
+def place_hair_chain_markers(
+    scene: bpy.types.Scene,
+    chain_name: str,
+    pts: Sequence[Vector],
+    source_tag: str = "",
+) -> List[bpy.types.Object]:
+    """Place draggable gold SPHERE markers NC_HMKR_<chain>_00 .. _0N along a hair chain."""
+    if len(pts) < 2:
+        return []
+    col = ensure_hair_guide_collection(scene)
+    clear_hair_markers_for_chain(chain_name)
+
+    created: List[bpy.types.Object] = []
+    last_i = len(pts) - 1
+    for i, pos in enumerate(pts):
+        nm = f"{HAIR_GUIDE_PREFIX}{chain_name}_{i:02d}"
+        obj = bpy.data.objects.new(nm, None)
+        obj.empty_display_type = "SPHERE"
+        col.objects.link(obj)
+        obj.location = pos.copy()
+        obj.matrix_world = Matrix.Translation(pos)
+        if i == 0:
+            obj.empty_display_size = 0.015
+            obj.color = (1.0, 0.58, 0.08, 1.0)
+        elif i == last_i:
+            obj.empty_display_size = 0.0095
+            obj.color = (1.0, 0.88, 0.22, 1.0)
+        else:
+            obj.empty_display_size = 0.0115
+            obj.color = (1.0, 0.78, 0.16, 1.0)
+        obj.show_in_front = True
+        obj["novacap_hair_chain"] = chain_name
+        obj["novacap_hair_index"] = i
+        if source_tag:
+            obj["novacap_hair_source"] = source_tag
+        created.append(obj)
+    return created
+
+
 def _create_hair_guide_pair(
     scene: bpy.types.Scene,
     chain_name: str,
     root_pos: Vector,
     tip_pos: Vector,
 ):
-    col = ensure_hair_guide_collection(scene)
-    for suffix, pos, sz, rgba in (
-        ("root", root_pos, 0.014, (1.0, 0.65, 0.1, 1.0)),
-        ("tip",  tip_pos,  0.010, (1.0, 0.88, 0.2, 1.0)),
-    ):
-        nm = f"{HAIR_GUIDE_PREFIX}{chain_name}_{suffix}"
-        obj = bpy.data.objects.get(nm)
-        if obj is None:
-            obj = bpy.data.objects.new(nm, None)
-            obj.empty_display_type = "SPHERE"
-            col.objects.link(obj)
-        obj.location = pos.copy()
-        obj.empty_display_size = sz
-        obj.show_in_front = True
-        obj.color = rgba
+    """Backwards-compatible 2-point guide creator (delegates to multi-point markers)."""
+    place_hair_chain_markers(scene, chain_name, [root_pos, tip_pos], source_tag="Custom")
 
 
 # ---------------------------------------------------------------------------
 # Auto-Fit Hair Chain Specs (Ponytail / Twin Tails / Long Flowing / Bangs)
 # ---------------------------------------------------------------------------
+def _conform_root_tip_to_hair(
+    r_pt: Vector,
+    t_pt: Vector,
+    h_pts: np.ndarray,
+    segments: int,
+) -> List[Vector]:
+    """Build a smooth (segments + 1) polyline between r_pt and t_pt conformed to nearby hair."""
+    if len(h_pts) > 10:
+        vec = t_pt - r_pt
+        vlen = max(0.02, vec.length)
+        u = np.array([vec.x / vlen, vec.y / vlen, vec.z / vlen], dtype=np.float32)
+        r_np = np.array([r_pt.x, r_pt.y, r_pt.z], dtype=np.float32)
+        rel = h_pts - r_np[None, :]
+        proj = rel @ u
+        perp = np.linalg.norm(rel - proj[:, None] * u[None, :], axis=1)
+        tube = h_pts[(proj >= -0.01) & (proj <= vlen + 0.02) & (perp <= 0.055)]
+        if len(tube) >= 12:
+            poly = _trace_chain_polyline(tube, r_pt, segments, vec, vlen)
+            poly[0] = r_pt.copy()
+            poly[-1] = t_pt.copy()
+            return poly
+    return [r_pt.lerp(t_pt, i / segments) for i in range(segments + 1)]
+
+
 def compute_hair_chain_polylines(
     props,
-    arm_obj: bpy.types.Object,
+    arm_obj: Optional[bpy.types.Object] = None,
+    target_hair_objs: Optional[Sequence[bpy.types.Object]] = None,
+    include_existing_markers: bool = True,
+    style_override: Optional[str] = None,
+    scene: Optional[bpy.types.Scene] = None,
 ) -> Dict[str, List[Vector]]:
-    """Compute {chain_name: [joint0, joint1, ..., jointN]} for all preset + custom hair chains."""
+    """Compute {chain_name: [joint0, joint1, ..., jointN]} for hair objects &/or placed guides."""
     chains: Dict[str, List[Vector]] = {}
     segments = max(2, min(8, int(props.hair_chain_segments)))
-    hair_objs = get_assigned_hair_objects(props)
-    skull_c, skull_r = _estimate_skull_ellipsoid(arm_obj)
-    mid_x = skull_c.x
-
-    # 1. Include any user-drawn custom click-to-draw chains first!
+    hair_objs = list(target_hair_objs) if target_hair_objs is not None else get_assigned_hair_objects(props, scene)
     h_pts = _collect_hair_world_points(hair_objs)
-    for cname, r_pt, t_pt in get_custom_hair_guides():
-        # Gently conform interior points to nearby hair vertices if available
-        if len(h_pts) > 10:
-            # Take points within a tube around r_pt -> t_pt
-            vec = t_pt - r_pt
-            vlen = max(0.02, vec.length)
-            u = np.array([vec.x / vlen, vec.y / vlen, vec.z / vlen], dtype=np.float32)
-            r_np = np.array([r_pt.x, r_pt.y, r_pt.z], dtype=np.float32)
-            rel = h_pts - r_np[None, :]
-            proj = rel @ u
-            perp = np.linalg.norm(rel - proj[:, None] * u[None, :], axis=1)
-            tube = h_pts[(proj >= -0.01) & (proj <= vlen + 0.02) & (perp <= 0.055)]
-            if len(tube) >= 12:
-                poly = _trace_chain_polyline(tube, r_pt, segments, vec, vlen)
-                poly[-1] = t_pt.copy()
-                chains[cname] = poly
-                continue
-        chains[cname] = [r_pt.lerp(t_pt, i / segments) for i in range(segments + 1)]
 
-    style = props.hair_style
+    # 1. If placed Smart Hair Markers exist and requested, respect them 100% WYSIWYG!
+    if include_existing_markers:
+        marker_chains = get_hair_marker_chains(scene)
+        if marker_chains:
+            for cname, (m_pts, is_legacy) in marker_chains.items():
+                if is_legacy and len(m_pts) == 2:
+                    chains[cname] = _conform_root_tip_to_hair(m_pts[0], m_pts[1], h_pts, segments)
+                else:
+                    chains[cname] = [p.copy() for p in m_pts]
+            return chains
+
+    style = style_override if style_override is not None else props.hair_style
     if style == "SCALP_ONLY" or not hair_objs or len(h_pts) < 16:
         return chains
+
+    skull_c, skull_r = _estimate_skull_ellipsoid(arm_obj, props=props, hair_pts=h_pts)
+    mid_x = skull_c.x
 
     # Compute normalized ellipsoid distance from skull center for every hair vertex
     sc_np = np.array([skull_c.x, skull_c.y, skull_c.z], dtype=np.float32)
@@ -361,18 +685,36 @@ def compute_hair_chain_polylines(
     norm_rel = (h_pts - sc_np[None, :]) / sr_np[None, :]
     ell_d = np.linalg.norm(norm_rel, axis=1)
 
-    # Hanging hair outside the skull cap (back/ponytail/long hair + front bangs)
-    hang_mask = ell_d > 1.06
+    # Hanging hair outside the skull cap (back/ponytail/long hair vs front bangs/side-fringe)
+    hang_mask = ell_d > 1.08
     hang_pts = h_pts[hang_mask]
-    back_mask = hang_mask & ((h_pts[:, 1] > skull_c.y + 0.35 * skull_r.y) | (h_pts[:, 2] < skull_c.z - 0.80 * skull_r.z))
+    # Back hair MUST actually sit behind the ears/coronal plane (never capture front cheek bangs!)
+    back_mask = hang_mask & (
+        (h_pts[:, 1] > skull_c.y + 0.35 * skull_r.y)
+        | ((h_pts[:, 2] < skull_c.z - 1.15 * skull_r.z) & (h_pts[:, 1] > skull_c.y - 0.15 * skull_r.y))
+    )
     back_pts = h_pts[back_mask]
-    front_mask = hang_mask & (h_pts[:, 1] < skull_c.y - 0.70 * skull_r.y) & (h_pts[:, 2] > skull_c.z - 0.70 * skull_r.z)
+    # True hanging front bangs/fringe (sticks out in front of forehead OR drapes down beside eyes/cheeks)
+    front_mask = (
+        (ell_d > 1.14)
+        & (h_pts[:, 1] < skull_c.y - 0.50 * skull_r.y)
+        & (h_pts[:, 2] < skull_c.z + 0.55 * skull_r.z)
+        & (h_pts[:, 2] > skull_c.z - 1.35 * skull_r.z)
+    )
     front_pts = h_pts[front_mask]
+
+    def _has_real_bangs(fpts: np.ndarray) -> bool:
+        if len(fpts) < 120:
+            return False
+        hi_z = float(np.percentile(fpts[:, 2], 90))
+        lo_z = float(np.percentile(fpts[:, 2], 10))
+        return (hi_z - lo_z) > 0.065 and lo_z < (skull_c.z + 0.10 * skull_r.z)
 
     # Auto-detect hairstyle when style == "AUTO"
     if style == "AUTO":
         if len(hang_pts) < max(20, int(0.04 * len(h_pts))):
             return chains  # Short / crown-only hair -> Scalp Lock Only!
+        has_bangs = _has_real_bangs(front_pts)
         if len(back_pts) >= 30:
             left_n = int(np.sum(back_pts[:, 0] > mid_x + 0.042))
             right_n = int(np.sum(back_pts[:, 0] < mid_x - 0.042))
@@ -382,92 +724,208 @@ def compute_hair_chain_polylines(
             if left_n > 0.22 * len(back_pts) and right_n > 0.22 * len(back_pts) and center_n < 0.28 * len(back_pts):
                 style = "TWINTAILS"
             elif max_back_y > skull_c.y + skull_r.y + 0.055 and center_n >= 0.32 * len(back_pts):
-                style = "BANGS_AND_BACK" if len(front_pts) >= 120 else "PONYTAIL"
+                style = "BANGS_AND_BACK" if has_bangs else "PONYTAIL"
             elif min_back_z < skull_c.z - 1.35 * skull_r.z:
                 style = "LONG_FLOWING"
             else:
-                style = "BANGS_AND_BACK" if len(front_pts) >= 120 else "PONYTAIL"
-        elif len(front_pts) >= 80:
+                style = "BANGS_AND_BACK" if has_bangs else "PONYTAIL"
+        elif has_bangs:
             style = "BANGS_AND_BACK"
         else:
             return chains
 
-    def _surface_root(pts_sub: np.ndarray, fallback: Vector) -> Vector:
-        if len(pts_sub) < 6:
-            return fallback
-        # Root is the cluster median closest to the skull ellipsoid surface (1.0 <= ell_d <= 1.25)
-        nr = (pts_sub - sc_np[None, :]) / sr_np[None, :]
-        ed = np.linalg.norm(nr, axis=1)
-        near = pts_sub[(ed >= 0.90) & (ed <= 1.28)]
-        if len(near) < 4:
-            order = np.argsort(np.abs(ed - 1.05))
-            near = pts_sub[order[:min(24, len(pts_sub))]]
-        med = np.median(near, axis=0)
-        return Vector((float(med[0]), float(med[1]), float(med[2])))
+    def _strict_tail_subset(pts_sub: np.ndarray, min_y_mult: float = 1.04) -> np.ndarray:
+        """Isolate strictly protruding hanging hair outside the back-of-head hair cap thickness."""
+        if len(pts_sub) < 16:
+            return pts_sub
+        ed_sub = np.linalg.norm((pts_sub - sc_np[None, :]) / sr_np[None, :], axis=1)
+        strict = pts_sub[(ed_sub > 1.24) & (pts_sub[:, 1] > skull_c.y + min_y_mult * skull_r.y)]
+        if len(strict) >= 80:
+            return strict
+        medium = pts_sub[(ed_sub > 1.14) & (pts_sub[:, 1] > skull_c.y + 0.85 * skull_r.y)]
+        if len(medium) >= 32:
+            return medium
+        return pts_sub
 
     # --- Build Preset Chains ---
     if style in {"PONYTAIL", "BANGS_AND_BACK"} and len(back_pts) >= 16:
-        # Ponytail root sits where ponytail mass exits the back of the skull (hair tie!)
-        back_ext = back_pts[back_pts[:, 1] > skull_c.y + 0.70 * skull_r.y]
-        if len(back_ext) < 16:
-            back_ext = back_pts
-        root_p = _surface_root(back_ext, Vector((mid_x, skull_c.y + skull_r.y * 0.98, skull_c.z + 0.25 * skull_r.z)))
-        root_p.x = mid_x  # Clean center symmetry for single ponytail
-        chains["Ponytail"] = _trace_chain_polyline(
-            back_ext, root_p, segments, Vector((0.0, 0.45, -0.89)), 0.22
+        tail_pts = _strict_tail_subset(back_pts, min_y_mult=1.04)
+        tail_med_x = float(np.median(tail_pts[:, 0])) if len(tail_pts) else mid_x
+        is_centered = abs(tail_med_x - mid_x) < 0.032
+        cname = "Ponytail" if is_centered else ("Tail_L" if tail_med_x > mid_x else "Tail_R")
+        fb_root = Vector((mid_x if is_centered else tail_med_x, skull_c.y + skull_r.y * 1.40, skull_c.z + 0.30 * skull_r.z))
+        chains[cname] = _trace_vertical_hair_polyline(
+            tail_pts,
+            segments,
+            fallback_root=fb_root,
+            fallback_dir=Vector((0.0, 0.20, -0.98)),
+            fallback_len=0.22,
+            mid_x=mid_x,
+            snap_center_x=is_centered,
         )
 
     elif style == "TWINTAILS":
         for sfx, sign in (("L", +1.0), ("R", -1.0)):
-            side_pts = back_pts[(back_pts[:, 0] - mid_x) * sign > 0.02]
+            side_pts = back_pts[(back_pts[:, 0] - mid_x) * sign > 0.025]
             if len(side_pts) < 12:
-                side_pts = hang_pts[(hang_pts[:, 0] - mid_x) * sign > 0.02]
-            fb_root = Vector((mid_x + sign * skull_r.x * 0.85, skull_c.y + skull_r.y * 0.65, skull_c.z + 0.15 * skull_r.z))
-            root_p = _surface_root(side_pts, fb_root)
-            chains[f"Tail_{sfx}"] = _trace_chain_polyline(
-                side_pts, root_p, segments, Vector((sign * 0.35, 0.35, -0.86)), 0.24
-            )
+                side_pts = hang_pts[(hang_pts[:, 0] - mid_x) * sign > 0.025]
+            if len(side_pts) >= 12:
+                ed_s = np.linalg.norm((side_pts - sc_np[None, :]) / sr_np[None, :], axis=1)
+                strict_s = side_pts[ed_s > 1.28]
+                if len(strict_s) < 40:
+                    strict_s = side_pts
+                fb_root = Vector((mid_x + sign * skull_r.x * 1.05, skull_c.y + skull_r.y * 0.75, skull_c.z + 0.20 * skull_r.z))
+                chains[f"Tail_{sfx}"] = _trace_vertical_hair_polyline(
+                    strict_s,
+                    segments,
+                    fallback_root=fb_root,
+                    fallback_dir=Vector((sign * 0.25, 0.20, -0.94)),
+                    fallback_len=0.24,
+                    mid_x=mid_x,
+                    snap_center_x=False,
+                )
 
     elif style == "LONG_FLOWING":
         # 5 chains around the head: Back_C, Back_L, Back_R, Side_L, Side_R
         specs = [
             ("Back_C", lambda p: (np.abs(p[:, 0] - mid_x) <= 0.045) & (p[:, 1] > skull_c.y + 0.25 * skull_r.y),
-             Vector((mid_x, skull_c.y + skull_r.y * 0.95, skull_c.z - 0.10 * skull_r.z)), Vector((0.0, 0.15, -0.98))),
+             Vector((mid_x, skull_c.y + skull_r.y * 1.15, skull_c.z - 0.05 * skull_r.z)), Vector((0.0, 0.15, -0.98)), True),
             ("Back_L", lambda p: (p[:, 0] > mid_x + 0.030) & (p[:, 1] > skull_c.y + 0.15 * skull_r.y),
-             Vector((mid_x + 0.65 * skull_r.x, skull_c.y + 0.78 * skull_r.y, skull_c.z - 0.10 * skull_r.z)), Vector((0.12, 0.15, -0.98))),
+             Vector((mid_x + 0.75 * skull_r.x, skull_c.y + 0.90 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((0.12, 0.15, -0.98)), False),
             ("Back_R", lambda p: (p[:, 0] < mid_x - 0.030) & (p[:, 1] > skull_c.y + 0.15 * skull_r.y),
-             Vector((mid_x - 0.65 * skull_r.x, skull_c.y + 0.78 * skull_r.y, skull_c.z - 0.10 * skull_r.z)), Vector((-0.12, 0.15, -0.98))),
+             Vector((mid_x - 0.75 * skull_r.x, skull_c.y + 0.90 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((-0.12, 0.15, -0.98)), False),
             ("Side_L", lambda p: (p[:, 0] > mid_x + 0.050) & (p[:, 1] <= skull_c.y + 0.35 * skull_r.y),
-             Vector((mid_x + 0.96 * skull_r.x, skull_c.y - 0.05 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((0.15, -0.10, -0.98))),
+             Vector((mid_x + 1.05 * skull_r.x, skull_c.y - 0.05 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((0.15, -0.10, -0.98)), False),
             ("Side_R", lambda p: (p[:, 0] < mid_x - 0.050) & (p[:, 1] <= skull_c.y + 0.35 * skull_r.y),
-             Vector((mid_x - 0.96 * skull_r.x, skull_c.y - 0.05 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((-0.15, -0.10, -0.98))),
+             Vector((mid_x - 1.05 * skull_r.x, skull_c.y - 0.05 * skull_r.y, skull_c.z - 0.05 * skull_r.z)), Vector((-0.15, -0.10, -0.98)), False),
         ]
-        for cname, pred, fb_root, fb_dir in specs:
+        for cname, pred, fb_root, fb_dir, snap_x in specs:
             sub = hang_pts[pred(hang_pts)] if len(hang_pts) else np.zeros((0, 3), dtype=np.float32)
             if len(sub) >= 12:
-                root_p = _surface_root(sub, fb_root)
-                chains[cname] = _trace_chain_polyline(sub, root_p, segments, fb_dir, 0.28)
+                ed_s = np.linalg.norm((sub - sc_np[None, :]) / sr_np[None, :], axis=1)
+                strict_s = sub[ed_s > 1.18]
+                if len(strict_s) < 32:
+                    strict_s = sub
+                chains[cname] = _trace_vertical_hair_polyline(
+                    strict_s,
+                    segments,
+                    fallback_root=fb_root,
+                    fallback_dir=fb_dir,
+                    fallback_len=0.28,
+                    mid_x=mid_x,
+                    snap_center_x=snap_x,
+                )
 
     # Add lightweight front/side Bangs chains when BANGS_AND_BACK (or LONG_FLOWING with bangs)
     if style in {"BANGS_AND_BACK", "LONG_FLOWING"} and len(front_pts) >= 40:
         bang_segs = max(2, min(3, segments - 1))
         for sfx, sign in (("L", +1.0), ("R", -1.0)):
-            bsub = front_pts[(front_pts[:, 0] - mid_x) * sign >= -0.01]
+            bsub = front_pts[(front_pts[:, 0] - mid_x) * sign >= 0.008]
             if len(bsub) >= 20:
-                # Bangs root sits near upper hairline, tips drape downward across brow/cheek!
-                hi_z = float(np.percentile(bsub[:, 2], 82))
-                lo_z = float(np.percentile(bsub[:, 2], 12))
-                if hi_z - lo_z > 0.035:
-                    top_sl = bsub[bsub[:, 2] >= hi_z - 0.012]
-                    bot_sl = bsub[bsub[:, 2] <= lo_z + 0.015]
-                    r_m = np.median(top_sl, axis=0)
-                    t_m = np.median(bot_sl, axis=0)
-                    r_p = Vector((float(r_m[0]), float(r_m[1]), float(r_m[2])))
-                    t_p = Vector((float(t_m[0]), float(t_m[1]), float(t_m[2])))
-                    if (t_p - r_p).length > 0.035:
-                        chains[f"Bang_{sfx}"] = [r_p.lerp(t_p, i / bang_segs) for i in range(bang_segs + 1)]
+                hi_z = float(np.percentile(bsub[:, 2], 88))
+                lo_z = float(np.percentile(bsub[:, 2], 10))
+                if hi_z - lo_z > 0.04:
+                    fb_b = Vector((mid_x + sign * 0.55 * skull_r.x, skull_c.y - 0.90 * skull_r.y, hi_z))
+                    poly_b = _trace_vertical_hair_polyline(
+                        bsub,
+                        bang_segs,
+                        fallback_root=fb_b,
+                        fallback_dir=Vector((sign * 0.15, -0.15, -0.97)),
+                        fallback_len=hi_z - lo_z,
+                        mid_x=mid_x,
+                        snap_center_x=False,
+                    )
+                    if (poly_b[-1] - poly_b[0]).length > 0.035:
+                        chains[f"Bang_{sfx}"] = poly_b
 
     return chains
+
+
+def auto_mark_selected_hair(
+    context,
+    clear_all: bool = False,
+    explicit_targets: Optional[Sequence[bpy.types.Object]] = None,
+) -> Tuple[bool, str, Dict[str, List[Vector]], List[bpy.types.Object]]:
+    """Auto-mark selected hair mesh(es) with draggable Smart Hair Marker spheres (NC_HMKR_*).
+
+    Works BEFORE or AFTER generating NovaCap_Rig:
+      1. Adds selected hair object(s) to `props.hair_meshes` automatically.
+      2. Traces each hanging strand's exact centerline (hair-tie knot -> arch -> tip).
+      3. Places draggable SPHERE empties (`NC_HMKR_<chain>_00 .. _0N`) you can tweak with G!
+    """
+    props = context.scene.novacap_autorig
+    selected = list(explicit_targets) if explicit_targets is not None else get_selected_hair_objects(context, props)
+
+    if selected:
+        for obj in selected:
+            _add_hair_object_unique(props, obj)
+        target_objs = selected
+        used_selection = True
+    else:
+        target_objs = get_assigned_hair_objects(props, context.scene)
+        if not target_objs:
+            target_objs = auto_detect_hair_objects(context)
+        used_selection = False
+        clear_all = True
+
+    if not target_objs:
+        return (
+            False,
+            "Select your hair mesh in the 3D Viewport first, then click Auto-Mark Selected Hair.",
+            {},
+            [],
+        )
+
+    arm = props.generated_rig
+    if arm is not None and arm.name not in context.scene.objects:
+        arm = None
+
+    chains = compute_hair_chain_polylines(
+        props,
+        arm_obj=arm,
+        target_hair_objs=target_objs,
+        include_existing_markers=False,
+        scene=context.scene,
+    )
+    # If user picked a specific style (e.g. PONYTAIL) on a bangs-only selected mesh, gracefully auto-detect!
+    if not chains and props.hair_style not in {"AUTO", "SCALP_ONLY"}:
+        chains = compute_hair_chain_polylines(
+            props,
+            arm_obj=arm,
+            target_hair_objs=target_objs,
+            include_existing_markers=False,
+            style_override="AUTO",
+            scene=context.scene,
+        )
+
+    source_names = {o.name for o in target_objs}
+    source_tag = ",".join(sorted(source_names))
+    if clear_all:
+        clear_custom_hair_guides()
+    else:
+        clear_hair_markers_for_sources(source_names)
+
+    total_markers = 0
+    for cname, pts in chains.items():
+        created = place_hair_chain_markers(context.scene, cname, pts, source_tag=source_tag)
+        total_markers += len(created)
+
+    obj_names = ", ".join(o.name for o in target_objs)
+    if not chains:
+        if props.hair_style == "SCALP_ONLY":
+            msg = f"'{obj_names}' set to Rigid Scalp Lock (0 dynamic markers)."
+        else:
+            msg = f"'{obj_names}' is short/crown hair -> Rigid Scalp Lock (0 hanging chains detected). Use 'Draw Chain' to add custom strands."
+        props.status_message = msg
+        return True, msg, {}, target_objs
+
+    scope = "selected" if used_selection else "detected"
+    msg = (
+        f"Auto-marked {len(chains)} chain(s) ({total_markers} spheres) on {scope} hair [{obj_names}]: "
+        f"{', '.join(chains.keys())}. Drag any sphere (G) to refine, then click Generate & Skin!"
+    )
+    props.status_message = msg
+    return True, msg, chains, target_objs
 
 
 # ---------------------------------------------------------------------------
@@ -494,18 +952,35 @@ def generate_hair_bones_on_armature(
     context,
     arm_obj: bpy.types.Object,
 ) -> Tuple[bool, str, List[str]]:
-    """Add (or rebuild) dynamic Hair_* bone chains parented to Head on arm_obj."""
+    """Add (or rebuild) dynamic Hair_* bone chains parented to Head on arm_obj.
+
+    100% WYSIWYG: if draggable Smart Hair Marker spheres (`NC_HMKR_*`) exist in the scene,
+    bones are built directly through those exact sphere positions. Otherwise, polylines are
+    auto-computed from assigned hair meshes AND the spheres are placed for easy tweaking.
+    """
     props = context.scene.novacap_autorig
     if arm_obj is None or arm_obj.type != "ARMATURE":
         return False, "Generate or assign a Nova Cap Rig first.", []
     if "Head" not in arm_obj.data.bones:
         return False, "Armature has no 'Head' bone.", []
 
-    # Auto-detect hair meshes if user hasn't added any yet
-    if len(get_assigned_hair_objects(props)) == 0:
+    # Auto-detect hair meshes if user hasn't added any yet and no markers exist
+    existing_markers = get_hair_marker_chains(context.scene)
+    if len(get_assigned_hair_objects(props, context.scene)) == 0 and not existing_markers:
         auto_detect_hair_objects(context)
 
-    chains = compute_hair_chain_polylines(props, arm_obj)
+    chains = compute_hair_chain_polylines(
+        props,
+        arm_obj=arm_obj,
+        include_existing_markers=True,
+        scene=context.scene,
+    )
+
+    # If no spheres were placed yet, automatically place them so user can visually inspect & drag!
+    if not existing_markers and chains:
+        src_tag = ",".join(sorted(o.name for o in get_assigned_hair_objects(props, context.scene)))
+        for cname, pts in chains.items():
+            place_hair_chain_markers(context.scene, cname, pts, source_tag=src_tag)
 
     # Switch cleanly to Edit Mode on arm_obj (safe from any mode or excluded collection!)
     if not ensure_object_in_view_layer(context, arm_obj):
@@ -841,17 +1316,115 @@ class NOVACAP_OT_autorig_hair_remove(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
-    bl_idname = "novacap.autorig_generate_hair"
-    bl_label = "Generate & Skin Hair Chains"
-    bl_description = "Generate dynamic Hair bone chains on the active Nova Cap Rig and bind all hair objects with 100% scalp lock"
+def _resolve_active_rig(context, props) -> Optional[bpy.types.Object]:
+    """Return props.generated_rig if valid in scene, else find an existing NovaCap_Rig."""
+    arm = props.generated_rig
+    if arm is not None and arm.type == "ARMATURE" and arm.name in context.scene.objects and "Head" in arm.data.bones:
+        return arm
+    for obj in context.scene.objects:
+        if obj.type == "ARMATURE" and obj.get("novacap_autorig") and "Head" in obj.data.bones:
+            props.generated_rig = obj
+            return obj
+    act = context.view_layer.objects.active
+    if act is not None and act.type == "ARMATURE" and "Head" in act.data.bones:
+        props.generated_rig = act
+        return act
+    return None
+
+
+class NOVACAP_OT_autorig_auto_mark_hair(bpy.types.Operator):
+    bl_idname = "novacap.autorig_auto_mark_hair"
+    bl_label = "Auto-Mark Selected Hair"
+    bl_description = (
+        "Select your hair mesh(es) in the 3D Viewport and click to auto-place draggable "
+        "Smart Hair Marker spheres along every ponytail, pigtail, long strand, or bang"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        ok, msg, _, _ = auto_mark_selected_hair(context, clear_all=False)
+        if not ok:
+            self.report({"WARNING"}, msg)
+            return {"CANCELLED"}
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class NOVACAP_OT_autorig_quick_rig_selected_hair(bpy.types.Operator):
+    bl_idname = "novacap.autorig_quick_rig_selected_hair"
+    bl_label = "Auto-Mark & Rig Selected Hair"
+    bl_description = (
+        "1-Click workflow: Select your hair mesh(es) -> auto-place draggable Smart Hair Marker spheres "
+        "-> generate Hair_* bone chains on NovaCap_Rig -> bind with 100% rigid scalp lock"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.novacap_autorig
-        arm = props.generated_rig
-        if arm is None or arm.type != "ARMATURE":
-            self.report({"ERROR"}, "Generate a Nova Cap Rig first.")
+        selected_hair = get_selected_hair_objects(context, props)
+
+        # 1. Auto-mark selected hair (or assigned/auto-detected hair if nothing selected)
+        ok_m, msg_m, chains, target_objs = auto_mark_selected_hair(
+            context,
+            clear_all=False,
+            explicit_targets=selected_hair if selected_hair else None,
+        )
+        if not ok_m:
+            self.report({"WARNING"}, msg_m)
+            return {"CANCELLED"}
+
+        # 2. Ensure NovaCap_Rig exists (reuse active rig or build one automatically!)
+        arm = _resolve_active_rig(context, props)
+        built_new_rig = False
+        if arm is None:
+            from .markers import auto_detect_character_meshes, auto_place_all_markers, count_markers
+            from .rig_builder import build_novacap_rig
+
+            if props.body_mesh is None:
+                auto_detect_character_meshes(context)
+                for obj in target_objs:
+                    _add_hair_object_unique(props, obj)
+            if props.body_mesh is None:
+                self.report({"ERROR"}, "Assign a Body Mesh (Step 1) or click Auto-Detect before building a new rig.")
+                return {"CANCELLED"}
+            if count_markers() == 0:
+                auto_place_all_markers(context)
+            ok_r, msg_r, arm = build_novacap_rig(context)
+            if not ok_r or arm is None:
+                self.report({"ERROR"}, msg_r)
+                return {"CANCELLED"}
+            built_new_rig = True
+
+        # 3. Generate Hair_* chains 100% WYSIWYG from the placed draggable spheres & scalp-lock skin!
+        ok_h, msg_h, h_bones = generate_hair_bones_on_armature(context, arm)
+        if not ok_h:
+            self.report({"ERROR"}, msg_h)
+            return {"CANCELLED"}
+
+        skin_info = skin_all_hair_objects(context, arm)
+        arm.show_in_front = True
+
+        rig_note = f"Built '{arm.name}' + " if built_new_rig else ""
+        full = (
+            f"{rig_note}{msg_h} | Bound: {skin_info} | "
+            "Drag any NC_HMKR_* sphere (G) & click 'Generate & Skin Hair Chains' to fine-tune."
+        )
+        props.status_message = full
+        self.report({"INFO"}, full)
+        return {"FINISHED"}
+
+
+class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
+    bl_idname = "novacap.autorig_generate_hair"
+    bl_label = "Generate & Skin Hair Chains"
+    bl_description = "Generate dynamic Hair bone chains from your Hair Markers (WYSIWYG) and bind all hair objects with 100% scalp lock"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.novacap_autorig
+        arm = _resolve_active_rig(context, props)
+        if arm is None:
+            self.report({"ERROR"}, "Generate a Nova Cap Rig first (or click 'Auto-Mark & Rig Selected Hair').")
             return {"CANCELLED"}
         ok, msg, _ = generate_hair_bones_on_armature(context, arm)
         if not ok:
@@ -867,14 +1440,15 @@ class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
 class NOVACAP_OT_autorig_clear_hair(bpy.types.Operator):
     bl_idname = "novacap.autorig_clear_hair"
     bl_label = "Clear Hair Chains & Guides"
-    bl_description = "Remove custom hair guide markers and Hair_* bone chains"
+    bl_description = "Remove all Smart Hair Marker spheres and Hair_* bone chains"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.novacap_autorig
         clear_custom_hair_guides()
-        n = clear_hair_bones_on_armature(context, props.generated_rig) if props.generated_rig else 0
-        msg = f"Cleared custom hair guides and {n} Hair_* bones."
+        arm = _resolve_active_rig(context, props)
+        n = clear_hair_bones_on_armature(context, arm) if arm else 0
+        msg = f"Cleared Smart Hair Markers and {n} Hair_* bones."
         props.status_message = msg
         self.report({"INFO"}, msg)
         return {"FINISHED"}
@@ -885,7 +1459,7 @@ class NOVACAP_OT_autorig_draw_hair_chain(bpy.types.Operator):
 
     bl_idname = "novacap.autorig_draw_hair_chain"
     bl_label = "Draw Hair Chain (Click Root -> Tip)"
-    bl_description = "Click Hair Root (e.g. hair tie / parting), then click Hair Tip in the 3D Viewport to place a custom dynamic hair bone chain"
+    bl_description = "Click Hair Root (e.g. hair tie / parting), then click Hair Tip in the 3D Viewport to place draggable Smart Hair Marker spheres"
     bl_options = {"REGISTER", "UNDO"}
 
     _root_pt: Optional[Vector] = None
@@ -922,8 +1496,10 @@ class NOVACAP_OT_autorig_draw_hair_chain(bpy.types.Operator):
             return {"CANCELLED"}
         props = context.scene.novacap_autorig
         self._trees = []
-        for obj in get_assigned_hair_objects(props):
-            if obj.type == "MESH" and len(obj.data.vertices) > 0:
+        seen: Set[int] = set()
+        for obj in list(get_assigned_hair_objects(props, context.scene)) + get_selected_hair_objects(context, props):
+            if obj.type == "MESH" and len(obj.data.vertices) > 0 and obj.as_pointer() not in seen:
+                seen.add(obj.as_pointer())
                 self._trees.append(build_world_bvhtree(obj))
         if props.body_mesh and props.body_mesh.type == "MESH":
             self._trees.append(build_world_bvhtree(props.body_mesh))
@@ -952,9 +1528,10 @@ class NOVACAP_OT_autorig_draw_hair_chain(bpy.types.Operator):
                 context.area.header_text_set("Nova Cap Hair Chain: Now click HAIR TIP (end of ponytail / strand) | ESC to cancel")
                 return {"RUNNING_MODAL"}
 
-            # Second click = tip! Save custom guide pair (+ X-mirror if enabled)
+            # Second click = tip! Place full multi-point draggable spheres (+ X-mirror if enabled)
             props = context.scene.novacap_autorig
-            existing = [n for n, _, _ in get_custom_hair_guides()]
+            segments = max(2, min(8, int(props.hair_chain_segments)))
+            existing = set(get_hair_marker_chains(context.scene).keys())
             idx = 1
             while f"Custom{idx}" in existing or f"Custom{idx}_L" in existing:
                 idx += 1
@@ -964,19 +1541,22 @@ class NOVACAP_OT_autorig_draw_hair_chain(bpy.types.Operator):
                 b_min, b_max = get_world_bbox(props.body_mesh)
                 mid_x = 0.5 * (b_min.x + b_max.x)
 
+            hair_pool = list(get_assigned_hair_objects(props, context.scene)) + get_selected_hair_objects(context, props)
+            h_pts = _collect_hair_world_points(hair_pool)
+            poly_main = _conform_root_tip_to_hair(self._root_pt, hit, h_pts, segments)
+
             if props.hair_mirror_draw:
-                _create_hair_guide_pair(context.scene, f"Custom{idx}_L", self._root_pt, hit)
-                mr = Vector((2.0 * mid_x - self._root_pt.x, self._root_pt.y, self._root_pt.z))
-                mt = Vector((2.0 * mid_x - hit.x, hit.y, hit.z))
-                _create_hair_guide_pair(context.scene, f"Custom{idx}_R", mr, mt)
-                label = f"Custom{idx}_L/R (mirrored)"
+                place_hair_chain_markers(context.scene, f"Custom{idx}_L", poly_main, source_tag="Custom")
+                poly_m = [Vector((2.0 * mid_x - p.x, p.y, p.z)) for p in poly_main]
+                place_hair_chain_markers(context.scene, f"Custom{idx}_R", poly_m, source_tag="Custom")
+                label = f"Custom{idx}_L/R (mirrored, {len(poly_main)} spheres each)"
             else:
-                _create_hair_guide_pair(context.scene, f"Custom{idx}", self._root_pt, hit)
-                label = f"Custom{idx}"
+                place_hair_chain_markers(context.scene, f"Custom{idx}", poly_main, source_tag="Custom")
+                label = f"Custom{idx} ({len(poly_main)} spheres)"
 
             context.window.cursor_modal_restore()
             context.area.header_text_set(None)
-            msg = f"Placed Hair Chain guide '{label}'. Click 'Generate & Skin Hair Chains' to build bones."
+            msg = f"Placed Smart Hair Markers '{label}'. Drag any sphere (G) or click 'Generate & Skin Hair Chains'."
             props.status_message = msg
             self.report({"INFO"}, msg)
             return {"FINISHED"}
