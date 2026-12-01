@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import bpy
 
+from .hair_physics import discover_hair_chains
+from .hair_rig import get_assigned_hair_objects, get_custom_hair_guides
 from .markers import count_markers, get_marker_pos
 
 
@@ -16,6 +18,23 @@ def _marker_btn(layout, key: str, label: str):
     )
     op.marker_key = key
     op.guided = False
+
+
+class NOVACAP_UL_hair_meshes(bpy.types.UIList):
+    """UIList showing assigned hair meshes (scalp, ponytail, pigtails, bangs) and Blender Curves hair."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        obj = item.mesh
+        if obj is not None:
+            ic = "CURVES_DATA" if obj.type == "CURVES" else "STRANDS"
+            row = layout.row(align=True)
+            row.prop(item, "mesh", text="", icon=ic, emboss=False)
+            if obj.type == "MESH":
+                row.label(text=f"{len(obj.data.vertices)}v")
+            else:
+                row.label(text="Curves")
+        else:
+            layout.prop(item, "mesh", text="", icon="STRANDS")
 
 
 class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
@@ -59,8 +78,25 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
 
         box1.prop(props, "tongue_mesh", text="Tongue Mesh")
 
+        # Hair Meshes & Curves List right inside Step 1!
+        hair_count = len(get_assigned_hair_objects(props))
+        hdr_h = box1.row(align=True)
+        hdr_h.label(text=f"Hair Meshes / Curves ({hair_count})", icon="STRANDS")
+        hdr_h.operator("novacap.autorig_detect_hair", text="Detect", icon="VIEWZOOM")
+        row_hl = box1.row()
+        row_hl.template_list(
+            "NOVACAP_UL_hair_meshes", "",
+            props, "hair_meshes",
+            props, "hair_meshes_index",
+            rows=2,
+            maxrows=4,
+        )
+        col_hb = row_hl.column(align=True)
+        col_hb.operator("novacap.autorig_hair_add_selected", text="", icon="ADD")
+        col_hb.operator("novacap.autorig_hair_remove", text="", icon="REMOVE")
+
         row_opt1 = box1.row(align=True)
-        row_opt1.prop(props, "bind_extra_meshes", text="Clothes / Hair / Brows")
+        row_opt1.prop(props, "bind_extra_meshes", text="Clothes / Brows")
         row_opt1.prop(props, "clean_old_armatures", text="Clean Old Rigs")
 
         # --- STEP 2: SMART MARKERS (CURSOR CLICK LIKE AUTO-RIG PRO) ---
@@ -135,8 +171,9 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
         box3.prop(props, "rig_name", text="Name")
 
         row_rig_opts = box3.row(align=True)
-        row_rig_opts.prop(props, "include_fingers", text="30 Fingers")
-        row_rig_opts.prop(props, "include_face_rig", text="Face / Mouth")
+        row_rig_opts.prop(props, "include_fingers", text="Fingers")
+        row_rig_opts.prop(props, "include_face_rig", text="Face")
+        row_rig_opts.prop(props, "include_hair_rig", text="Hair")
 
         col_act = box3.column(align=True)
         col_act.scale_y = 1.25
@@ -147,9 +184,55 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
         box3.prop(props, "auto_link_retarget")
         box3.operator("novacap.autorig_link_retarget", text="Link 1:1 to Nova Cap Retargeter", icon="LINKED")
 
+        # --- STEP 4: WOMEN'S / LONG HAIR RIGGING & BUILT-IN PHYSICS ---
+        box4 = layout.box()
+        n_chains = len(discover_hair_chains(props.generated_rig)) if props.generated_rig else 0
+        n_guides = len(get_custom_hair_guides())
+        hdr4 = box4.row(align=True)
+        hdr4.prop(
+            props, "show_hair_section",
+            text=f"4. Hair Chains & Physics ({n_chains} chains)",
+            icon="TRIA_DOWN" if props.show_hair_section else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if props.show_hair_section:
+            box4.prop(props, "hair_style", text="Style")
+            row_hc = box4.row(align=True)
+            row_hc.prop(props, "hair_chain_segments")
+            row_hc.prop(props, "hair_mirror_draw", text="X-Mirror")
+
+            row_draw = box4.row(align=True)
+            lbl_draw = f"Draw Hair Chain ({n_guides})" if n_guides else "Draw Hair Chain (Click)"
+            row_draw.operator("novacap.autorig_draw_hair_chain", text=lbl_draw, icon="GREASEPENCIL")
+            row_draw.operator("novacap.autorig_clear_hair", text="", icon="TRASH")
+
+            btn_gh = box4.row()
+            btn_gh.scale_y = 1.1
+            btn_gh.operator("novacap.autorig_generate_hair", text="Generate & Skin Hair Chains", icon="STRANDS")
+
+            box4.separator(factor=0.5)
+            box4.label(text="Hair Animation Physics (Post-Mocap)", icon="PHYSICS")
+            box4.prop(props, "hair_physics_preset", text="Preset")
+
+            grid_p = box4.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            grid_p.prop(props, "hair_gravity")
+            grid_p.prop(props, "hair_stiffness")
+            grid_p.prop(props, "hair_damping")
+            grid_p.prop(props, "hair_wind_strength")
+
+            row_col = box4.row(align=True)
+            row_col.prop(props, "hair_body_collision", text="Body Collision")
+            row_col.prop(props, "hair_substeps", text="Steps")
+
+            col_sim = box4.column(align=True)
+            col_sim.scale_y = 1.2
+            col_sim.operator("novacap.autorig_bake_hair_physics", text="Simulate & Bake Hair Physics", icon="PLAY")
+            row_sim2 = box4.row(align=True)
+            row_sim2.operator("novacap.autorig_bake_hair_cloth", text="Cloth-Proxy Bake", icon="MOD_CLOTH")
+            row_sim2.operator("novacap.autorig_clear_hair_sim", text="Clear Sim", icon="X")
+
         if props.status_message:
             st = layout.box()
-            # Wrap long status cleanly across lines
             msg = props.status_message
             for part in msg.split(" | "):
                 st.label(text=part, icon="INFO")
