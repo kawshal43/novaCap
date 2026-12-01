@@ -21,9 +21,12 @@ from mathutils.kdtree import KDTree
 from .markers import (
     build_world_bvhtree,
     compute_teeth_split_z,
+    ensure_object_in_view_layer,
     get_marker_pos,
     get_mesh_islands,
     get_world_bbox,
+    safe_deselect_all,
+    safe_object_mode,
 )
 from .rig_builder import (
     EYE_BONES,
@@ -475,50 +478,62 @@ def _skin_body_mesh(
             b.use_deform = False
 
     active_deform_bones = [b.name for b in arm_obj.data.bones if b.use_deform]
-
-    if context.mode != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-
-    # Save world transform and run Blender's native ARMATURE_AUTO heat diffusion
-    mw = body_obj.matrix_world.copy()
-    bpy.ops.object.select_all(action="DESELECT")
-    body_obj.select_set(True)
-    arm_obj.select_set(True)
-    context.view_layer.objects.active = arm_obj
+    prev_pose_pos = arm_obj.data.pose_position
+    arm_obj.data.pose_position = "REST"
 
     heat_ok = False
+    repaired = 0
+    total = len(body_obj.data.vertices)
     try:
-        bpy.ops.object.parent_set(type="ARMATURE_AUTO", keep_transform=True)
-        heat_ok = True
-    except Exception as exc:
-        print(f"[NovaCap AutoRig] Heat solver note on {body_obj.name}: {exc} -> using geometric fallback")
-        _clean_armature_modifiers(body_obj, arm_obj, clean_old=False)
+        safe_object_mode(context)
+        ensure_object_in_view_layer(context, body_obj)
+        ensure_object_in_view_layer(context, arm_obj)
 
-    # Ensure exactly one clean Armature modifier with Dual-Quaternion Preserve Volume ON
-    arm_mods = [m for m in body_obj.modifiers if m.type == "ARMATURE" and m.object == arm_obj]
-    if not arm_mods:
-        _clean_armature_modifiers(body_obj, arm_obj, clean_old=False)
-    else:
-        arm_mods[0].name = "NovaCap_Armature"
-        arm_mods[0].use_deform_preserve_volume = True
-        for extra in arm_mods[1:]:
-            body_obj.modifiers.remove(extra)
-    body_obj.matrix_world = mw
+        # Save world transform and run Blender's native ARMATURE_AUTO heat diffusion
+        mw = body_obj.matrix_world.copy()
+        safe_deselect_all(context)
+        body_obj.select_set(True)
+        arm_obj.select_set(True)
+        context.view_layer.objects.active = arm_obj
 
-    # Repair ANY vertices missed by heat weighting (loose eyelashes, caruncles, or heat failure!)
-    repaired, total = _repair_unweighted_vertices(body_obj, arm_obj, active_deform_bones)
+        try:
+            bpy.ops.object.parent_set(type="ARMATURE_AUTO", keep_transform=True)
+            heat_ok = True
+        except Exception as exc:
+            print(f"[NovaCap AutoRig] Heat solver note on {body_obj.name}: {exc} -> using geometric fallback")
+            _clean_armature_modifiers(body_obj, arm_obj, clean_old=False)
 
-    # Cleanly partition Upper Lip / Face vs Lower Lip / Jaw across closed-mouth seams!
-    _refine_face_jaw_weights(body_obj, arm_obj)
+        # Ensure exactly one clean Armature modifier with Dual-Quaternion Preserve Volume ON & proper stack order
+        arm_mods = [m for m in body_obj.modifiers if m.type == "ARMATURE" and m.object == arm_obj]
+        if not arm_mods:
+            _clean_armature_modifiers(body_obj, arm_obj, clean_old=False)
+        else:
+            arm_mods[0].name = "NovaCap_Armature"
+            arm_mods[0].use_deform_preserve_volume = True
+            for extra in arm_mods[1:]:
+                body_obj.modifiers.remove(extra)
+            post_deform_types = {"PARTICLE_SYSTEM", "SUBSURF", "SOLIDIFY", "MASK", "SMOOTH", "CORRECTIVE_SMOOTH"}
+            target_idx = next((i for i, m in enumerate(body_obj.modifiers) if m.type in post_deform_types), None)
+            cur_idx = list(body_obj.modifiers).index(arm_mods[0])
+            if target_idx is not None and cur_idx > target_idx:
+                try:
+                    body_obj.modifiers.move(cur_idx, target_idx)
+                except Exception:
+                    pass
+        body_obj.matrix_world = mw
 
-    # Restore use_deform on Eyes, Teeth, Tongue (keep Root False!)
-    for bname, was_def in saved_deform.items():
-        b = arm_obj.data.bones.get(bname)
-        if b is not None:
-            b.use_deform = (bname != "Root") and was_def
+        # Repair ANY vertices missed by heat weighting (loose eyelashes, caruncles, or heat failure!)
+        repaired, total = _repair_unweighted_vertices(body_obj, arm_obj, active_deform_bones)
+
+        # Cleanly partition Upper Lip / Face vs Lower Lip / Jaw across closed-mouth seams!
+        _refine_face_jaw_weights(body_obj, arm_obj)
+    finally:
+        # ALWAYS restore use_deform & pose_position even if heat solver throws!
+        arm_obj.data.pose_position = prev_pose_pos
+        for bname, was_def in saved_deform.items():
+            b = arm_obj.data.bones.get(bname)
+            if b is not None:
+                b.use_deform = (bname != "Root") and was_def
 
     return {"total": total, "repaired": repaired, "heat_ok": int(heat_ok)}
 
@@ -854,14 +869,15 @@ def bind_character_to_novacap_rig(context) -> Tuple[bool, str]:
     """Run full end-to-end automatic skinning for Body, Eyes, Teeth, Tongue, and Extra Meshes."""
     props = context.scene.novacap_autorig
     body_obj = props.body_mesh
-    if body_obj is None or body_obj.type != "MESH":
-        return False, "Assign a Body Mesh first."
+    if body_obj is None or body_obj.type != "MESH" or body_obj.name not in context.scene.objects:
+        return False, "Assign a Body Mesh in this scene first."
 
     arm_obj = props.generated_rig
-    if arm_obj is None or arm_obj.type != "ARMATURE":
+    if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.name not in context.scene.objects:
         ok, msg, arm_obj = build_novacap_rig(context)
         if not ok or arm_obj is None:
             return False, msg
+    ensure_object_in_view_layer(context, arm_obj)
 
     b_min, b_max = get_world_bbox(body_obj)
     mid_x = 0.5 * (b_min.x + b_max.x)
@@ -892,9 +908,11 @@ def bind_character_to_novacap_rig(context) -> Tuple[bool, str]:
         link_rig_to_novacap_retarget(context, arm_obj)
 
     # Select the rigged armature cleanly in Object Mode
-    bpy.ops.object.select_all(action="DESELECT")
-    arm_obj.select_set(True)
-    context.view_layer.objects.active = arm_obj
+    safe_object_mode(context)
+    safe_deselect_all(context)
+    if ensure_object_in_view_layer(context, arm_obj):
+        arm_obj.select_set(True)
+        context.view_layer.objects.active = arm_obj
 
     summary = (
         f"Bound '{body_obj.name}' ({body_stats['total']}v, {body_stats['repaired']} fallback) | "

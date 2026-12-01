@@ -15,12 +15,16 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import bpy
 import numpy as np
 from bpy_extras import view3d_utils
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 from .markers import (
     build_world_bvhtree,
+    ensure_object_in_view_layer,
     get_marker_pos,
     get_world_bbox,
+    safe_deselect_all,
+    safe_object_mode,
+    unexclude_collection_in_view_layer,
 )
 
 HAIR_GUIDE_COLLECTION = "NovaCap_Hair_Guides"
@@ -44,16 +48,20 @@ _NON_HAIR_KEYWORDS = (
 # ---------------------------------------------------------------------------
 # Hair Object List Helpers & Smart Auto-Detector
 # ---------------------------------------------------------------------------
-def get_assigned_hair_objects(props) -> List[bpy.types.Object]:
-    """Return unique valid MESH/CURVES objects currently in props.hair_meshes."""
+def get_assigned_hair_objects(props, scene: Optional[bpy.types.Scene] = None) -> List[bpy.types.Object]:
+    """Return unique valid MESH/CURVES objects currently in props.hair_meshes (present in scene)."""
     seen: Set[int] = set()
     out: List[bpy.types.Object] = []
+    sc = scene or getattr(bpy.context, "scene", None)
     for item in props.hair_meshes:
         o = item.mesh
-        if o is not None and o.type in {"MESH", "CURVES"} and o.name in bpy.data.objects:
-            if o.as_pointer() not in seen:
-                seen.add(o.as_pointer())
-                out.append(o)
+        if o is None or o.type not in {"MESH", "CURVES"}:
+            continue
+        if sc is not None and o.name not in sc.objects:
+            continue
+        if o.name in bpy.data.objects and o.as_pointer() not in seen:
+            seen.add(o.as_pointer())
+            out.append(o)
     return out
 
 
@@ -252,6 +260,8 @@ def ensure_hair_guide_collection(scene: bpy.types.Scene) -> bpy.types.Collection
             scene.collection.children.link(col)
         except RuntimeError:
             pass
+    if bpy.context and bpy.context.view_layer:
+        unexclude_collection_in_view_layer(bpy.context, col)
     return col
 
 
@@ -497,14 +507,11 @@ def generate_hair_bones_on_armature(
 
     chains = compute_hair_chain_polylines(props, arm_obj)
 
-    # Switch cleanly to Edit Mode on arm_obj to replace old Hair_* bones only
-    prev_mode = context.mode
-    if context.mode != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-    bpy.ops.object.select_all(action="DESELECT")
+    # Switch cleanly to Edit Mode on arm_obj (safe from any mode or excluded collection!)
+    if not ensure_object_in_view_layer(context, arm_obj):
+        return False, f"Armature '{arm_obj.name}' is not in active ViewLayer.", []
+    safe_object_mode(context)
+    safe_deselect_all(context)
     arm_obj.select_set(True)
     context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode="EDIT")
@@ -564,12 +571,10 @@ def clear_hair_bones_on_armature(context, arm_obj: bpy.types.Object) -> int:
     """Remove all Hair_* bones from arm_obj."""
     if arm_obj is None or arm_obj.type != "ARMATURE":
         return 0
-    if context.mode != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-    bpy.ops.object.select_all(action="DESELECT")
+    if not ensure_object_in_view_layer(context, arm_obj):
+        return 0
+    safe_object_mode(context)
+    safe_deselect_all(context)
     arm_obj.select_set(True)
     context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode="EDIT")
@@ -598,13 +603,17 @@ def skin_hair_object(
     if hair_obj is None or arm_obj is None or arm_obj.type != "ARMATURE":
         return "skipped"
 
-    # Case 1: Blender 4.2+ / 5.2 Hair Curves object -> bone-parent cleanly to Head!
+    # Case 1: Blender 4.2+ / 5.2 Hair Curves object -> bone-parent cleanly to Head with EXACT inverse matrix!
     if hair_obj.type == "CURVES":
         mw = hair_obj.matrix_world.copy()
+        bname = "Head" if "Head" in arm_obj.data.bones else arm_obj.data.bones[0].name
+        bone = arm_obj.data.bones[bname]
+        # In Blender, parent_type='BONE' attaches to the bone's TAIL in bone local space!
+        tail_w = arm_obj.matrix_world @ bone.matrix_local @ Matrix.Translation((0.0, bone.length, 0.0))
         hair_obj.parent = arm_obj
         hair_obj.parent_type = "BONE"
-        hair_obj.parent_bone = "Head" if "Head" in arm_obj.data.bones else arm_obj.data.bones[0].name
-        # Keep exact world position so curves hair never jumps!
+        hair_obj.parent_bone = bname
+        hair_obj.matrix_parent_inverse = tail_w.inverted()
         hair_obj.matrix_world = mw
         return f"{hair_obj.name}(curves->Head)"
 
@@ -932,6 +941,9 @@ class NOVACAP_OT_autorig_draw_hair_chain(bpy.types.Operator):
         if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
             return {"PASS_THROUGH"}
         if event.type == "LEFTMOUSE" and event.value == "PRESS":
+            region = context.region
+            if region is None or not (0 <= event.mouse_region_x <= region.width and 0 <= event.mouse_region_y <= region.height):
+                return {"PASS_THROUGH"}
             hit = self._raycast_hair_or_body(context, event)
             if hit is None:
                 return {"RUNNING_MODAL"}

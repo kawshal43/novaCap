@@ -12,12 +12,16 @@ import bpy
 from mathutils import Vector
 
 from .markers import (
+    auto_detect_character_meshes,
     auto_place_all_markers,
     build_world_bvhtree,
     compute_eye_centers_from_meshes,
     compute_teeth_split_z,
+    ensure_object_in_view_layer,
     get_marker_pos,
     get_world_bbox,
+    safe_deselect_all,
+    safe_object_mode,
 )
 
 # Exact bone sets for organized bone collections & skinning roles
@@ -79,8 +83,11 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
     scene = context.scene
     props = scene.novacap_autorig
     body = props.body_mesh
-    if body is None or body.type != "MESH":
-        return False, "Assign a Body Mesh first.", None
+    if body is None or body.type != "MESH" or body.name not in scene.objects:
+        auto_detect_character_meshes(context)
+        body = props.body_mesh
+    if body is None or body.type != "MESH" or body.name not in scene.objects:
+        return False, "Assign a Body Mesh in this scene first.", None
 
     # Ensure core markers exist — auto-place if user hasn't placed any yet!
     if get_marker_pos("spine_root") is None or get_marker_pos("neck") is None:
@@ -154,9 +161,16 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
     hand_tail_l = mid_base_l if mid_base_l is not None else (wrist_l + (wrist_l - elbow_l).normalized() * (0.052 * H))
     hand_tail_r = mid_base_r if mid_base_r is not None else (wrist_r + (wrist_r - elbow_r).normalized() * (0.052 * H))
 
-    # --- Create or replace Armature ---
+    # --- Create or safely reuse Armature in the active ViewLayer ---
     rig_name = (props.rig_name or "NovaCap_Rig").strip() or "NovaCap_Rig"
-    arm_obj = bpy.data.objects.get(rig_name)
+    arm_obj = scene.objects.get(rig_name)
+    if arm_obj is None and props.generated_rig is not None and props.generated_rig.name in scene.objects and props.generated_rig.type == "ARMATURE":
+        arm_obj = props.generated_rig
+    if arm_obj is None:
+        orphan = bpy.data.objects.get(rig_name)
+        if orphan is not None and orphan.type == "ARMATURE":
+            arm_obj = orphan
+
     if arm_obj is not None and arm_obj.type == "ARMATURE":
         arm_data = arm_obj.data
     else:
@@ -164,19 +178,19 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
         arm_obj = bpy.data.objects.new(rig_name, arm_data)
         scene.collection.objects.link(arm_obj)
 
+    if not ensure_object_in_view_layer(context, arm_obj):
+        return False, f"Could not bring armature '{arm_obj.name}' into active ViewLayer.", None
+
     arm_obj.location = Vector((0.0, 0.0, 0.0))
     arm_obj.rotation_euler = (0.0, 0.0, 0.0)
     arm_obj.scale = (1.0, 1.0, 1.0)
     arm_obj.show_in_front = True
     arm_data.display_type = "OCTAHEDRAL"
+    arm_data.pose_position = "POSE"
 
-    # Switch cleanly to Edit Mode on our armature
-    if context.mode != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-    bpy.ops.object.select_all(action="DESELECT")
+    # Switch cleanly to Edit Mode on our armature (works from ANY mode / ViewLayer state!)
+    safe_object_mode(context)
+    safe_deselect_all(context)
     arm_obj.select_set(True)
     context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode="EDIT")

@@ -186,7 +186,8 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
 
         # --- STEP 4: WOMEN'S / LONG HAIR RIGGING & BUILT-IN PHYSICS ---
         box4 = layout.box()
-        n_chains = len(discover_hair_chains(props.generated_rig)) if props.generated_rig else 0
+        active_rig = props.generated_rig if (props.generated_rig and props.generated_rig.name in context.scene.objects) else None
+        n_chains = len(discover_hair_chains(active_rig)) if active_rig else 0
         n_guides = len(get_custom_hair_guides())
         hdr4 = box4.row(align=True)
         hdr4.prop(
