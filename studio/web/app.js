@@ -2518,7 +2518,7 @@
         return;
       }
       if (!state.take) { toast("Load or capture a take first", "err"); return; }
-      const tcpPort = parseInt($("inLiveTcpPort").value, 10) || 19880;
+      const tcpPort = parseInt($("inLiveTcpPort").value, 10) || 19888;
       const ue5On = Boolean($("chkLiveUe5Udp") && $("chkLiveUe5Udp").checked);
       const ue5Port = parseInt($("inUe5UdpPort").value, 10) || 11111;
       const startOff = state.take.start_frame || 0;
@@ -2679,7 +2679,10 @@
       setRunningUI(Boolean(state.queueSnap && state.queueSnap.running));
       toast(d.message, d.ok ? "ok" : "err");
       if (d.take) {
-        const pref = d.take.has_overlay ? "overlay" : (d.take.has_preview ? "preview" : "source");
+        // NEVER jump to an old stale overlay/preview video when capture failed!
+        const pref = d.ok
+          ? (d.take.has_overlay ? "overlay" : (d.take.has_preview ? "preview" : "source"))
+          : "source";
         await activateTake(d.take, pref);
         await loadTakesList();
       }

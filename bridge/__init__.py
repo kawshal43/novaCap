@@ -22,10 +22,10 @@ import time
 import bpy
 from mathutils import Matrix, Vector
 
-BRIDGE_VERSION = "1.4.0"
+BRIDGE_VERSION = "1.4.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 19876
-DEFAULT_LIVE_PORT = 19880
+DEFAULT_LIVE_PORT = 19888
 DEFAULT_STUDIO_ROOT = r"E:\2026\BlendCap-main\BlendCap-main"
 
 _ARKIT_SAMPLE_KEYS = {

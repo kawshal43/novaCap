@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "novacap_bridge"
-version = "1.4.0"
+version = "1.4.1"
 name = "Nova Cap Bridge"
 tagline = "Localhost HTTP + 60fps TCP live stream bridge for Nova Cap"
 maintainer = "Nova Cap"
@@ -22,5 +22,5 @@ tags = [
 ]
 
 [permissions]
-network = "Localhost HTTP (19876) + 60fps TCP live stream (19880)"
+network = "Localhost HTTP (19876) + 60fps TCP live stream (19888)"
 files = "Import BVH, camera sidecars, overlays, and face NPZ"

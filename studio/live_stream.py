@@ -34,7 +34,7 @@ from typing import Any
 import numpy as np
 
 DEFAULT_LIVE_STREAM_HOST = "127.0.0.1"
-DEFAULT_LIVE_STREAM_PORT = 19880
+DEFAULT_LIVE_STREAM_PORT = 19888
 MAX_PACKET_BYTES = 4 * 1024 * 1024
 
 # BVH Y-up (-Z forward) -> Blender Z-up (-Y forward) orthonormal basis change

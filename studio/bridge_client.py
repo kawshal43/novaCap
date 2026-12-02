@@ -93,7 +93,7 @@ class BridgeClient:
     def live_connect(
         self,
         host: str = DEFAULT_BRIDGE_HOST,
-        port: int = 19880,
+        port: int = 19888,
         target_mesh: str = "",
         face_boost: float = 1.0,
         timeout: float = 5.0,

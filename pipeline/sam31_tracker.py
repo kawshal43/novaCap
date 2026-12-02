@@ -261,7 +261,8 @@ def detect_people_yolo_frame(
     if yolo_detector is not None:
         return yolo_detector(bgr)
     model = _get_yolo_detector()
-    res = model.predict(bgr, conf=conf, classes=[0], verbose=False)
+    # Always run Studio click-preview YOLO on CPU so Nova Cap Studio itself uses 0 MB GPU VRAM!
+    res = model.predict(bgr, conf=conf, classes=[0], device="cpu", verbose=False)
     if not res or res[0].boxes is None or len(res[0].boxes) == 0:
         return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
     xyxy = res[0].boxes.xyxy.detach().cpu().numpy().astype(np.float32)

@@ -54,15 +54,21 @@ def load_sam_3d_body(checkpoint_path: str = "", device: str = "cuda", mhr_path: 
 
     model_cfg.freeze()
 
-    # Initialze the model
+    # Initialze the model (load checkpoint via mmap=True first so Windows commit charge stays tiny!)
+    import gc
     model = SAM3DBody(model_cfg)
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False, mmap=True)
+    except Exception:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "state_dict" in checkpoint:
         state_dict = checkpoint["state_dict"]
     else:
         state_dict = checkpoint
     load_state_dict(model, state_dict, strict=False)
+    del state_dict, checkpoint
+    gc.collect()
 
     # [BlendCap non-CUDA .to() patch - keep when re-vendoring the Fast lib]
     # torch-directml (privateuseone) / MPS can't shallow-copy a CPU tensor onto
