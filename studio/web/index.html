@@ -737,6 +737,47 @@
           <button class="btn btn-bridge" id="btnPushBlender">🚀 Send Mocap Data to Blender</button>
           <button class="btn btn-sm" id="btnPushFaceOnly" style="display:none; margin-top:5px;" title="Send ONLY Face Data (ARKit 52 Shape Keys + standalone Face Bones BVH) without Body">😊 Send Face Data Only (No Body)</button>
           <div class="info-strip" id="bridgePushResult" style="display:none;"></div>
+
+          <div class="card" style="margin-top:8px;">
+            <div class="card-title"><span>60 fps Live Viewport Stream</span><span id="liveStreamBadge" style="color:var(--text-dim);">Idle</span></div>
+            <div class="row">
+              <div class="row-label"><span>Blender TCP Port</span><small>Real-time bones + 66 face + ARKit 52</small></div>
+              <input type="number" id="inLiveTcpPort" class="w-sm" value="19880" min="1024" max="65535" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Unreal Engine 5 Live Link UDP</span><small>Broadcast JSON telemetry on 127.0.0.1</small></div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input type="number" id="inUe5UdpPort" class="w-sm" value="11111" min="1024" max="65535" />
+                <label class="switch"><input type="checkbox" id="chkLiveUe5Udp" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-primary btn-sm" id="btnToggleLiveStream" style="flex:1;">⚡ Start 60fps Live Stream</button>
+              <button class="btn btn-sm" id="btnBakeLiveStream" disabled title="Bake the entire take into a Blender 5.2 Slotted Action">🎬 Bake Action</button>
+            </div>
+            <div class="info-strip" id="liveStreamStatusBox" style="margin-top:6px;">Scrub or play Nova Cap Studio to drive Blender &amp; UE5 live at 60 fps, then click Bake Action.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Direct FBX &amp; UE5 MetaHuman Export</span><span>Pro Pipeline</span></div>
+            <div class="row">
+              <div class="row-label"><span>FBX Skeleton Profile</span><small>Auto-renames bones &amp; preserves animation</small></div>
+              <select id="selFbxProfile" style="width:175px;">
+                <option value="ue5_mannequin">UE5 Manny / Quinn</option>
+                <option value="mixamo">Mixamo / Unity</option>
+                <option value="native">NovaCap Native</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Insert Frame-1 T-Pose</span><small>Helps Unity / Cascadeur auto-riggers</small></div>
+              <label class="switch"><input type="checkbox" id="chkFbxTpose" /><span class="switch-track"></span></label>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-success btn-sm" id="btnExportFbx" style="flex:1;">📦 Export FBX</button>
+              <button class="btn btn-sm" id="btnExportLiveLinkCsv" style="flex:1;" title="Export official 61-channel Apple/UE5 MetaHuman Live Link Face CSV">🎭 UE5 Face CSV</button>
+            </div>
+            <div class="info-strip" id="exportProResult" style="display:none; margin-top:6px;"></div>
+          </div>
         </div>
 
         <!-- VIEW 5: TAKES LIBRARY -->
@@ -789,7 +830,7 @@
   </div>
 </div>
 
-<script src="/static/viewport3d.js?v=3.7.0"></script>
-<script src="/static/app.js?v=3.7.0"></script>
+<script src="/static/viewport3d.js?v=3.9.0"></script>
+<script src="/static/app.js?v=3.9.0"></script>
 </body>
 </html>

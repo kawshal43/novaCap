@@ -63,10 +63,13 @@
     showFaceHud: true,
     contactsData: null,
 
-    // Job + Bridge
+    // Job + Bridge + Phase 2 Live 60fps Stream
     running: false,
     bridgeConnected: false,
     bridgePort: 19876,
+    liveStreaming: false,
+    liveFrameInFlight: false,
+    livePendingFrame: null,
     logs: [],
   };
 
@@ -562,6 +565,7 @@
     requestVideoFrame(state.curFrame);
     updateTimecode();
     drawTimeline();
+    pushLiveStreamFrame(Math.max(0, state.curFrame - start));
   }
 
   function updateTimecode() {
@@ -2326,6 +2330,187 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Phase 2: 60 fps Live Bone/Face TCP + UE5 UDP Stream & Pro FBX/CSV Exports
+  // ---------------------------------------------------------------------------
+  function pushLiveStreamFrame(frameIdx) {
+    if (!state.liveStreaming) return;
+    state.livePendingFrame = frameIdx;
+    if (state.liveFrameInFlight) return;
+    state.liveFrameInFlight = true;
+    const sendNext = () => {
+      const f = state.livePendingFrame;
+      state.livePendingFrame = null;
+      if (f === null || !state.liveStreaming) {
+        state.liveFrameInFlight = false;
+        return;
+      }
+      fetch("/api/stream/frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ frame: f }),
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (state.livePendingFrame !== null && state.liveStreaming) sendNext();
+          else state.liveFrameInFlight = false;
+        });
+    };
+    sendNext();
+  }
+
+  function updateLiveStreamUI(running, detail = "") {
+    state.liveStreaming = Boolean(running);
+    const badge = $("liveStreamBadge");
+    const btn = $("btnToggleLiveStream");
+    const bakeBtn = $("btnBakeLiveStream");
+    const box = $("liveStreamStatusBox");
+    if (badge) {
+      badge.textContent = running ? "LIVE 60fps" : "Idle";
+      badge.style.color = running ? "#10b981" : "var(--text-dim)";
+    }
+    if (btn) {
+      btn.textContent = running ? "■ Stop Live Stream" : "⚡ Start 60fps Live Stream";
+      btn.className = running ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+    }
+    if (bakeBtn) bakeBtn.disabled = !running;
+    if (box && detail) {
+      box.className = running ? "info-strip ok" : "info-strip";
+      box.textContent = detail;
+    }
+  }
+
+  if ($("btnToggleLiveStream")) {
+    $("btnToggleLiveStream").addEventListener("click", async () => {
+      if (state.liveStreaming) {
+        try {
+          await api("POST", "/api/stream/stop", {
+            disconnect_blender: true,
+            bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+          });
+          updateLiveStreamUI(false, "Live stream stopped.");
+          toast("Live 60fps stream stopped", "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+        return;
+      }
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const tcpPort = parseInt($("inLiveTcpPort").value, 10) || 19880;
+      const ue5On = Boolean($("chkLiveUe5Udp") && $("chkLiveUe5Udp").checked);
+      const ue5Port = parseInt($("inUe5UdpPort").value, 10) || 11111;
+      const startOff = state.take.start_frame || 0;
+      const initFrame = Math.max(0, state.curFrame - startOff);
+      try {
+        const res = await api("POST", "/api/stream/start", {
+          clip_name: state.take.clip_name,
+          tcp_port: tcpPort,
+          enable_tcp: true,
+          auto_connect_blender: true,
+          bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+          target_mesh: $("selBrMesh").value || "",
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+          enable_ue5_udp: ue5On,
+          ue5_port: ue5Port,
+          initial_frame: initFrame,
+          face_only: Boolean(state.take.is_face_only),
+        });
+        const tcp = res.tcp || {};
+        const parts = [`TCP 127.0.0.1:${tcp.port || tcpPort} (${tcp.n_bones || 0}b / ${tcp.n_arkit || 0} ARKit)`];
+        if (res.blender_connected) parts.push("Blender Auto-Connected");
+        else parts.push("Click Connect in Blender Bridge panel");
+        if (ue5On) parts.push(`UE5 UDP :${ue5Port}`);
+        updateLiveStreamUI(true, parts.join(" · "));
+        toast("60fps Live Stream started!", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
+  if ($("btnBakeLiveStream")) {
+    $("btnBakeLiveStream").addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/stream/bake", {
+          bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+        });
+        toast("Baking full take into Blender 5.2 Action!", "ok");
+        if ($("liveStreamStatusBox")) {
+          $("liveStreamStatusBox").className = "info-strip ok";
+          $("liveStreamStatusBox").textContent = "✓ Full take streamed & baked to Blender 5.2 Slotted Action!";
+        }
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
+  if ($("btnExportFbx")) {
+    $("btnExportFbx").addEventListener("click", async () => {
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const btn = $("btnExportFbx");
+      const outBox = $("exportProResult");
+      const profile = $("selFbxProfile").value || "ue5_mannequin";
+      const addTpose = Boolean($("chkFbxTpose") && $("chkFbxTpose").checked);
+      btn.disabled = true;
+      btn.textContent = "Exporting FBX…";
+      outBox.style.display = "block";
+      outBox.className = "info-strip";
+      outBox.textContent = `Running headless Blender 5.2 FBX export (${profile})…`;
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/export-fbx`, {
+          profile,
+          add_tpose: addTpose,
+          scale: 1.0,
+          include_livelink_csv: Boolean(state.take.has_face && profile === "ue5_mannequin"),
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+        });
+        const fbx = res.fbx || {};
+        const kb = Math.max(1, Math.round((fbx.size_bytes || 0) / 1024));
+        const extra = res.livelink_csv && res.livelink_csv.ok ? ` + ${res.livelink_csv.filename}` : "";
+        outBox.className = "info-strip ok";
+        outBox.textContent = `✓ Exported ${fbx.filename} (${kb} KB · ${fbx.bones || 0} bones · ${fbx.frames || 0}f)${extra}`;
+        toast(`FBX exported (${profile})!`, "ok");
+      } catch (err) {
+        outBox.className = "info-strip err";
+        outBox.textContent = `✕ ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📦 Export FBX";
+      }
+    });
+  }
+
+  if ($("btnExportLiveLinkCsv")) {
+    $("btnExportLiveLinkCsv").addEventListener("click", async () => {
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const btn = $("btnExportLiveLinkCsv");
+      const outBox = $("exportProResult");
+      btn.disabled = true;
+      btn.textContent = "Exporting CSV…";
+      outBox.style.display = "block";
+      outBox.className = "info-strip";
+      outBox.textContent = "Writing 61-channel UE5 MetaHuman Live Link Face CSV…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/export-livelink-csv`, {
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+        });
+        const c = res.csv || {};
+        outBox.className = "info-strip ok";
+        outBox.textContent = `✓ Exported ${c.filename} (${c.frames}f · ${c.matched_arkit}/52 ARKit + 9 head/eye channels @ ${c.fps}fps)`;
+        toast("UE5 Live Link Face CSV exported!", "ok");
+      } catch (err) {
+        outBox.className = "info-strip err";
+        outBox.textContent = `✕ ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎭 UE5 Face CSV";
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // SSE Live Telemetry (GPU + Progress + Queue + Logs)
   // ---------------------------------------------------------------------------
   function applyGpuStats(g) {
@@ -2401,6 +2586,7 @@
     "chkHoldCropped", "chkHandSolver", "rngFingerBoost", "rngFaceBoost",
     "inBridgePort", "chkBrBvh", "chkBrRetarget", "chkBrCam", "chkBrCamBg",
     "chkBrOvl", "chkBrSyncFps", "chkBrFace",
+    "inLiveTcpPort", "inUe5UdpPort", "chkLiveUe5Udp", "selFbxProfile", "chkFbxTpose",
   ];
   let _saveTimer = null;
 

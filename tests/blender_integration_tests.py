@@ -429,6 +429,80 @@ def run_all():
         except Exception as exc:
             check(False, f"apply_face_blendshapes.py crashed in Blender 5.2: {type(exc).__name__}: {exc}")
 
+    # ── TEST 8: Phase 2 60fps Binary TCP Live Stream + 1-Click Slotted Action Bake ──
+    print("\n=== [8] Phase 2 60fps TCP Live Bone/ARKit Stream & Blender 5.2 Bake ===")
+    if os.path.isfile(FACE_BVH) and os.path.isfile(FACE_NPZ):
+        import time as _time
+        from studio.live_stream import LiveBoneStreamServer, prepare_stream_take
+
+        sk_obj.data.shape_keys.animation_data_clear()
+        for kb in sk_obj.data.shape_keys.key_blocks:
+            kb.value = 0.0
+
+        prepared = prepare_stream_take("QA_LiveFace", bvh_path=FACE_BVH, face_npz=FACE_NPZ)
+        # Keep bake snappy in CI by slicing first 140 frames (covers f=120 full blink!)
+        prepared.poses_zup = prepared.poses_zup[:140].copy()
+        prepared.arkit_vals = prepared.arkit_vals[:140].copy()
+        prepared.total_frames = int(prepared.poses_zup.shape[0])
+
+        srv = LiveBoneStreamServer("127.0.0.1", 0)
+        srv.start()
+        srv.set_take(prepared, initial_frame=0)
+        live_arm_name = ""
+        try:
+            st = nc_bridge.start_live_stream("127.0.0.1", srv.port, target_mesh=sk_obj.name, face_boost=1.0)
+            check(st.get("connected") is True, f"Bridge TCP live client connected on port {srv.port}")
+
+            # Wait for schema + initial pose and publish blink frame 120!
+            t0 = _time.monotonic()
+            while (_time.monotonic() - t0) < 4.0:
+                nc_bridge._LIVE_CLIENT.poll_main_thread()
+                if nc_bridge.get_live_status().get("armature"):
+                    break
+                _time.sleep(0.02)
+
+            srv.publish_frame(120)
+            t1 = _time.monotonic()
+            while (_time.monotonic() - t1) < 4.0:
+                nc_bridge._LIVE_CLIENT.poll_main_thread()
+                if nc_bridge.get_live_status().get("last_frame") == 120 and nc_bridge.get_live_status().get("frames_applied", 0) >= 2:
+                    break
+                _time.sleep(0.02)
+
+            lst = nc_bridge.get_live_status()
+            live_arm_name = lst.get("armature", "")
+            live_arm = bpy.data.objects.get(live_arm_name) if live_arm_name else None
+            check(live_arm is not None and len(live_arm.data.bones) == prepared.n_bones,
+                  f"Live TCP created armature '{live_arm_name}' with {len(live_arm.data.bones) if live_arm else 0} bones")
+            live_blink = float(sk_obj.data.shape_keys.key_blocks["eyeBlinkLeft"].value)
+            check(live_blink > 0.85, f"Live TCP drove ARKit eyeBlinkLeft f=120 = {live_blink:.3f} (>0.85)")
+
+            # Request 1-click full-take Bake -> Blender 5.2 Slotted Action
+            req_b = nc_bridge.request_live_bake()
+            check(req_b.get("ok") is True, "Client requested 1-click full-take bake (tag b'R')")
+            t2 = _time.monotonic()
+            while (_time.monotonic() - t2) < 8.0:
+                nc_bridge._LIVE_CLIENT.poll_main_thread()
+                if nc_bridge.get_live_status().get("last_bake", {}).get("ok"):
+                    break
+                _time.sleep(0.02)
+
+            lb = nc_bridge.get_live_status().get("last_bake", {})
+            check(
+                lb.get("ok") is True and lb.get("frames") == 140 and lb.get("bones") == prepared.n_bones and lb.get("face_keys") == 9,
+                f"Live 1-click Blender 5.2 Slotted Action bake: {lb}",
+            )
+            if live_arm is not None and live_arm.animation_data and live_arm.animation_data.action:
+                live_fcs = list(bc_retarget._iter_action_fcurves(live_arm.animation_data.action))
+                has_nan_live = any(not math.isfinite(kp.co.y) for fc in live_fcs for kp in fc.keyframe_points)
+                check(len(live_fcs) > 0 and not has_nan_live,
+                      f"Baked live Action has {len(live_fcs)} F-Curves with 0 NaN/Inf")
+        finally:
+            nc_bridge.stop_live_stream()
+            srv.stop()
+            if live_arm_name and live_arm_name in bpy.data.objects:
+                bpy.data.objects.remove(bpy.data.objects[live_arm_name], do_unlink=True)
+
     # Clean up QA objects
     bpy.data.objects.remove(sk_obj, do_unlink=True)
 

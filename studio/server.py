@@ -29,8 +29,22 @@ from . import (
 )
 from .audio_sync import conform_video_to_cfr, probe_media_extended, sync_clips_by_audio
 from .bridge_client import BridgeClient, launch_blender
+from .exporters import (
+    DEFAULT_UE5_UDP_HOST,
+    DEFAULT_UE5_UDP_PORT,
+    UnrealLiveLinkUDPSender,
+    export_take_fbx,
+    export_ue5_livelink_face_csv,
+)
 from .face_hybrid import reblend_cached_face_npz, wav2arkit_status
 from .gpu_monitor import GpuMonitor
+from .live_stream import (
+    DEFAULT_LIVE_STREAM_HOST,
+    DEFAULT_LIVE_STREAM_PORT,
+    LiveBoneStreamServer,
+    PreparedStreamTake,
+    prepare_stream_take,
+)
 from .runner import (
     BatchQueueManager,
     BvhConfig,
@@ -175,6 +189,9 @@ class _StudioState:
         self.ever_connected: bool = False
         self.last_disconnect_at: float = 0.0
         self.bridge_port: int = DEFAULT_BRIDGE_PORT
+        self.live_stream = LiveBoneStreamServer(DEFAULT_LIVE_STREAM_HOST, DEFAULT_LIVE_STREAM_PORT)
+        self.ue5_udp = UnrealLiveLinkUDPSender(DEFAULT_UE5_UDP_HOST, DEFAULT_UE5_UDP_PORT)
+        self.active_stream_take: PreparedStreamTake | None = None
 
         self.runner = PipelineRunner(
             on_log=self._on_log,
@@ -373,6 +390,8 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        STATE.live_stream.stop()
+        STATE.ue5_udp.stop()
         STATE.gpu_monitor.stop()
         STATE.frame_cache.close_all()
         if STATE.batch_queue.is_running:
@@ -527,6 +546,47 @@ class QueueAddReq(BaseModel):
 
 class SettingsReq(BaseModel):
     settings: dict[str, Any]
+
+
+class StreamStartReq(BaseModel):
+    clip_name: str
+    tcp_port: int = DEFAULT_LIVE_STREAM_PORT
+    enable_tcp: bool = True
+    auto_connect_blender: bool = True
+    bridge_port: int = DEFAULT_BRIDGE_PORT
+    target_mesh: str = ""
+    face_boost: float = 1.0
+    enable_ue5_udp: bool = False
+    ue5_host: str = DEFAULT_UE5_UDP_HOST
+    ue5_port: int = DEFAULT_UE5_UDP_PORT
+    initial_frame: int = 0
+    face_only: bool = False
+
+
+class StreamStopReq(BaseModel):
+    disconnect_blender: bool = True
+    bridge_port: int = DEFAULT_BRIDGE_PORT
+
+
+class StreamFrameReq(BaseModel):
+    frame: int = 0
+
+
+class StreamBakeReq(BaseModel):
+    bridge_port: int = DEFAULT_BRIDGE_PORT
+
+
+class ExportFbxReq(BaseModel):
+    profile: str = "ue5_mannequin"
+    add_tpose: bool = False
+    scale: float = 1.0
+    include_livelink_csv: bool = False
+    face_boost: float = 1.0
+
+
+class ExportLiveLinkCsvReq(BaseModel):
+    face_boost: float = 1.0
+    fps_override: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1569,6 +1629,207 @@ def api_bridge_push(req: BridgePushReq):
     if not ok or not res.get("ok"):
         raise HTTPException(502, res.get("error", "Could not reach Nova Cap Blender Bridge."))
     return res
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: 60 fps Live Bone/Face TCP + UE5 UDP Stream & Pro FBX / Live Link CSV
+# ---------------------------------------------------------------------------
+@app.get("/api/stream/status")
+def api_stream_status():
+    return {
+        "ok": True,
+        "tcp": STATE.live_stream.status(),
+        "udp": STATE.ue5_udp.status(),
+    }
+
+
+@app.post("/api/stream/start")
+def api_stream_start(req: StreamStartReq):
+    take = STATE.resolve_take(req.clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    take.refresh_artifacts()
+
+    bvh_path = take.bvh_path
+    is_face = bool(req.face_only or take.is_face_only())
+    if is_face and take.face_npz:
+        try:
+            bvh_path, _fstem = ensure_face_bvh_sync(
+                take,
+                face_boost=float(req.face_boost or 1.0),
+                smooth_face=float((take.bvh_settings or {}).get("smooth_face", 0.23)),
+            )
+        except Exception:
+            bvh_path = take.find_face_bvh() or take.bvh_path
+
+    if (not bvh_path or not os.path.isfile(bvh_path)) and (not take.face_npz or not os.path.isfile(take.face_npz)):
+        raise HTTPException(400, "No BVH or Face NPZ available for this take. Generate BVH or capture face first.")
+
+    try:
+        prepared = prepare_stream_take(
+            clip_name=take.clip_name,
+            bvh_path=bvh_path if (bvh_path and os.path.isfile(bvh_path)) else None,
+            face_npz=take.face_npz if (take.face_npz and os.path.isfile(take.face_npz)) else None,
+            actor_name=take.bvh_stem or take.clip_name,
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"Could not prepare live stream buffer: {exc}")
+
+    STATE.active_stream_take = prepared
+    blender_connected = False
+    blender_live: dict[str, Any] = {}
+
+    if req.enable_tcp:
+        STATE.live_stream.start(req.tcp_port)
+        STATE.live_stream.set_take(prepared, initial_frame=req.initial_frame)
+        if req.auto_connect_blender:
+            client = BridgeClient(DEFAULT_BRIDGE_HOST, req.bridge_port)
+            ok_c, b_res = client.live_connect(
+                host=DEFAULT_LIVE_STREAM_HOST,
+                port=STATE.live_stream.port,
+                target_mesh=req.target_mesh,
+                face_boost=req.face_boost,
+                timeout=4.0,
+            )
+            blender_connected = bool(ok_c and b_res.get("ok"))
+            blender_live = b_res.get("live_stream", {}) if isinstance(b_res, dict) else {}
+
+    if req.enable_ue5_udp:
+        STATE.ue5_udp.start(host=req.ue5_host, port=req.ue5_port, subject=prepared.actor_name)
+        _emit_ue5_udp_frame(prepared, req.initial_frame)
+
+    return {
+        "ok": True,
+        "tcp": STATE.live_stream.status(),
+        "udp": STATE.ue5_udp.status(),
+        "blender_connected": blender_connected,
+        "blender_live": blender_live,
+    }
+
+
+def _emit_ue5_udp_frame(prepared: PreparedStreamTake, frame_idx: int) -> None:
+    if not STATE.ue5_udp.enabled:
+        return
+    f = max(0, min(prepared.total_frames - 1, int(frame_idx)))
+    arkit_row = prepared.arkit_vals[min(f, len(prepared.arkit_vals) - 1)] if prepared.n_arkit > 0 and len(prepared.arkit_vals) > 0 else None
+    root_pos = prepared.poses_zup[f, 0, :, 3].tolist() if prepared.n_bones > 0 else [0.0, 0.0, 0.0]
+    STATE.ue5_udp.send_frame(
+        frame_idx=f,
+        fps=prepared.fps,
+        arkit_names=prepared.arkit_names,
+        arkit_vals=arkit_row,
+        root_pos=root_pos,
+        subject=prepared.actor_name,
+    )
+
+
+@app.post("/api/stream/stop")
+def api_stream_stop(req: StreamStopReq):
+    if req.disconnect_blender:
+        try:
+            BridgeClient(DEFAULT_BRIDGE_HOST, req.bridge_port).live_disconnect(timeout=2.0)
+        except Exception:
+            pass
+    STATE.live_stream.stop()
+    STATE.ue5_udp.stop()
+    return {
+        "ok": True,
+        "tcp": STATE.live_stream.status(),
+        "udp": STATE.ue5_udp.status(),
+    }
+
+
+@app.post("/api/stream/frame")
+def api_stream_frame(req: StreamFrameReq):
+    if STATE.live_stream.is_running:
+        STATE.live_stream.publish_frame(req.frame)
+    if STATE.ue5_udp.enabled and STATE.active_stream_take is not None:
+        _emit_ue5_udp_frame(STATE.active_stream_take, req.frame)
+    return {"ok": True, "frame": req.frame}
+
+
+@app.post("/api/stream/bake")
+def api_stream_bake(req: StreamBakeReq):
+    if not STATE.live_stream.is_running:
+        raise HTTPException(400, "Live 60fps TCP stream is not running. Start Live Stream first.")
+    ok = STATE.live_stream.trigger_bake()
+    if not ok:
+        raise HTTPException(400, "No Blender client connected to the Live Stream yet. Connect Blender Bridge first.")
+    return {"ok": True, "tcp": STATE.live_stream.status()}
+
+
+@app.post("/api/takes/{clip_name}/export-fbx")
+def api_export_fbx(clip_name: str, req: ExportFbxReq):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    take.refresh_artifacts()
+
+    bvh_path = take.bvh_path
+    if (not bvh_path or not os.path.isfile(bvh_path)) and take.face_npz:
+        try:
+            bvh_path, _ = ensure_face_bvh_sync(
+                take,
+                face_boost=float(req.face_boost or 1.0),
+                smooth_face=float((take.bvh_settings or {}).get("smooth_face", 0.23)),
+            )
+        except Exception as exc:
+            raise HTTPException(400, f"Could not prepare Face BVH for FBX export: {exc}")
+
+    if not bvh_path or not os.path.isfile(bvh_path):
+        raise HTTPException(400, "No BVH generated yet for this take. Generate BVH first.")
+
+    prof = req.profile if req.profile in ("native", "mixamo", "ue5_mannequin") else "native"
+    stem = take.bvh_stem or take.clip_name
+    out_fbx = Path(take.take_dir) / f"{stem}_{prof}.fbx"
+    try:
+        fbx_res = export_take_fbx(
+            bvh_path=bvh_path,
+            output_fbx=out_fbx,
+            profile=prof,
+            add_tpose=bool(req.add_tpose),
+            scale=float(req.scale or 1.0),
+            fps=float(take.video_fps or 0.0),
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"FBX export failed: {exc}")
+
+    csv_res = None
+    if req.include_livelink_csv and take.face_npz and os.path.isfile(take.face_npz):
+        out_csv = Path(take.take_dir) / f"{take.clip_name}_UE5_LiveLinkFace.csv"
+        try:
+            csv_res = export_ue5_livelink_face_csv(
+                face_npz=take.face_npz,
+                out_csv=out_csv,
+                fps_override=float(take.video_fps or 0.0),
+                face_boost=float(req.face_boost or 1.0),
+            )
+        except Exception as exc:
+            csv_res = {"ok": False, "error": str(exc)}
+
+    return {"ok": True, "fbx": fbx_res, "livelink_csv": csv_res}
+
+
+@app.post("/api/takes/{clip_name}/export-livelink-csv")
+def api_export_livelink_csv(clip_name: str, req: ExportLiveLinkCsvReq):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    take.refresh_artifacts()
+    if not take.face_npz or not os.path.isfile(take.face_npz):
+        raise HTTPException(400, "No Face NPZ captured yet for this take. Run Face Capture first.")
+
+    out_csv = Path(take.take_dir) / f"{take.clip_name}_UE5_LiveLinkFace.csv"
+    try:
+        csv_res = export_ue5_livelink_face_csv(
+            face_npz=take.face_npz,
+            out_csv=out_csv,
+            fps_override=float(req.fps_override or take.video_fps or 0.0),
+            face_boost=float(req.face_boost or 1.0),
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"UE5 Live Link CSV export failed: {exc}")
+    return {"ok": True, "csv": csv_res}
 
 
 # Mount static frontend (explicitly register .js & .glb MIME types for Windows ES modules & WebGL)
