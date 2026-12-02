@@ -460,8 +460,16 @@ class RokokoStage3D {
     if (!this.THREE || !this.charRoot || !this.charOrder.length) return;
     const THREE = this.THREE;
 
-    if (!this.skel || !pts) {
+    // Face-Only BVH OR pure Face NPZ (no body): keep character standing upright on floor & animate face live!
+    if (!this.skel || !pts || this.skel.is_face_only) {
       this._resetCharacterToBind();
+      if ((this.skel && this.skel.is_face_only) || this.faceHud) {
+        const posedWorldQ = new Map();
+        for (const b of this.charOrder) {
+          posedWorldQ.set(b.name, this.charBindWorldQ.get(b.name).clone());
+        }
+        this._applyFacialAnim(frameIdx, posedWorldQ);
+      }
       return;
     }
 
@@ -475,7 +483,7 @@ class RokokoStage3D {
 
     // 1. Place Hips cleanly in world space (auto-scaled so feet stay grounded on Y=0!)
     const hipsBone = this.charBones.get("Hips");
-    const hipPt = pts[this.skel.hip_index];
+    const hipPt = (this.skel.hip_index >= 0) ? pts[this.skel.hip_index] : null;
     if (hipsBone && hipPt && this.charHipsParentInv) {
       const worldHip = new THREE.Vector3(
         hipPt[0] * this.heightScale,
@@ -540,8 +548,10 @@ class RokokoStage3D {
     const THREE = this.THREE;
     const fa = (this.skel && this.skel.face_anim) ? this.skel.face_anim : null;
 
-    // Resolve ARKit jawOpen if live Face HUD data is available (HMC / Audio lip-sync)
+    // Resolve ARKit jawOpen, tongueOut & gaze if live Face HUD data is available
     let arkitJawOpen = 0.0;
+    let arkitTongue = 0.0;
+    let arkitGaze = null;
     if (this.faceHud && this.faceHud.values && this.faceHud.values.length > 0) {
       const fStride = Math.max(1, this.faceHud.stride || 1);
       const fIdx = Math.max(0, Math.min(Math.floor(this.frameIndex / fStride), this.faceHud.values.length - 1));
@@ -550,6 +560,13 @@ class RokokoStage3D {
       const jPos = keys.indexOf("jawOpen");
       if (jPos >= 0 && row && row[jPos] !== undefined) {
         arkitJawOpen = Math.max(0, Math.min(1, row[jPos]));
+      }
+      const tPos = keys.indexOf("tongueOut");
+      if (tPos >= 0 && row && row[tPos] !== undefined) {
+        arkitTongue = Math.max(0, Math.min(1, row[tPos]));
+      }
+      if (this.faceHud.gaze && this.faceHud.gaze[fIdx]) {
+        arkitGaze = this.faceHud.gaze[fIdx];
       }
     }
 
@@ -580,7 +597,10 @@ class RokokoStage3D {
     }
 
     // Eye gaze (rotate LeftEye / RightEye smoothly around exact eyeball pivots!)
-    for (const [bName, fKey] of [["LeftEye", "eye_l_delta"], ["RightEye", "eye_r_delta"]]) {
+    for (const [bName, fKey, gYawIdx, gPitchIdx] of [
+      ["LeftEye", "eye_l_delta", 0, 1],
+      ["RightEye", "eye_r_delta", 2, 3],
+    ]) {
       const eyeBone = this.charBones.get(bName);
       if (!eyeBone) continue;
       const bindLoc = this.charBindLocalQ.get(bName);
@@ -593,6 +613,21 @@ class RokokoStage3D {
         const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
         const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch);
         eyeBone.quaternion.copy(bindLoc).multiply(qYaw).multiply(qPitch);
+      } else if (arkitGaze) {
+        const yaw = arkitGaze[gYawIdx] || 0;
+        const pitch = arkitGaze[gPitchIdx] || 0;
+        const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
+        const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch);
+        eyeBone.quaternion.copy(bindLoc).multiply(qYaw).multiply(qPitch);
+      }
+    }
+
+    // Subtle Tongue motion from ARKit tongueOut when driven without BVH
+    const tgBone = this.charBones.get("Tongue");
+    if (tgBone && arkitTongue > 0.02) {
+      const bindPos = this.charBindLocalPos.get("Tongue");
+      if (bindPos) {
+        tgBone.position.set(bindPos.x, bindPos.y + arkitTongue * 0.015, bindPos.z);
       }
     }
   }
@@ -757,7 +792,17 @@ class RokokoStage3D {
 
     const THREE = this.THREE;
     const isXray = this.displayMode === "xray";
-    const s = this.heightScale;
+    const isFaceOnly = Boolean(this.skel && this.skel.is_face_only);
+    const s = isFaceOnly ? 1.0 : this.heightScale;
+    let faceOffsetY = 0.0;
+    let faceOffsetZ = 0.0;
+    if (isFaceOnly && this.charBones.has("Head")) {
+      const hp = this.charBindWorldPos.get("Head");
+      if (hp) {
+        faceOffsetY = hp.y - 0.06;
+        faceOffsetZ = hp.z + 0.05;
+      }
+    }
     const va = new THREE.Vector3();
     const vb = new THREE.Vector3();
     const dir = new THREE.Vector3();
@@ -777,8 +822,8 @@ class RokokoStage3D {
         m.visible = false;
         continue;
       }
-      va.set(pa[0] * s, pa[1] * s, pa[2] * s);
-      vb.set(pb[0] * s, pb[1] * s, pb[2] * s);
+      va.set(pa[0] * s, pa[1] * s + faceOffsetY, pa[2] * s + faceOffsetZ);
+      vb.set(pb[0] * s, pb[1] * s + faceOffsetY, pb[2] * s + faceOffsetZ);
       dir.subVectors(vb, va);
       const len = dir.length();
       if (len < 0.002) {
@@ -790,7 +835,7 @@ class RokokoStage3D {
       m.position.copy(mid);
       q.setFromUnitVectors(up, dir.divideScalar(len));
       m.quaternion.copy(q);
-      const rad = isHand ? 0.0045 : 0.013;
+      const rad = isFaceOnly ? 0.0022 : (isHand ? 0.0045 : 0.013);
       m.scale.set(rad, len, rad);
       m.material.depthTest = !isXray;
       m.renderOrder = isXray ? 10 : 0;
@@ -809,8 +854,8 @@ class RokokoStage3D {
         continue;
       }
       m.visible = true;
-      m.position.set(p[0] * s, p[1] * s, p[2] * s);
-      const r = isHand ? 0.006 : 0.017;
+      m.position.set(p[0] * s, p[1] * s + faceOffsetY, p[2] * s + faceOffsetZ);
+      const r = isFaceOnly ? 0.0042 : (isHand ? 0.006 : 0.017);
       m.scale.setScalar(r);
       m.material.depthTest = !isXray;
       m.renderOrder = isXray ? 11 : 0;
@@ -818,7 +863,7 @@ class RokokoStage3D {
     }
 
     if (this.headHaloMesh) {
-      this.headHaloMesh.visible = this.displayMode === "bones" && Boolean(headPos);
+      this.headHaloMesh.visible = this.displayMode === "bones" && Boolean(headPos) && !isFaceOnly;
       if (headPos) {
         this.headHaloMesh.position.set(headPos.x, headPos.y + 0.085, headPos.z);
       }
@@ -828,7 +873,7 @@ class RokokoStage3D {
   _updateFootRings(pts) {
     if (!this.footRings.length) return;
     for (const r of this.footRings) r.visible = false;
-    if (!pts || !this.skel || !this.skel.joints) return;
+    if (!pts || !this.skel || !this.skel.joints || this.skel.is_face_only) return;
 
     const s = this.heightScale;
     let used = 0;
@@ -971,11 +1016,11 @@ class RokokoStage3D {
         if (p[1] > maxY) maxY = p[1];
       }
       const spanY = maxY - minY;
-      if (spanY > 0 && spanY < 0.65) {
+      if (skel.is_face_only || (spanY > 0 && spanY < 0.65)) {
         this._activePreset = "face";
-        this.distance = 0.75;
-        this.yaw = 0.18;
-        this.pitch = 0.08;
+        this.distance = 0.72;
+        this.yaw = 0.12;
+        this.pitch = 0.05;
       } else {
         this._activePreset = "persp";
         this.distance = 2.85;

@@ -36,6 +36,7 @@ from .runner import (
     CaptureConfig,
     PipelineRunner,
     ProgressEvent,
+    ensure_face_bvh_sync,
 )
 from .skeleton_data import (
     load_2d_keypoints,
@@ -266,6 +267,8 @@ def _serialize_take(t: TakeManifest) -> dict[str, Any]:
     d["has_body"] = bool(t.body_npz and os.path.isfile(t.body_npz))
     d["has_face"] = bool(t.face_npz and os.path.isfile(t.face_npz))
     d["has_bvh"] = bool(t.bvh_path and os.path.isfile(t.bvh_path))
+    d["has_face_bvh"] = bool(t.find_face_bvh())
+    d["is_face_only"] = t.is_face_only()
     d["has_camera"] = bool(t.camera_json and os.path.isfile(t.camera_json))
     d["has_overlay"] = bool(t.overlay_mp4 and os.path.isfile(t.overlay_mp4))
     d["has_preview"] = bool(t.preview_mp4 and os.path.isfile(t.preview_mp4))
@@ -385,6 +388,7 @@ def _shutdown():
 
 class OpenVideoReq(BaseModel):
     video_path: str
+    face_only: bool = False
 
 
 class ProbeReq(BaseModel):
@@ -430,6 +434,7 @@ class RigPresetReq(BaseModel):
 class AnalyzeReq(BaseModel):
     clip_name: str
     preview_step: int = 10
+    capture_body: bool = True
     include_face: bool = False
     backend: str = "GPU"
 
@@ -480,6 +485,7 @@ class BvhReq(BaseModel):
 class BridgePushReq(BaseModel):
     clip_name: str
     port: int = DEFAULT_BRIDGE_PORT
+    face_only_push: bool = False
     import_bvh: bool = True
     armature_name: str = ""
     set_retarget_source: bool = True
@@ -632,6 +638,11 @@ def api_open_video(req: OpenVideoReq):
     info = probe_media_extended(vpath)
     if info["frames"] <= 0:
         raise HTTPException(400, f"OpenCV could not read frames from: {vpath}")
+    default_fmode = (
+        "hmc_hybrid"
+        if (req.face_only and info.get("has_audio") and wav2arkit_status()["available"])
+        else "body_cams"
+    )
     take = create_or_open_take(
         vpath,
         meta={
@@ -639,7 +650,10 @@ def api_open_video(req: OpenVideoReq):
             "frames": info["frames"],
             "width": info["width"],
             "height": info["height"],
+            "has_audio": info.get("has_audio", False),
         },
+        face_only=req.face_only,
+        default_face_mode=default_fmode,
     )
     STATE.takes_by_clip[take.clip_name] = take
     return {"take": _serialize_take(take), "media": info}
@@ -1141,7 +1155,7 @@ def api_take_skeleton(clip_name: str):
         skel_3d = load_npz_3d(take.body_npz)
 
     kp_2d = load_2d_keypoints(take.body_npz) if take.body_npz else None
-    heatmap = load_detection_heatmap(take.boxes_json, take.body_npz, take.video_frames)
+    heatmap = load_detection_heatmap(take.boxes_json, take.body_npz, take.video_frames, face_npz=take.face_npz)
     face_hud = load_face_hud_data(take.face_npz) if take.face_npz else None
     return {
         "clip_name": take.clip_name,
@@ -1170,20 +1184,29 @@ def api_run_analyze(req: AnalyzeReq):
     if STATE.runner.is_running or STATE.batch_queue.is_running:
         raise HTTPException(409, "A capture or export job is already running.")
     take = STATE.resolve_take(req.clip_name)
-    if take is None or not take.video_path or not os.path.isfile(take.video_path):
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    fc = normalize_face_cam(take.face_cam)
+    has_any_video = bool(
+        (take.video_path and os.path.isfile(take.video_path))
+        or (fc.get("video_path") and os.path.isfile(str(fc["video_path"])))
+    )
+    if not has_any_video:
         raise HTTPException(400, "Valid video take required.")
     STATE.frame_cache.close_all()
+    cap_body = bool(req.capture_body)
+    inc_face = bool(req.include_face) or (not cap_body)
     cfg = CaptureConfig(
-        capture_body=True,
-        capture_face=req.include_face,
+        capture_body=cap_body,
+        capture_face=inc_face,
         backend=req.backend,
         preview_step=max(1, req.preview_step),
     )
     STATE.last_progress = {
         "running": True,
         "pct": 1.0,
-        "stage": "Analyze",
-        "detail": "Starting YOLO11 preview...",
+        "stage": "Face Analyze" if not cap_body else "Analyze",
+        "detail": "Starting MediaPipe Face preview..." if not cap_body else "Starting YOLO11 preview...",
         "fps": 0.0,
         "eta_sec": -1.0,
     }
@@ -1336,8 +1359,33 @@ def api_bridge_push(req: BridgePushReq):
     if take is None:
         raise HTTPException(404, "Take not found.")
     take.refresh_artifacts()
-    if req.import_bvh and not take.bvh_path and not (req.apply_face_shapekeys and take.face_npz):
-        raise HTTPException(400, "No BVH generated yet for this take. Generate BVH first.")
+
+    is_face_push = bool(req.face_only_push or take.is_face_only())
+    bvh_to_send = take.bvh_path
+    arm_stem = req.armature_name.strip() or take.bvh_stem or take.clip_name
+
+    if is_face_push:
+        if not take.face_npz and not take.find_face_bvh():
+            raise HTTPException(400, "No Face data captured yet for this take. Run Face Capture first.")
+        if req.import_bvh:
+            try:
+                bvh_to_send, f_stem = ensure_face_bvh_sync(
+                    take,
+                    face_boost=float(req.face_boost or 1.0),
+                    smooth_face=float((take.bvh_settings or {}).get("smooth_face", 0.23)),
+                )
+                if not req.armature_name.strip() or not arm_stem.endswith("_F"):
+                    arm_stem = f_stem
+            except Exception as exc:
+                if not (req.apply_face_shapekeys and take.face_npz):
+                    raise HTTPException(400, str(exc))
+                bvh_to_send = ""
+    else:
+        if req.import_bvh and not bvh_to_send and not (req.apply_face_shapekeys and take.face_npz):
+            raise HTTPException(400, "No BVH generated yet for this take. Generate BVH first.")
+
+    if not (req.import_bvh and bvh_to_send) and not (req.apply_face_shapekeys and take.face_npz) and not (req.import_overlay and take.overlay_mp4):
+        raise HTTPException(400, "Nothing selected to send to Blender (enable BVH Armature or ARKit Face Keys).")
 
     # Map camera view -> specific camera video path for footage background matching
     view_sel = (req.camera_view or "a").lower()
@@ -1351,18 +1399,19 @@ def api_bridge_push(req: BridgePushReq):
     payload = {
         "clip_name": take.clip_name,
         "take_dir": take.take_dir,
+        "face_only": is_face_push,
         "video_path": cam_video_map.get(view_sel, take.video_path),
         "camera_videos": cam_video_map,
         "start_frame": take.start_frame,
         "fps": take.video_fps,
-        "import_bvh": bool(req.import_bvh and take.bvh_path),
-        "bvh_path": take.bvh_path,
-        "armature_name": req.armature_name.strip() or take.bvh_stem or take.clip_name,
+        "import_bvh": bool(req.import_bvh and bvh_to_send),
+        "bvh_path": bvh_to_send,
+        "armature_name": arm_stem,
         "set_retarget_source": bool(req.set_retarget_source),
         "target_rig": req.target_rig.strip(),
-        "import_camera": bool(req.import_camera and take.camera_json),
+        "import_camera": bool(req.import_camera and take.camera_json and not is_face_push),
         "camera_view": view_sel,
-        "camera_json": take.camera_json,
+        "camera_json": "" if is_face_push else take.camera_json,
         "show_camera_footage": bool(req.show_camera_footage),
         "import_overlay": bool(req.import_overlay and take.overlay_mp4),
         "overlay_path": take.overlay_mp4,

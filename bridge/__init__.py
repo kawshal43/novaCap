@@ -20,7 +20,7 @@ import time
 import bpy
 from mathutils import Matrix, Vector
 
-BRIDGE_VERSION = "1.2.1"
+BRIDGE_VERSION = "1.3.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 19876
 DEFAULT_STUDIO_ROOT = r"E:\2026\BlendCap-main\BlendCap-main"
@@ -101,6 +101,19 @@ def _handle_health() -> dict:
     }
 
 
+def _norm_arkit_name(name: str) -> str:
+    """Normalize ARKit shape key names across ARKit, CC4, DAZ, VRM, Faceit & MetaHuman."""
+    s = str(name or "").strip().lower()
+    if s.startswith("_"):
+        s = s.lstrip("_")
+    # Convert trailing _l / .l / _r / .r into left / right before stripping separators
+    if s.endswith(("_l", ".l", "-l")):
+        s = s[:-2] + "left"
+    elif s.endswith(("_r", ".r", "-r")):
+        s = s[:-2] + "right"
+    return "".join(ch for ch in s if ch.isalnum())
+
+
 def _handle_scene() -> dict:
     scene = bpy.context.scene
     armatures = []
@@ -113,8 +126,8 @@ def _handle_scene() -> dict:
             })
         elif obj.type == "MESH" and obj.data and obj.data.shape_keys:
             blocks = obj.data.shape_keys.key_blocks
-            lower_names = {b.name.lstrip("_").lower() for b in blocks}
-            matches = sum(1 for k in _ARKIT_SAMPLE_KEYS if k in lower_names)
+            norm_names = {_norm_arkit_name(b.name) for b in blocks}
+            matches = sum(1 for k in _ARKIT_SAMPLE_KEYS if k in norm_names)
             shapekey_meshes.append({
                 "name": obj.name,
                 "total_keys": max(0, len(blocks) - 1),
@@ -255,12 +268,30 @@ def _standalone_create_cameras(rig, camera_json: str, stem: str, view_sel: str,
     return created
 
 
+def _find_best_arkit_mesh() -> object | None:
+    """Auto-find the scene mesh with the most ARKit shape keys when no target mesh was specified."""
+    best_obj = None
+    best_score = 0
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or not obj.data or not obj.data.shape_keys:
+            continue
+        norms = {_norm_arkit_name(b.name) for b in obj.data.shape_keys.key_blocks}
+        score = sum(1 for k in _ARKIT_SAMPLE_KEYS if k in norms)
+        if score > best_score:
+            best_score = score
+            best_obj = obj
+    return best_obj if best_score >= 3 else None
+
+
 def _apply_face_shapekeys(face_npz: str, target_mesh_name: str, face_boost: float) -> tuple[str, int, int]:
     import numpy as np
 
     obj = bpy.data.objects.get(target_mesh_name) if target_mesh_name else bpy.context.active_object
     if obj is None or obj.type != "MESH" or obj.data.shape_keys is None:
-        raise ValueError("No mesh with Shape Keys selected or found.")
+        if not target_mesh_name:
+            obj = _find_best_arkit_mesh()
+    if obj is None or obj.type != "MESH" or obj.data.shape_keys is None:
+        raise ValueError("No mesh with ARKit Shape Keys found in scene.")
 
     face = np.load(face_npz, allow_pickle=True)
     blendshapes = face["face_blendshapes"]
@@ -270,10 +301,18 @@ def _apply_face_shapekeys(face_npz: str, target_mesh_name: str, face_boost: floa
     sk_blocks = obj.data.shape_keys.key_blocks
     sk_map = {sk.name: sk for sk in sk_blocks}
     sk_lower = {sk.name.lower(): sk for sk in sk_blocks}
+    sk_norm = {_norm_arkit_name(sk.name): sk for sk in sk_blocks}
     matched: list[tuple[int, object]] = []
+    used_sk: set[str] = set()
     for i, bs in enumerate(bs_names):
-        sk = sk_map.get(bs) or sk_map.get(f"_{bs}") or sk_lower.get(bs.lower())
-        if sk is not None:
+        sk = (
+            sk_map.get(bs)
+            or sk_map.get(f"_{bs}")
+            or sk_lower.get(bs.lower())
+            or sk_norm.get(_norm_arkit_name(bs))
+        )
+        if sk is not None and sk.name not in used_sk:
+            used_sk.add(sk.name)
             matched.append((i, sk))
     if not matched:
         raise ValueError(f"No ARKit Shape Keys matched on '{obj.name}'.")
@@ -312,16 +351,21 @@ def _apply_face_shapekeys(face_npz: str, target_mesh_name: str, face_boost: floa
     for col_i, (_bs_idx, sk) in enumerate(matched):
         dp = f'key_blocks["{sk.name}"].value'
         fc = fc_by_path.get(dp)
-        if fc is None:
-            continue
-        kps = fc.keyframe_points
-        if len(kps) > 0:
-            kps.clear()
-        kps.add(n_frames)
-        coords[1::2] = vals[:, col_i]
-        kps.foreach_set("co", coords)
-        fc.update()
-        written += 1
+        if fc is not None:
+            kps = fc.keyframe_points
+            if len(kps) > 0:
+                kps.clear()
+            kps.add(n_frames)
+            coords[1::2] = vals[:, col_i]
+            kps.foreach_set("co", coords)
+            fc.update()
+            written += 1
+        else:
+            # Safe fallback if action slot structure differs
+            for f_i in range(n_frames):
+                sk.value = float(vals[f_i, col_i])
+                sk.keyframe_insert(data_path="value", frame=f_i + 1)
+            written += 1
 
     return obj.name, written, n_frames
 
@@ -382,6 +426,13 @@ def _handle_import(payload: dict) -> dict:
             imported_rig["blendcap_source_video"] = clip_name
             if payload.get("take_dir"):
                 imported_rig["blendcap_studio_take"] = str(payload["take_dir"])
+            is_face_rig = bool(
+                payload.get("face_only")
+                or ("Head" in imported_rig.data.bones and "Hips" not in imported_rig.data.bones)
+            )
+            if is_face_rig:
+                imported_rig["blendcap_face_only"] = True
+                res["face_only"] = True
             res["armature"] = imported_rig.name
 
             if payload.get("set_retarget_source") and hasattr(scene, "blendcap_retarget_source"):
@@ -392,6 +443,10 @@ def _handle_import(payload: dict) -> dict:
                     res["warnings"].append(f"Could not set Retarget Source: {err}")
 
             target_rig_name = str(payload.get("target_rig") or "").strip()
+            if not target_rig_name and hasattr(scene, "novacap_autorig"):
+                auto_rig = getattr(scene.novacap_autorig, "generated_rig", None)
+                if auto_rig is not None and auto_rig.name in scene.objects and auto_rig != imported_rig:
+                    target_rig_name = auto_rig.name
             if target_rig_name and hasattr(scene, "blendcap_retarget_target"):
                 t_obj = bpy.data.objects.get(target_rig_name)
                 if t_obj is not None and t_obj.type == "ARMATURE":
@@ -453,8 +508,15 @@ def _handle_import(payload: dict) -> dict:
                 res["face_mesh"] = mesh_name
                 res["face_keys_matched"] = matched_n
                 res["face_frames"] = n_frames
+                # Update timeline end when Face-Only shape keys are pushed without a BVH
+                if n_frames > 0 and imported_rig is None:
+                    scene.frame_start = 1
+                    scene.frame_end = max(scene.frame_end, n_frames)
             except Exception as err:
-                res["warnings"].append(f"Face shape keys skipped: {err}")
+                if imported_rig is not None:
+                    res["warnings"].append(f"Face Bones BVH ready (no ARKit Shape Key mesh matched: {err})")
+                else:
+                    return {"ok": False, "error": f"Could not apply ARKit Face Shape Keys: {err}"}
 
     # 4. Load 2D Overlay Preview Plane
     if payload.get("import_overlay") and payload.get("overlay_path"):

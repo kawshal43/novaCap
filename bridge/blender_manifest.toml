@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "novacap_bridge"
-version = "1.2.1"
+version = "1.3.0"
 name = "Nova Cap Bridge"
 tagline = "Localhost bridge for Nova Cap multi-cam GPU mocap studio"
 maintainer = "Nova Cap"

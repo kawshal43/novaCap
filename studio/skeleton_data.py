@@ -319,8 +319,12 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         u = vec / nrm
         return [round(float(u[0]), 4), round(float(u[1]), 4), round(float(u[2]), 4)]
 
-    # Filter out dense facial micro-bones from the 3D body viewport to keep it crisp
-    keep_indices = [i for i, j in enumerate(joints) if j["group"] != "F"]
+    # Detect standalone Face-Only BVH (Head + face bones, no Hips/body)
+    is_face_only = not any(j["name"].lower() == "hips" for j in joints)
+
+    # Filter out dense facial micro-bones on full-body rigs to keep body viewport crisp;
+    # keep all facial bones on standalone Face-Only BVHs so 3D Face Bones view works cleanly!
+    keep_indices = list(range(len(joints))) if is_face_only else [i for i, j in enumerate(joints) if j["group"] != "F"]
     remap = {old: new for new, old in enumerate(keep_indices)}
 
     out_joints = []
@@ -376,12 +380,17 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
             face_anim["tongue_rot"] = np.round(_mat_to_quat_batch(tg_local_r).astype(np.float64), 3).tolist()
 
     # Track hip/root center for camera follow + exact rest Hips height for floor-accurate character scaling
-    hip_idx = next((i for i, j in enumerate(out_joints) if j["name"].lower() == "hips"), 0)
-    hip_old = keep_indices[hip_idx] if keep_indices else 0
-    rest_hips_y = round(float(rest_pos[hip_old, 1]), 4)
+    if is_face_only:
+        hip_idx = -1
+        rest_hips_y = 0.0
+    else:
+        hip_idx = next((i for i, j in enumerate(out_joints) if j["name"].lower() == "hips"), 0)
+        hip_old = keep_indices[hip_idx] if keep_indices else 0
+        rest_hips_y = round(float(rest_pos[hip_old, 1]), 4)
 
     return {
         "source": "bvh",
+        "is_face_only": is_face_only,
         "fps": fps,
         "total_frames": total_frames,
         "stride": stride,
@@ -504,7 +513,12 @@ def load_2d_keypoints(body_npz: str) -> dict[str, Any] | None:
         return None
 
 
-def load_detection_heatmap(boxes_json: str, body_npz: str, total_frames: int) -> list[int]:
+def load_detection_heatmap(
+    boxes_json: str,
+    body_npz: str,
+    total_frames: int,
+    face_npz: str = "",
+) -> list[int]:
     """Return a compact per-frame detection status array: 1=detected, 0=missing, -1=unsampled."""
     n = max(1, int(total_frames or 1))
     # Prefer full body NPZ when available
@@ -515,6 +529,16 @@ def load_detection_heatmap(boxes_json: str, body_npz: str, total_frames: int) ->
                 kp = np.asarray(npz["keypoints_2d"], dtype=np.float32)
                 present = (np.abs(kp).sum(axis=(1, 2)) > 1.0).astype(int).tolist()
                 return present
+        except Exception:
+            pass
+
+    # Face-Only capture heatmap from face_frames.npz!
+    if face_npz and os.path.isfile(face_npz):
+        try:
+            npz = np.load(face_npz, allow_pickle=True)
+            if "face_detected" in npz.files:
+                det = np.asarray(npz["face_detected"], dtype=bool)
+                return [1 if bool(v) else 0 for v in det]
         except Exception:
             pass
 
@@ -551,12 +575,12 @@ _ARKIT_HUD_TRACKS = [
     ("mouthFunnel", "Funnel"),
     ("mouthPucker", "Pucker"),
     ("cheekPuff", "Cheek Puff"),
-    ("mouthStretchLeft", "Stretch L"),
+    ("tongueOut", "Tongue Out"),
 ]
 
 
 def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] | None:
-    """Return compact per-frame ARKit expression weights for live Studio HUD meters."""
+    """Return compact per-frame ARKit expression weights + eye gaze for live Studio HUD & 3D Face preview."""
     if not face_npz or not os.path.isfile(face_npz):
         return None
     try:
@@ -577,13 +601,26 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
         stride = 1
         if total > max_frames:
             stride = max(1, int(math.ceil(total / max_frames)))
-            bs = bs[::stride]
+            bs_sub = bs[::stride]
             detected = detected[::stride]
+        else:
+            bs_sub = bs
+
+        # Derive compact [yaw_l, pitch_l, yaw_r, pitch_r] from ARKit eyeLook* for Face-Only 3D preview!
+        def _col(k: str) -> np.ndarray:
+            ci = name_to_idx.get(k)
+            return np.clip(bs_sub[:, ci], 0.0, 1.0) if ci is not None else np.zeros(len(bs_sub), dtype=np.float32)
+
+        yaw_l = (_col("eyeLookOutLeft") - _col("eyeLookInLeft")) * 0.45
+        pitch_l = (_col("eyeLookUpLeft") - _col("eyeLookDownLeft")) * 0.35
+        yaw_r = (_col("eyeLookInRight") - _col("eyeLookOutRight")) * 0.45
+        pitch_r = (_col("eyeLookUpRight") - _col("eyeLookDownRight")) * 0.35
+        gaze = np.stack([yaw_l, pitch_l, yaw_r, pitch_r], axis=1)
 
         cols = [i for i, _ in chosen]
         keys = [k for k, _ in chosen]
         labels = [lbl for _, lbl in chosen]
-        vals = np.clip(bs[:, cols], 0.0, 1.0)
+        vals = np.clip(bs_sub[:, cols], 0.0, 1.0)
         return {
             "fps": fps,
             "total_frames": total,
@@ -592,6 +629,7 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
             "keys": keys,
             "labels": labels,
             "values": np.round(vals, 3).tolist(),
+            "gaze": np.round(gaze, 3).tolist(),
         }
     except Exception:
         return None
