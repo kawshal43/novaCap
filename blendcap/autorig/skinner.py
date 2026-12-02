@@ -912,6 +912,234 @@ def _paint_smooth_facial_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.
     return modified
 
 
+def _point_seg_dist_and_t(p: Vector, a: Vector, b: Vector) -> Tuple[float, float]:
+    ab = b - a
+    len_sq = ab.length_squared
+    if len_sq < 1e-12:
+        return (p - a).length, 0.0
+    t = max(0.0, min(1.0, (p - a).dot(ab) / len_sq))
+    proj = a + ab * t
+    return (p - proj).length, t
+
+
+def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Object) -> int:
+    """Eliminate cross-finger heat-diffusion weight leaks (e.g. Ring <-> Pinky webbing/tearing).
+
+    Vertices on a finger shaft (past the knuckle webbing) are strictly isolated to their
+    single closest finger chain (1/2/3), while palm/webbing saddles keep smooth Hand + *1 blends
+    with zero distal (*2/*3) neighbor bleeding.
+    """
+    mesh = body_obj.data
+    mw_mesh = body_obj.matrix_world
+    mw_arm = arm_obj.matrix_world
+    vgroups = body_obj.vertex_groups
+    vg_by_name = {vg.name: vg for vg in vgroups}
+    bones = arm_obj.data.bones
+    finger_names = ("Thumb", "Index", "Middle", "Ring", "Pinky")
+    cleaned = 0
+
+    for side in ("Left", "Right"):
+        hand_name = f"{side}Hand"
+        hand_vg = vg_by_name.get(hand_name)
+        finger_chains: Dict[str, List[Tuple[str, int, Vector, Vector]]] = {}
+        vg_to_finger: Dict[int, Tuple[str, int]] = {}
+
+        for fn in finger_names:
+            chain = []
+            for p_idx in (1, 2, 3):
+                bname = f"{side}Hand{fn}{p_idx}"
+                b = bones.get(bname)
+                if b is None:
+                    continue
+                vg = vg_by_name.get(bname)
+                if vg is None:
+                    vg = vgroups.new(name=bname)
+                    vg_by_name[bname] = vg
+                h_w = mw_arm @ b.head_local
+                t_w = mw_arm @ b.tail_local
+                chain.append((bname, vg.index, h_w, t_w))
+                vg_to_finger[vg.index] = (fn, p_idx)
+            if chain:
+                finger_chains[fn] = chain
+
+        if len(finger_chains) < 2:
+            continue
+
+        all_finger_vg_idxs = set(vg_to_finger.keys())
+
+        for v in mesh.vertices:
+            cur_w: Dict[int, float] = {}
+            has_finger = False
+            for g in v.groups:
+                if g.weight > 1e-4:
+                    cur_w[g.group] = g.weight
+                    if g.group in all_finger_vg_idxs:
+                        has_finger = True
+            if not has_finger:
+                continue
+
+            p = mw_mesh @ v.co
+            best_fn = None
+            best_d = 1e9
+            best_t_chain = 0.0
+            for fn, chain in finger_chains.items():
+                d_min = 1e9
+                for _bn, _vgi, hw, tw in chain:
+                    d, _ = _point_seg_dist_and_t(p, hw, tw)
+                    if d < d_min:
+                        d_min = d
+                if d_min < best_d:
+                    best_d = d_min
+                    best_fn = fn
+                    # Projection along entire finger chain (knuckle -> tip)
+                    _, best_t_chain = _point_seg_dist_and_t(p, chain[0][2], chain[-1][3])
+
+            if best_fn is None:
+                continue
+
+            best_chain = finger_chains[best_fn]
+            best_vgs = [item[1] for item in best_chain]
+            changed = False
+
+            # Smooth ramp across the knuckle webbing saddle [0.04 .. 0.22]:
+            #   - t >= 0.22 (finger shaft & tip): 0.0 neighbor finger weight (100% isolated!)
+            #   - 0.04 < t < 0.22 (webbing transition): smooth cosine fade of neighbor *1 weight (0% *2/*3)
+            #   - t <= 0.04 (palm/knuckle base): keep smooth Hand + *1 blend, still 0% neighbor *2/*3
+            if best_t_chain >= 0.22:
+                neighbor_keep = 0.0
+            elif best_t_chain > 0.04:
+                u_ramp = (best_t_chain - 0.04) / 0.18
+                neighbor_keep = 0.5 * (1.0 + math.cos(math.pi * u_ramp))
+            else:
+                neighbor_keep = 1.0
+
+            for gi in list(cur_w.keys()):
+                info = vg_to_finger.get(gi)
+                if info is None or info[0] == best_fn:
+                    continue
+                # Distal phalanges (*2, *3) must NEVER leak onto another finger at any t!
+                if info[1] >= 2 or neighbor_keep <= 1e-4:
+                    vgroups[gi].remove([v.index])
+                    cur_w.pop(gi, None)
+                    changed = True
+                elif neighbor_keep < 0.999:
+                    cur_w[gi] *= neighbor_keep
+                    changed = True
+
+            if best_t_chain >= 0.34 and hand_vg is not None and hand_vg.index in cur_w:
+                hand_vg.remove([v.index])
+                cur_w.pop(hand_vg.index, None)
+                changed = True
+
+            if best_t_chain >= 0.14:
+                best_sum = sum(cur_w.get(gi, 0.0) for gi in best_vgs)
+                if best_sum < 0.25:
+                    # Vertex was misassigned by heat diffusion -> assign clean smooth phalanx weights!
+                    for gi in list(cur_w.keys()):
+                        vgroups[gi].remove([v.index])
+                    cur_w.clear()
+                    # Map t in [0..1] across 3 phalanges (0..0.44, 0.44..0.76, 0.76..1.0)
+                    if len(best_vgs) == 3:
+                        if best_t_chain < 0.34:
+                            cur_w[best_vgs[0]] = 1.0
+                        elif best_t_chain < 0.54:
+                            a = (best_t_chain - 0.34) / 0.20
+                            cur_w[best_vgs[0]] = 1.0 - a
+                            cur_w[best_vgs[1]] = a
+                        elif best_t_chain < 0.66:
+                            cur_w[best_vgs[1]] = 1.0
+                        elif best_t_chain < 0.86:
+                            a = (best_t_chain - 0.66) / 0.20
+                            cur_w[best_vgs[1]] = 1.0 - a
+                            cur_w[best_vgs[2]] = a
+                        else:
+                            cur_w[best_vgs[2]] = 1.0
+                    else:
+                        cur_w[best_vgs[0]] = 1.0
+                    changed = True
+
+            if changed and cur_w:
+                tot = sum(cur_w.values())
+                if tot > 1e-6:
+                    for gi, wt in cur_w.items():
+                        vgroups[gi].add([v.index], wt / tot, "REPLACE")
+                cleaned += 1
+
+        # 2-pass topology-aware weight smoothing on hand/finger vertices (preserves strict shaft isolation!)
+        hand_verts_set = set()
+        v_own_finger: Dict[int, str] = {}
+        v_is_shaft: Dict[int, bool] = {}
+        for v in mesh.vertices:
+            has_f = False
+            for g in v.groups:
+                if g.weight > 1e-4 and g.group in all_finger_vg_idxs:
+                    has_f = True
+                    break
+            if not has_f:
+                continue
+            hand_verts_set.add(v.index)
+            p = mw_mesh @ v.co
+            b_fn, b_d, b_t = None, 1e9, 0.0
+            for fn, chain in finger_chains.items():
+                d_min = min(_point_seg_dist_and_t(p, hw, tw)[0] for _bn, _vgi, hw, tw in chain)
+                if d_min < b_d:
+                    b_d = d_min
+                    b_fn = fn
+                    _, b_t = _point_seg_dist_and_t(p, chain[0][2], chain[-1][3])
+            if b_fn is not None:
+                v_own_finger[v.index] = b_fn
+                v_is_shaft[v.index] = (b_t >= 0.20)
+
+        if hand_verts_set:
+            h_adj: Dict[int, List[int]] = {vi: [] for vi in hand_verts_set}
+            for e in mesh.edges:
+                a, b = e.vertices[0], e.vertices[1]
+                if a in h_adj and b in h_adj:
+                    # Never diffuse weights across two DIFFERENT finger shafts!
+                    if v_is_shaft.get(a, False) and v_is_shaft.get(b, False) and v_own_finger.get(a) != v_own_finger.get(b):
+                        continue
+                    h_adj[a].append(b)
+                    h_adj[b].append(a)
+
+            w_cache: Dict[int, Dict[int, float]] = {}
+            for vi in hand_verts_set:
+                w_cache[vi] = {g.group: g.weight for g in mesh.vertices[vi].groups if g.weight > 1e-4}
+
+            for _ in range(2):
+                next_cache: Dict[int, Dict[int, float]] = {}
+                for vi, cw in w_cache.items():
+                    nbs = h_adj[vi]
+                    if not nbs:
+                        next_cache[vi] = cw
+                        continue
+                    own_fn = v_own_finger.get(vi)
+                    shaft = v_is_shaft.get(vi, False)
+                    acc: Dict[int, float] = {gi: wt * 0.55 for gi, wt in cw.items()}
+                    nb_scale = 0.45 / float(len(nbs))
+                    for nb in nbs:
+                        for gi, wt in w_cache[nb].items():
+                            info = vg_to_finger.get(gi)
+                            if info is not None and own_fn is not None and info[0] != own_fn:
+                                if shaft or info[1] >= 2:
+                                    continue
+                            acc[gi] = acc.get(gi, 0.0) + wt * nb_scale
+                    # Keep top 4 influences cleanly normalized (matches glTF 4-joint limit!)
+                    top4 = sorted(((gi, wt) for gi, wt in acc.items() if wt > 1e-3), key=lambda x: -x[1])[:4]
+                    tot = sum(wt for _, wt in top4)
+                    next_cache[vi] = {gi: wt / tot for gi, wt in top4} if tot > 1e-6 else cw
+                w_cache = next_cache
+
+            for vi, nw in w_cache.items():
+                old_groups = [g.group for g in mesh.vertices[vi].groups]
+                for gi in old_groups:
+                    if gi not in nw:
+                        vgroups[gi].remove([vi])
+                for gi, wt in nw.items():
+                    vgroups[gi].add([vi], wt, "REPLACE")
+
+    return cleaned
+
+
 def _skin_body_mesh(
     context,
     body_obj: bpy.types.Object,
@@ -998,6 +1226,9 @@ def _skin_body_mesh(
 
         # Repair ANY vertices missed by heat weighting (loose eyelashes, caruncles, or heat failure!)
         repaired, total = _repair_unweighted_vertices(body_obj, arm_obj, active_deform_bones)
+
+        # Pass 1B: Isolate finger shaft weights per finger (eliminates Ring<->Pinky webbing/tearing!)
+        _isolate_finger_weights(body_obj, arm_obj)
 
         # Pass 2: Studio geodesic + smooth ribbon facial skinning for Jaw + 33 face expression bones + eyelashes!
         if has_face_rig:

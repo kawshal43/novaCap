@@ -184,7 +184,7 @@ class RokokoStage3D {
       // Load rigged Nova Cap preview character GLB!
       const loader = new GLTFLoader();
       loader.load(
-        "/static/assets/preview_character.glb?v=3.7.0",
+        "/static/assets/preview_character.glb?v=3.11.3",
         (gltf) => {
           if (this._destroyed) return;
           this._setupCharacter(gltf.scene);
@@ -346,10 +346,20 @@ class RokokoStage3D {
       }
     }
 
-    // Compute primary bind-pose bone direction for each bone (parent -> primary child)
+    // Compute primary bind-pose bone direction for each bone (parent -> primary child,
+    // or the bone's own world +Y tail axis for leaf bones like *HandIndex3 / *HandPinky3 / *Toe!)
     for (const b of this.charOrder) {
       const childBones = b.children.filter((c) => c.isBone && this.charBones.has(c.name));
-      if (!childBones.length) continue;
+      if (!childBones.length) {
+        const bw = this.charBindWorldQ.get(b.name);
+        if (bw) {
+          const leafDir = new THREE.Vector3(0, 1, 0).applyQuaternion(bw);
+          if (leafDir.lengthSq() > 1e-8) {
+            this.charBindDir.set(b.name, leafDir.normalize());
+          }
+        }
+        continue;
+      }
       let pick = null;
       const ln = b.name.toLowerCase();
       if (ln.endsWith("hand")) {
@@ -419,8 +429,44 @@ class RokokoStage3D {
     ]);
 
     const restDirs = this.skel.rest_dirs || [];
+    const handFrames = this.skel.hand_frames || {};
     const tmpBvhDir = new THREE.Vector3();
     const tmpFixQ = new THREE.Quaternion();
+
+    // Exact 3-DOF Hand Frame Alignment (bridges A-pose GLB palm normal <-> BVH rest palm normal
+    // so fingers curl strictly inward toward the palm and NEVER bend sideways or cross!)
+    const handFixQ = new Map();
+    for (const side of ["Left", "Right"]) {
+      const hName = `${side}Hand`;
+      const bvhHF = handFrames[hName];
+      const pHand = this.charBindWorldPos.get(hName);
+      const pMid = this.charBindWorldPos.get(`${side}HandMiddle1`);
+      const pIdx = this.charBindWorldPos.get(`${side}HandIndex1`);
+      const pPnk = this.charBindWorldPos.get(`${side}HandPinky1`);
+      if (bvhHF && bvhHF.fwd && bvhHF.across && pHand && pMid && pIdx && pPnk) {
+        const fG = pMid.clone().sub(pHand);
+        const aRawG = pIdx.clone().sub(pPnk);
+        if (fG.lengthSq() > 1e-8 && aRawG.lengthSq() > 1e-8) {
+          fG.normalize();
+          const aG = aRawG.clone().sub(fG.clone().multiplyScalar(aRawG.dot(fG)));
+          const fB = new THREE.Vector3(bvhHF.fwd[0], bvhHF.fwd[1], bvhHF.fwd[2]);
+          const aRawB = new THREE.Vector3(bvhHF.across[0], bvhHF.across[1], bvhHF.across[2]);
+          if (aG.lengthSq() > 1e-8 && fB.lengthSq() > 1e-8 && aRawB.lengthSq() > 1e-8) {
+            aG.normalize();
+            const nG = new THREE.Vector3().crossVectors(fG, aG).normalize();
+            const mG = new THREE.Matrix4().makeBasis(fG, aG, nG);
+
+            fB.normalize();
+            const aB = aRawB.clone().sub(fB.clone().multiplyScalar(aRawB.dot(fB))).normalize();
+            const nB = new THREE.Vector3().crossVectors(fB, aB).normalize();
+            const mB = new THREE.Matrix4().makeBasis(fB, aB, nB);
+
+            const mFix = mB.clone().multiply(mG.clone().transpose());
+            handFixQ.set(side, new THREE.Quaternion().setFromRotationMatrix(mFix).normalize());
+          }
+        }
+      }
+    }
 
     for (const b of this.charOrder) {
       const bindW = this.charBindWorldQ.get(b.name);
@@ -428,6 +474,38 @@ class RokokoStage3D {
         this.effectiveBindQ.set(b.name, bindW.clone());
         continue;
       }
+
+      // Hands & all 30 finger bones inherit exact 3-DOF palm-roll alignment FIRST,
+      // then apply only the tiny residual swing to match each finger's BVH rest ray!
+      const handSide = b.name.startsWith("LeftHand") ? "Left"
+        : (b.name.startsWith("RightHand") ? "Right" : null);
+      const qHF = handSide ? handFixQ.get(handSide) : null;
+      if (qHF) {
+        const preW = qHF.clone().multiply(bindW);
+        if (b.name === `${handSide}Hand`) {
+          this.effectiveBindQ.set(b.name, preW);
+          continue;
+        }
+        const jIdx = this.bvhJointMap.get(b.name);
+        const charDir = this.charBindDir.get(b.name);
+        if (jIdx !== undefined && charDir && restDirs[jIdx]) {
+          const rd = restDirs[jIdx];
+          tmpBvhDir.set(rd[0], rd[1], rd[2]);
+          if (tmpBvhDir.lengthSq() > 1e-6) {
+            tmpBvhDir.normalize();
+            const preDir = charDir.clone().applyQuaternion(qHF).normalize();
+            const dot = Math.max(-1, Math.min(1, preDir.dot(tmpBvhDir)));
+            if (dot > 0.25) {
+              tmpFixQ.setFromUnitVectors(preDir, tmpBvhDir);
+              this.effectiveBindQ.set(b.name, tmpFixQ.clone().multiply(preW));
+              continue;
+            }
+          }
+        }
+        this.effectiveBindQ.set(b.name, preW);
+        continue;
+      }
+
       const jIdx = this.bvhJointMap.get(b.name);
       const charDir = this.charBindDir.get(b.name);
       if (jIdx !== undefined && charDir && restDirs[jIdx]) {

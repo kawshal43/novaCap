@@ -319,6 +319,31 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         u = vec / nrm
         return [round(float(u[0]), 4), round(float(u[1]), 4), round(float(u[2]), 4)]
 
+    # Compute exact 3-DOF rest-pose hand frames (forward = Hand->Middle1, across = Pinky1->Index1)
+    # so the 3D Stage aligns both finger direction AND palm curl plane cleanly (zero sideways crossing!)
+    name_to_old_idx = {j["name"]: i for i, j in enumerate(joints)}
+    hand_frames: dict[str, dict[str, list[float]]] = {}
+    for side in ("Left", "Right"):
+        h_nm = f"{side}Hand"
+        ih = name_to_old_idx.get(h_nm)
+        im = name_to_old_idx.get(f"{side}HandMiddle1")
+        ii = name_to_old_idx.get(f"{side}HandIndex1")
+        ip = name_to_old_idx.get(f"{side}HandPinky1")
+        if ih is not None and im is not None and ii is not None and ip is not None:
+            fwd = rest_pos[im] - rest_pos[ih]
+            acr = rest_pos[ii] - rest_pos[ip]
+            fn = float(np.linalg.norm(fwd))
+            if fn > 1e-5:
+                fwd = fwd / fn
+                acr = acr - fwd * float(np.dot(acr, fwd))
+                an = float(np.linalg.norm(acr))
+                if an > 1e-5:
+                    acr = acr / an
+                    hand_frames[h_nm] = {
+                        "fwd": [round(float(fwd[0]), 4), round(float(fwd[1]), 4), round(float(fwd[2]), 4)],
+                        "across": [round(float(acr[0]), 4), round(float(acr[1]), 4), round(float(acr[2]), 4)],
+                    }
+
     # Detect standalone Face-Only BVH (Head + face bones, no Hips/body)
     is_face_only = not any(j["name"].lower() == "hips" for j in joints)
 
@@ -475,6 +500,7 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         "rest_hips_y": rest_hips_y,
         "joints": out_joints,
         "rest_dirs": rest_dirs,
+        "hand_frames": hand_frames,
         "edges": edges,
         "positions": pos_list,
         "rot_joints": rot_joint_indices,

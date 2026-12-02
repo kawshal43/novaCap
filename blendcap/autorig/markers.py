@@ -783,7 +783,7 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     else:
         elbow_l_p = shoulder_l_p.lerp(wrist_l_p, 0.49) + Vector((0, 0.004 * H, 0))
 
-    # --- 4. 5 Fingers on Left Hand (Geometric Hand Frame + Mesh Snap!) ---
+    # --- 4. 5 Fingers on Left Hand (Topological Tube Separation + Mesh Snap!) ---
     # Recompute hand axis from wrist to fingertip for exact palm alignment!
     hand_vec = hand_tip_p - wrist_l_p
     hand_len = max(0.06 * H, hand_vec.length)
@@ -799,84 +799,184 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     v = v.normalized() if v.length > 1e-4 else Vector((0.0, -1.0, 0.0))
     w = u.cross(v).normalized()
 
-    # Measure the 4-finger span STRICTLY past the thumb (u >= 0.72 * hand_len) so thumb tip NEVER enters the 4-finger span!
-    distal_pts = [p for p in hand_pts if (p - wrist_l_p).dot(u) >= 0.72 * hand_len]
-    if len(distal_pts) >= 12:
-        vs = [(p - wrist_l_p).dot(v) for p in distal_pts]
-        ws = [(p - wrist_l_p).dot(w) for p in distal_pts]
-        v_pinky = min(vs)
-        v_index = max(vs)
-        w_mid = 0.5 * (min(ws) + max(ws))
+    # Collect main-island vertex indices inside the left hand for exact topological finger-tube separation.
+    # Slicing past the inter-finger webbing (u >= 0.62..0.72 * hand_len) splits the 4 fingers into
+    # 4 completely disconnected mesh tubes (Pinky, Ring, Middle, Index), making it mathematically
+    # impossible for a longer neighbor (e.g. Ring) to hijack a shorter finger's tip (e.g. Pinky)!
+    hand_v_world: Dict[int, Vector] = {}
+    for vi in main_isl["vert_indices"]:
+        p = mw @ verts[vi].co
+        if p.x < shoulder_x - 0.015 * H:
+            continue
+        rel_arm = p - shoulder_l_p
+        t_arm = rel_arm.dot(arm_dir)
+        if -0.01 * H <= t_arm <= arm_len + 0.01 * H:
+            if (rel_arm - arm_dir * t_arm).length <= tube_r:
+                if (p - wrist_l_p).dot(u) >= -0.005 * H:
+                    hand_v_world[vi] = p
+
+    hand_adj: Dict[int, List[int]] = {vi: [] for vi in hand_v_world}
+    for e in body.data.edges:
+        a, b = e.vertices[0], e.vertices[1]
+        if a in hand_adj and b in hand_adj:
+            hand_adj[a].append(b)
+            hand_adj[b].append(a)
+
+    def _connected_comps(vset: set) -> List[List[int]]:
+        seen = set()
+        comps: List[List[int]] = []
+        for s in vset:
+            if s in seen:
+                continue
+            stack = [s]
+            seen.add(s)
+            comp = []
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in hand_adj.get(cur, ()):
+                    if nb in vset and nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+            comps.append(comp)
+        return comps
+
+    # Measure palm thickness center (w_mid) and fallback 4-finger v-span
+    knuckle_pts = [p for p in hand_pts if 0.38 * hand_len <= (p - wrist_l_p).dot(u) <= 0.56 * hand_len]
+    w_mid = (
+        0.5 * (min((p - wrist_l_p).dot(w) for p in knuckle_pts) + max((p - wrist_l_p).dot(w) for p in knuckle_pts))
+        if knuckle_pts else 0.0
+    )
+
+    finger_positions: Dict[str, Vector] = {}
+    topo_four: Optional[Dict[str, List[int]]] = None
+    topo_u_cut = 0.65
+
+    # Scan webbing cut plane to find 4 clean disconnected finger tubes (Index, Middle, Ring, Pinky)
+    for u_cut in (0.65, 0.62, 0.68, 0.59, 0.71, 0.56):
+        distal_set = {vi for vi, p in hand_v_world.items() if (p - wrist_l_p).dot(u) >= u_cut * hand_len}
+        comps = [c for c in _connected_comps(distal_set) if len(c) >= 12]
+        # Filter out thumb if it extends past u_cut (thumb has much lower max_u than 4 fingers and highest v)
+        if len(comps) > 4:
+            # Keep the 4 components with largest max_u (the 4 long fingers always out-reach the thumb)
+            comps.sort(key=lambda c: max((hand_v_world[vi] - wrist_l_p).dot(u) for vi in c), reverse=True)
+            comps = comps[:4]
+        if len(comps) == 4:
+            # Sort strictly from Pinky (min v) -> Ring -> Middle -> Index (max v)
+            comps.sort(key=lambda c: sum((hand_v_world[vi] - wrist_l_p).dot(v) for vi in c) / len(c))
+            # Sanity verify 4 distinct non-overlapping v-centers
+            v_means = [sum((hand_v_world[vi] - wrist_l_p).dot(v) for vi in c) / len(c) for c in comps]
+            if (v_means[3] - v_means[0]) >= 0.018 * H:
+                topo_four = {
+                    "pinky": comps[0],
+                    "ring": comps[1],
+                    "middle": comps[2],
+                    "index": comps[3],
+                }
+                topo_u_cut = u_cut
+                break
+
+    if topo_four is not None:
+        ub_map = {"index": 0.50, "middle": 0.51, "ring": 0.49, "pinky": 0.46}
+        for fname in ("pinky", "ring", "middle", "index"):
+            comp = topo_four[fname]
+            c_pts = [hand_v_world[vi] for vi in comp]
+            u_vals = [(p - wrist_l_p).dot(u) for p in c_pts]
+            max_u = max(u_vals)
+            min_u = min(u_vals)
+            # Exact fingertip strictly inside this finger's own disconnected mesh tube!
+            tip_cl = [p for p, uv in zip(c_pts, u_vals) if uv >= max_u - 0.005 * H]
+            c_t = sum(tip_cl, Vector((0, 0, 0))) / len(tip_cl)
+            # Proximal shaft ring of this finger tube -> exact true finger axis
+            prox_cl = [p for p, uv in zip(c_pts, u_vals) if uv <= min_u + 0.009 * H]
+            c_prox = sum(prox_cl, Vector((0, 0, 0))) / len(prox_cl)
+            f_vec = c_t - c_prox
+            f_dir = f_vec.normalized() if f_vec.length > 1e-4 else u
+            p_tip = c_t - f_dir * (0.0025 * H)
+            # Extrapolate straight back along the finger's true shaft axis to its MCP knuckle plane!
+            target_u = ub_map[fname] * hand_len
+            cur_u = (c_prox - wrist_l_p).dot(u)
+            du = max(0.0, cur_u - target_u)
+            cos_fu = max(0.5, f_dir.dot(u))
+            p_base = c_prox - f_dir * (du / cos_fu)
+            # Keep base cleanly centered in palm thickness (w)
+            b_rel = p_base - wrist_l_p
+            p_base = wrist_l_p + u * b_rel.dot(u) + v * b_rel.dot(v) + w * (0.65 * b_rel.dot(w) + 0.35 * w_mid)
+            finger_positions[f"{fname}_base_l"] = p_base
+            finger_positions[f"{fname}_tip_l"] = p_tip
+
+        # Thumb: vertices strictly anterior to Index finger's anterior border!
+        idx_v_max = max((hand_v_world[vi] - wrist_l_p).dot(v) for vi in topo_four["index"])
+        four_v_span = max(
+            0.025 * H,
+            (finger_positions["index_base_l"] - wrist_l_p).dot(v)
+            - (finger_positions["pinky_base_l"] - wrist_l_p).dot(v),
+        )
+        four_verts = set().union(*topo_four.values())
+        thumb_set = {
+            vi for vi, p in hand_v_world.items()
+            if vi not in four_verts
+            and 0.14 * hand_len <= (p - wrist_l_p).dot(u) <= 0.74 * hand_len
+            and (p - wrist_l_p).dot(v) > idx_v_max + 0.003 * H
+        }
+        thumb_comps = [c for c in _connected_comps(thumb_set) if len(c) >= 10]
+        if thumb_comps:
+            t_comp = max(thumb_comps, key=len)
+            thumb_cands = [hand_v_world[vi] for vi in t_comp]
+        else:
+            thumb_cands = [hand_v_world[vi] for vi in thumb_set]
+        if thumb_cands:
+            min_tu = min((p - wrist_l_p).dot(u) for p in thumb_cands)
+            base_cl = [p for p in thumb_cands if (p - wrist_l_p).dot(u) <= min_tu + 0.015 * H]
+            p_base = sum(base_cl, Vector((0, 0, 0))) / len(base_cl) if base_cl else (
+                wrist_l_p + u * (0.24 * hand_len) + v * (idx_v_max + 0.25 * four_v_span) + w * w_mid
+            )
+            max_td = max((p - p_base).length for p in thumb_cands)
+            tip_cl = [p for p in thumb_cands if (p - p_base).length >= max_td - 0.006 * H]
+            c_t = sum(tip_cl, Vector((0, 0, 0))) / len(tip_cl)
+            t_dir = (c_t - p_base).normalized() if (c_t - p_base).length > 1e-4 else (u + v).normalized()
+            p_tip = c_t - t_dir * (0.0025 * H)
+        else:
+            p_base = wrist_l_p + u * (0.24 * hand_len) + v * (idx_v_max + 0.25 * four_v_span) + w * w_mid
+            p_tip = wrist_l_p + u * (0.58 * hand_len) + v * (idx_v_max + 0.60 * four_v_span) + w * w_mid
+        finger_positions["thumb_base_l"] = p_base
+        finger_positions["thumb_tip_l"] = p_tip
     else:
-        knuckle_pts = [p for p in hand_pts if 0.36 * hand_len <= (p - wrist_l_p).dot(u) <= 0.56 * hand_len]
-        if knuckle_pts:
-            vs = sorted((p - wrist_l_p).dot(v) for p in knuckle_pts)
-            ws = [(p - wrist_l_p).dot(w) for p in knuckle_pts]
-            v_pinky = vs[0]
-            v_index = vs[int(0.82 * (len(vs) - 1))]
-            w_mid = 0.5 * (min(ws) + max(ws))
+        # Mitten / merged-fingers fallback: geometric quarter-bands with strict anatomical pinky cap
+        distal_pts = [p for p in hand_pts if (p - wrist_l_p).dot(u) >= 0.66 * hand_len]
+        if len(distal_pts) >= 12:
+            vs = [(p - wrist_l_p).dot(v) for p in distal_pts]
+            v_pinky, v_index = min(vs), max(vs)
         else:
             v_pinky, v_index = -0.025 * H, 0.025 * H
-            w_mid = 0.0
-    four_span = max(0.028 * H, v_index - v_pinky)
-    # Divide [v_pinky, v_index] evenly into 4 finger quarters:
-    # Pinky=12.5%, Ring=37.5%, Middle=62.5%, Index=87.5%; Thumb sits anterior (> v_index)!
-    finger_specs = {
-        "thumb":  (0.24, 1.15, 0.58, 1.48),
-        "index":  (0.50, 0.875, 0.94, 0.875),
-        "middle": (0.51, 0.625, 1.00, 0.625),
-        "ring":   (0.49, 0.375, 0.94, 0.375),
-        "pinky":  (0.45, 0.125, 0.80, 0.125),
-    }
-    finger_positions: Dict[str, Vector] = {}
-    for fname, (ub, vb_q, ut, vt_q) in finger_specs.items():
-        vb_val = v_pinky + vb_q * four_span
-        vt_val = v_pinky + vt_q * four_span
-        p_base = wrist_l_p + u * (ub * hand_len) + v * vb_val + w * w_mid
-        p_tip = wrist_l_p + u * (ut * hand_len) + v * vt_val + w * w_mid
-        if hand_pts:
-            if fname == "thumb":
-                # Thumb vertices live strictly anterior to the 4-finger index border (v > v_index + 0.05*four_span)!
-                thumb_cands = [
-                    p for p in hand_pts
-                    if 0.14 * hand_len <= (p - wrist_l_p).dot(u) <= 0.72 * hand_len
-                    and (p - wrist_l_p).dot(v) > v_index + 0.05 * four_span
-                ]
-                if thumb_cands:
-                    # Thumb base = near wrist-side of thumb cluster (centered inside thumb metacarpal)
-                    min_tu = min((p - wrist_l_p).dot(u) for p in thumb_cands)
-                    base_cl = [p for p in thumb_cands if (p - wrist_l_p).dot(u) <= min_tu + 0.016 * H]
-                    if base_cl:
-                        p_base = sum(base_cl, Vector((0, 0, 0))) / len(base_cl)
-                    # Thumb tip = farthest point from thumb base inside thumb_cands!
-                    max_td = max((p - p_base).length for p in thumb_cands)
-                    tip_cl = [p for p in thumb_cands if (p - p_base).length >= max_td - 0.007 * H]
-                    if tip_cl:
-                        c_t = sum(tip_cl, Vector((0, 0, 0))) / len(tip_cl)
-                        p_tip = c_t - (c_t - p_base).normalized() * (0.002 * H)
-            else:
-                band_half = 0.11 * four_span
-                # Snap finger tip to actual max-u vertex cluster in this finger's quarter band!
+        four_span = max(0.028 * H, v_index - v_pinky)
+        finger_specs = {
+            "thumb":  (0.24, 1.15, 0.58, 1.48),
+            "index":  (0.50, 0.875, 0.94, 0.875),
+            "middle": (0.51, 0.625, 1.00, 0.625),
+            "ring":   (0.49, 0.375, 0.94, 0.375),
+            "pinky":  (0.46, 0.125, 0.80, 0.125),
+        }
+        for fname, (ub, vb_q, ut, vt_q) in finger_specs.items():
+            vb_val = v_pinky + vb_q * four_span
+            vt_val = v_pinky + vt_q * four_span
+            p_base = wrist_l_p + u * (ub * hand_len) + v * vb_val + w * w_mid
+            p_tip = wrist_l_p + u * (ut * hand_len) + v * vt_val + w * w_mid
+            if hand_pts and fname != "thumb":
+                band_half = 0.08 * four_span
+                u_cap = (0.85 if fname == "pinky" else 1.02) * hand_len
                 near_t = [
                     p for p in hand_pts
                     if abs((p - wrist_l_p).dot(v) - vt_val) <= band_half
-                    and (p - wrist_l_p).dot(u) >= 0.54 * hand_len
+                    and 0.54 * hand_len <= (p - wrist_l_p).dot(u) <= u_cap
                 ]
                 if near_t:
                     max_u = max((p - wrist_l_p).dot(u) for p in near_t)
-                    tip_cl = [p for p in near_t if (p - wrist_l_p).dot(u) >= max_u - 0.006 * H]
+                    tip_cl = [p for p in near_t if (p - wrist_l_p).dot(u) >= max_u - 0.005 * H]
                     c_t = sum(tip_cl, Vector((0, 0, 0))) / len(tip_cl)
                     p_tip = c_t - u * (0.002 * H)
-                # Snap knuckle base to local cross-section center along this finger's v-band!
-                near_b = [
-                    p for p in hand_pts
-                    if abs((p - wrist_l_p).dot(v) - vb_val) <= band_half
-                    and abs((p - wrist_l_p).dot(u) - ub * hand_len) <= 0.014 * H
-                ]
-                if near_b:
-                    p_base = sum(near_b, Vector((0, 0, 0))) / len(near_b)
-        finger_positions[f"{fname}_base_l"] = p_base
-        finger_positions[f"{fname}_tip_l"] = p_tip
+            finger_positions[f"{fname}_base_l"] = p_base
+            finger_positions[f"{fname}_tip_l"] = p_tip
 
     # --- 5. Face Landmarks (Snapped to Head Surface / Eye / Teeth / Tongue!) ---
     head_h = max(0.10 * H, top_z - chin_p.z)

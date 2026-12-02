@@ -260,6 +260,47 @@ class TestStaticAndContracts(unittest.TestCase):
             self.assertIn(emat, mats)
             self.assertIsNotNone(mats[emat].get("pbrMetallicRoughness", {}).get("baseColorTexture"), f"{emat} missing iris texture")
 
+        # v3.11.3 regression: Pinky3 must own the actual Pinky fingertip (NEVER steal Ring fingertip!)
+        import numpy as np
+        bin_off = 20 + jlen
+        blen, _ = struct.unpack("<II", data[bin_off : bin_off + 8])
+        bin_data = data[bin_off + 8 : bin_off + 8 + blen]
+        nodes = j["nodes"]
+        skin_joints = j["skins"][0]["joints"]
+        jnames = [nodes[ji]["name"] for ji in skin_joints]
+        body_mesh = next(m for m in j["meshes"] if m.get("name") == "EM3D_Base_Body")
+        prim = body_mesh["primitives"][0]
+
+        def _acc(idx):
+            a = j["accessors"][idx]
+            bv = j["bufferViews"][a["bufferView"]]
+            off = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+            dt = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}[a["componentType"]]
+            nc = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
+            arr = np.frombuffer(bin_data, dtype=dt, count=a["count"] * nc, offset=off)
+            return arr.reshape(a["count"], nc) if nc > 1 else arr
+
+        pos = _acc(prim["attributes"]["POSITION"])
+        jts = _acc(prim["attributes"]["JOINTS_0"])
+        wts = _acc(prim["attributes"]["WEIGHTS_0"])
+        dom = jts[np.arange(len(pos)), np.argmax(wts, axis=1)]
+        for side in ("Left", "Right"):
+            pk3 = pos[dom == jnames.index(f"{side}HandPinky3")]
+            rg3 = pos[dom == jnames.index(f"{side}HandRing3")]
+            self.assertGreater(len(pk3), 150, f"{side}HandPinky3 has too few tip vertices ({len(pk3)})")
+            self.assertGreater(len(rg3), 150, f"{side}HandRing3 has too few tip vertices ({len(rg3)})")
+            # Pinky tip must sit strictly posterior (more negative Z) and shorter (smaller |X|) than Ring tip!
+            self.assertLess(float(pk3[:, 2].mean()), float(rg3[:, 2].mean()) - 0.008,
+                            f"{side}HandPinky3 collided into {side}HandRing3 Z-plane!")
+            self.assertLess(float(np.abs(pk3[:, 0]).max()), float(np.abs(rg3[:, 0]).max()) - 0.010,
+                            f"{side}HandPinky3 extends as far as {side}HandRing3!")
+
+        # v3.11.3 regression: viewport3d.js uses 3-DOF handFixQ & leaf +Y bone axis alignment
+        vp_js = (ROOT / "studio/web/viewport3d.js").read_text(encoding="utf-8")
+        self.assertIn("handFixQ", vp_js)
+        self.assertIn("hand_frames", vp_js)
+        self.assertIn("leafDir", vp_js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
