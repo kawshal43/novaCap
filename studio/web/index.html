@@ -17,7 +17,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 1.8l2.4 6.6 6.8 2.4-6.8 2.4L12 20l-2.4-6.8-6.8-2.4 6.8-2.4L12 1.8z"/></svg>
         </div>
         <span class="brand-title">NOVA CAP</span>
-        <span class="brand-tag">v3.10</span>
+        <span class="brand-tag">v3.11</span>
       </div>
 
       <div class="active-take-pill" id="activeTakePill" title="Active mocap take">
@@ -419,6 +419,24 @@
               <div class="row-label"><span>Multi-Person Mode</span><small>Track every actor in frame</small></div>
               <label class="switch"><input type="checkbox" id="chkMultiPerson" /><span class="switch-track"></span></label>
             </div>
+            <div class="row">
+              <div class="row-label"><span>Target Person Tracker</span><small>Click-to-Track ReID or SAM 3.1 FP16</small></div>
+              <select id="selTrackerEngine" style="width:170px;">
+                <option value="yolo_auto" selected>YOLO11 Auto (Largest)</option>
+                <option value="click_reid">Click-to-Track (ReID Lock)</option>
+                <option value="sam31">SAM 3.1 FP16 (Text/Click)</option>
+              </select>
+            </div>
+            <div class="row" id="rowTrackerPrompt">
+              <div class="row-label"><span>SAM 3.1 Text Prompt</span><small>Optional label (e.g. person, dancer)</small></div>
+              <input type="text" id="inTrackerPrompt" value="person" style="width:140px;" />
+            </div>
+            <div style="display:flex; gap:5px; margin-top:4px; flex-wrap:wrap;">
+              <button class="btn btn-sm" id="btnPickTargetClick" style="flex:1;" title="Left-click actor on video to lock, Right-click to exclude">🎯 Click Actor</button>
+              <button class="btn btn-primary btn-sm" id="btnRunPersonTrack" style="flex:1;" title="Track locked actor bidirectionally across entire clip">🔒 Track Clip</button>
+              <button class="btn btn-sm" id="btnClearPersonTrack" title="Clear actor lock">Clear</button>
+            </div>
+            <div class="info-strip" id="trackerStatusStrip" style="margin-top:4px;">Default YOLO11 auto-select. Click 🎯 Click Actor to lock onto a specific performer in crowds.</div>
             <div class="row" id="forceRecapRow" style="display:none;">
               <div class="row-label"><span>Force Re-Capture All Cams</span><small>Ignore cached per-cam NPZ files</small></div>
               <label class="switch"><input type="checkbox" id="chkForceRecap" /><span class="switch-track"></span></label>
@@ -867,7 +885,7 @@
   </div>
 </div>
 
-<script src="/static/viewport3d.js?v=3.10.0"></script>
-<script src="/static/app.js?v=3.10.0"></script>
+<script src="/static/viewport3d.js?v=3.11.0"></script>
+<script src="/static/app.js?v=3.11.0"></script>
 </body>
 </html>

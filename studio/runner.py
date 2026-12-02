@@ -76,6 +76,9 @@ class CaptureConfig:
     body_engine: str = "sam3d_fast"       # sam3d_fast | sam3d_temporal | flowhmr
     camera_motion: str = "static"         # static | visual_odometry | vggt_omega_opt | auto
     temporal_strength: float = 0.65
+    # Phase 4: Interactive Click-to-Track / SAM 3.1 Target Person Lock
+    tracker_mode: str = "yolo_auto"       # yolo_auto | click_reid | sam31
+    tracker_prompt: str = "person"
     # Flexible user-selectable Face routing (overrides capture_face when set)
     face_mode: str = ""           # "" (derive from take/capture_face) | off | body_cams | body_cam_pick | hmc_video | hmc_hybrid | audio_only | arkit_csv
 
@@ -1192,6 +1195,25 @@ class PipelineRunner:
                     cmd += ["--focal-mm", f"{cap_cfg.focal_mm:.2f}"]
                 if cap_cfg.multi_person:
                     cmd.append("--people")
+                else:
+                    track_npz = d / "tracking.npz"
+                    t_mode = (cap_cfg.tracker_mode or "yolo_auto").strip().lower()
+                    if t_mode == "sam31" and not track_npz.is_file():
+                        from pipeline.sam31_tracker import track_person
+                        self._on_log(f"\n=== Target Person Tracker (SAM 3.1 / ReID · prompt='{cap_cfg.tracker_prompt}') ===")
+                        track_person(
+                            take.video_path,
+                            engine="sam31",
+                            text_prompt=cap_cfg.tracker_prompt or "person",
+                            output_npz=track_npz,
+                            start_frame=take.start_frame,
+                            max_frames=take.max_frames,
+                        )
+                    if track_npz.is_file() and t_mode != "yolo_auto":
+                        cmd += ["--tracking-npz", str(track_npz)]
+                    elif track_npz.is_file():
+                        # Even in default mode, honor explicit user click-locked tracking.npz!
+                        cmd += ["--tracking-npz", str(track_npz)]
                 if cap_cfg.batch_size > 0:
                     cmd += ["--batch-size", str(cap_cfg.batch_size)]
 

@@ -1141,6 +1141,7 @@ def run_capture_job(
     no_fov_cache: bool = False,
     people: bool = False,
     batch_size: int = 0,
+    tracking_npz: str = "",
     cam_label: str = "",
     progress_base: float = 30.0,
     progress_span: float = 70.0,
@@ -1202,6 +1203,32 @@ def run_capture_job(
         from pipeline.people_tracks import Tracker
         tracker = Tracker(fps, (_frame_w, _frame_h), stride=step)
 
+    # Optional SAM 3.1 / Click-ReID locked actor bounding boxes (--tracking-npz)
+    locked_boxes = None
+    locked_valid = None
+    locked_start = start_frame
+    if tracking_npz and os.path.isfile(tracking_npz) and tracker is None:
+        try:
+            with np.load(tracking_npz, allow_pickle=False) as td:
+                if "boxes" in td and "valid" in td:
+                    locked_boxes = np.asarray(td["boxes"], dtype=np.float32)
+                    locked_valid = np.asarray(td["valid"], dtype=bool)
+                    locked_start = int(td["start_frame"]) if "start_frame" in td else start_frame
+                    eng = str(td["engine"]) if "engine" in td else "locked"
+                    print(f"  [Actor Lock] Using {tracking_npz} ({int(locked_valid.sum())}/{len(locked_valid)} locked frames via {eng})")
+        except Exception as exc:
+            print(f"  [Actor Lock] Could not load {tracking_npz} ({exc}); falling back to auto YOLO.")
+
+    def _locked_box_for(abs_idx: int):
+        if locked_boxes is None or locked_valid is None:
+            return None
+        rel = abs_idx - locked_start
+        if 0 <= rel < len(locked_boxes) and bool(locked_valid[rel]):
+            bx = locked_boxes[rel]
+            if np.all(np.isfinite(bx)) and (bx[2] - bx[0]) > 4.0 and (bx[3] - bx[1]) > 4.0:
+                return bx
+        return None
+
     use_batched = (cur_bs > 1 and tracker is None)
     print(
         f"\nProcessing frames... (mode={'batched B=' + str(cur_bs) if use_batched else 'single'}, "
@@ -1253,14 +1280,21 @@ def run_capture_job(
 
                 # ---- Batched GPU path (single-person, cached cam_int) ----
                 if use_batched and cam_int_cached is not None and len(chunk) >= 1:
-                    bgrs = [it[1] for it in chunk]
-                    det_boxes = _detect_batch_yolo(estimator, bgrs, bbox_thr=0.5)
+                    chunk_locked = [_locked_box_for(it[0]) for it in chunk]
+                    if all(b is not None for b in chunk_locked):
+                        det_boxes = [np.empty((0, 4), dtype=np.float32) for _ in chunk]
+                    else:
+                        bgrs = [it[1] for it in chunk]
+                        det_boxes = _detect_batch_yolo(estimator, bgrs, bbox_thr=0.5)
 
                     valid_items = []  # (idx, rgb, chosen_box)
-                    for (idx, _bgr, rgb), boxes in zip(chunk, det_boxes):
-                        if len(boxes) > 1:
-                            multi_person_frames += 1
-                        chosen = _pick_box(boxes, prev_bbox)
+                    for (idx, _bgr, rgb), boxes, lbox in zip(chunk, det_boxes, chunk_locked):
+                        if lbox is not None:
+                            chosen = lbox
+                        else:
+                            if len(boxes) > 1:
+                                multi_person_frames += 1
+                            chosen = _pick_box(boxes, prev_bbox)
                         if chosen is None and prev_bbox is not None:
                             chosen = np.asarray(prev_bbox, dtype=np.float32).reshape(4)
                             bbox_recovered += 1
@@ -1330,9 +1364,17 @@ def run_capture_job(
 
                 # ---- Single-frame / Multi-person / Frame-0 FOV path ----
                 for idx, _bgr, rgb in chunk:
+                    lbox = _locked_box_for(idx) if tracker is None else None
                     try:
-                        result = estimator.process_one_image(rgb, cam_int=cam_int_cached,
-                                                             inference_type=inf_type)
+                        if lbox is not None:
+                            result = estimator.process_one_image(
+                                rgb, bboxes=lbox.reshape(1, 4),
+                                cam_int=cam_int_cached, inference_type=inf_type,
+                            )
+                        else:
+                            result = estimator.process_one_image(
+                                rgb, cam_int=cam_int_cached, inference_type=inf_type,
+                            )
                     except Exception as e:
                         print(f"  Frame {idx}: FAILED ({e})")
                         skipped += 1
@@ -1528,6 +1570,8 @@ def main():
                              "person (pipeline/people_tracks.py).")
     parser.add_argument("--batch-size", type=int, default=0,
                         help="GPU multi-frame batch size (0=auto: 8 body / 4 hands on CUDA, 1 on CPU).")
+    parser.add_argument("--tracking-npz", default="",
+                        help="Optional SAM 3.1 / Click-ReID tracking.npz locking the exact target performer.")
     parser.add_argument("--jobs-json", default="",
                         help="Single-Load Multi-Cam Worker manifest JSON: loads SAM 3D Body ONCE "
                              "and captures all cameras back-to-back without reloading weights.")
@@ -1611,6 +1655,7 @@ def main():
                 no_fov_cache=bool(job.get("no_fov_cache", False)),
                 people=bool(job.get("people", False)),
                 batch_size=int(job.get("batch_size", args.batch_size)),
+                tracking_npz=str(job.get("tracking_npz", "")),
                 cam_label=cid,
                 progress_base=base,
                 progress_span=per_span,
@@ -1658,6 +1703,7 @@ def main():
         no_fov_cache=args.no_fov_cache,
         people=args.people,
         batch_size=args.batch_size,
+        tracking_npz=args.tracking_npz,
         cam_label="",
         progress_base=30.0,
         progress_span=70.0,

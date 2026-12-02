@@ -55,13 +55,18 @@
     lastFrameW: 0,
     lastFrameH: 0,
 
-    // Skeleton + heatmap + ARKit face HUD + 16-track ADMM contacts
+    // Skeleton + heatmap + ARKit face HUD + 16-track ADMM contacts + Phase 4 Actor Tracker
     skel3d: null,
     kp2d: null,
     heatmap: [],
     faceHud: null,
     showFaceHud: true,
     contactsData: null,
+    pickTargetMode: false,
+    targetClicks: [],
+    trackPreview: null,
+    trackingData: null,
+    videoRect: null,
 
     // Job + Bridge + Phase 2 Live 60fps Stream
     running: false,
@@ -333,6 +338,7 @@
       const dh = state.lastFrameH * scale;
       const dx = (w - dw) * 0.5;
       const dy = (h - dh) * 0.5;
+      state.videoRect = { dx, dy, dw, dh };
       vctx.drawImage(state.lastFrameImg, dx, dy, dw, dh);
 
       if (state.show2dHud && state.videoTrack === "source" && state.kp2d && state.take) {
@@ -370,12 +376,121 @@
           }
         }
       }
+
+      // Phase 4: Draw SAM 3.1 / Click-to-Track Locked Actor Box & Click Pins
+      if (state.videoTrack === "source" && state.take) {
+        const srcW = state.take.video_width || state.lastFrameW;
+        const srcH = state.take.video_height || state.lastFrameH;
+        const sx = dw / Math.max(1, srcW);
+        const sy = dh / Math.max(1, srcH);
+
+        // Draw instant click preview candidate boxes + selected box on matching frame
+        if (state.trackPreview && state.trackPreview.frame === state.curFrame) {
+          const allB = state.trackPreview.all_boxes || [];
+          const selI = state.trackPreview.selected_index;
+          allB.forEach((b, i) => {
+            const isSel = i === selI;
+            vctx.save();
+            vctx.strokeStyle = isSel ? "#10b981" : "rgba(148,163,184,0.6)";
+            vctx.lineWidth = isSel ? 3 : 1.5;
+            if (!isSel) vctx.setLineDash([5, 4]);
+            vctx.strokeRect(dx + b[0] * sx, dy + b[1] * sy, (b[2] - b[0]) * sx, (b[3] - b[1]) * sy);
+            if (isSel) {
+              vctx.fillStyle = "rgba(16,185,129,0.88)";
+              vctx.fillRect(dx + b[0] * sx, Math.max(dy, dy + b[1] * sy - 18), 108, 17);
+              vctx.fillStyle = "#04120c";
+              vctx.font = "bold 10px Inter, sans-serif";
+              vctx.fillText("TARGET PREVIEW", dx + b[0] * sx + 6, Math.max(dy + 12, dy + b[1] * sy - 6));
+            }
+            vctx.restore();
+          });
+        } else if (state.trackingData && state.trackingData.available && state.trackingData.boxes) {
+          const tStart = state.trackingData.start_frame || 0;
+          const relF = state.curFrame - tStart;
+          if (relF >= 0 && relF < state.trackingData.boxes.length && state.trackingData.valid[relF]) {
+            const b = state.trackingData.boxes[relF];
+            vctx.save();
+            vctx.strokeStyle = "#10b981";
+            vctx.lineWidth = 2.6;
+            vctx.strokeRect(dx + b[0] * sx, dy + b[1] * sy, (b[2] - b[0]) * sx, (b[3] - b[1]) * sy);
+            vctx.fillStyle = "rgba(16,185,129,0.9)";
+            vctx.fillRect(dx + b[0] * sx, Math.max(dy, dy + b[1] * sy - 18), 96, 17);
+            vctx.fillStyle = "#04120c";
+            vctx.font = "bold 10px Inter, sans-serif";
+            vctx.fillText("LOCKED ACTOR", dx + b[0] * sx + 6, Math.max(dy + 12, dy + b[1] * sy - 6));
+            vctx.restore();
+          }
+        }
+
+        // Draw user click pins on current frame
+        for (const c of (state.targetClicks || [])) {
+          if (c.frame !== state.curFrame) continue;
+          const px = dx + c.x * dw;
+          const py = dy + c.y * dh;
+          vctx.save();
+          vctx.fillStyle = c.label >= 0 ? "#10b981" : "#f43f5e";
+          vctx.strokeStyle = "#ffffff";
+          vctx.lineWidth = 2;
+          vctx.beginPath();
+          vctx.arc(px, py, 6, 0, Math.PI * 2);
+          vctx.fill();
+          vctx.stroke();
+          vctx.restore();
+        }
+      }
     }
     vctx.restore();
   }
 
-  videoCanvas.addEventListener("click", () => {
-    if (state.take) togglePlay();
+  async function handleTargetCanvasPick(ev, label) {
+    if (!state.take || !state.videoRect) return;
+    const rect = videoCanvas.getBoundingClientRect();
+    const cx = ev.clientX - rect.left;
+    const cy = ev.clientY - rect.top;
+    const { dx, dy, dw, dh } = state.videoRect;
+    if (cx < dx || cx > dx + dw || cy < dy || cy > dy + dh) return;
+    const nx = Math.max(0, Math.min(1, (cx - dx) / Math.max(1, dw)));
+    const ny = Math.max(0, Math.min(1, (cy - dy) / Math.max(1, dh)));
+    state.targetClicks.push({ frame: state.curFrame, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)), label });
+    renderVideoCanvas();
+    try {
+      const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/track-preview`, {
+        frame: state.curFrame,
+        clicks: state.targetClicks.filter((c) => c.frame === state.curFrame),
+        text_prompt: ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person",
+      });
+      state.trackPreview = res;
+      if ($("selTrackerEngine") && $("selTrackerEngine").value === "yolo_auto") {
+        $("selTrackerEngine").value = "click_reid";
+      }
+      if ($("trackerStatusStrip")) {
+        $("trackerStatusStrip").className = "info-strip ok";
+        $("trackerStatusStrip").textContent = res.selected_box
+          ? `Target actor previewed (${res.all_boxes.length} detected on F ${state.curFrame}). Click 🔒 Track Clip to lock all frames!`
+          : `No person detected at click point on F ${state.curFrame}.`;
+      }
+      renderVideoCanvas();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  videoCanvas.addEventListener("click", (ev) => {
+    if (!state.take) return;
+    if (state.pickTargetMode) {
+      stopPlay();
+      handleTargetCanvasPick(ev, 1);
+      return;
+    }
+    togglePlay();
+  });
+
+  videoCanvas.addEventListener("contextmenu", (ev) => {
+    if (state.pickTargetMode && state.take) {
+      ev.preventDefault();
+      stopPlay();
+      handleTargetCanvasPick(ev, -1);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -1544,6 +1659,7 @@
       }
       buildFaceHudDom();
       loadTakeContacts(clipName);
+      loadTakeTracking(clipName);
       renderVideoCanvas();
       drawTimeline();
     } catch (err) {
@@ -1930,6 +2046,8 @@
       body_engine: $("selBodyEngine") ? $("selBodyEngine").value : "sam3d_fast",
       camera_motion: $("selCameraMotion") ? $("selCameraMotion").value : "static",
       temporal_strength: 0.65,
+      tracker_mode: $("selTrackerEngine") ? $("selTrackerEngine").value : "yolo_auto",
+      tracker_prompt: ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person",
     };
   }
 
@@ -2793,13 +2911,111 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Phase 4: Interactive Click-to-Track & SAM 3.1 Target Person Lock
+  // ---------------------------------------------------------------------------
+  async function loadTakeTracking(clipName) {
+    state.targetClicks = [];
+    state.trackPreview = null;
+    try {
+      const res = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/tracking`);
+      if (!state.take || state.take.clip_name !== clipName) return;
+      state.trackingData = res.available ? res : null;
+      const strip = $("trackerStatusStrip");
+      if (strip) {
+        if (res.available) {
+          strip.className = "info-strip ok";
+          strip.textContent = `🔒 Actor locked (${res.valid_frames}/${res.frames}f · ${res.valid_pct}% via ${res.engine}). Body capture will follow this actor.`;
+        } else {
+          strip.className = "info-strip";
+          strip.textContent = "Default YOLO11 auto-select. Click 🎯 Click Actor to lock onto a specific performer in crowds.";
+        }
+      }
+      renderVideoCanvas();
+    } catch (_) {
+      state.trackingData = null;
+    }
+  }
+
+  function setPickTargetMode(on) {
+    state.pickTargetMode = Boolean(on);
+    const btn = $("btnPickTargetClick");
+    if (btn) {
+      btn.className = state.pickTargetMode ? "btn btn-success btn-sm" : "btn btn-sm";
+      btn.textContent = state.pickTargetMode ? "🎯 Picking (Click Video…)" : "🎯 Click Actor";
+    }
+    videoCanvas.style.cursor = state.pickTargetMode ? "crosshair" : "default";
+  }
+
+  if ($("btnPickTargetClick")) {
+    $("btnPickTargetClick").addEventListener("click", () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      setPickTargetMode(!state.pickTargetMode);
+      if (state.pickTargetMode) {
+        setVideoTrack("source");
+        toast("Left-click your performer on the 2D video (Right-click to exclude)", "ok");
+      }
+    });
+  }
+
+  if ($("btnRunPersonTrack")) {
+    $("btnRunPersonTrack").addEventListener("click", async () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      const btn = $("btnRunPersonTrack");
+      const selEng = $("selTrackerEngine") ? $("selTrackerEngine").value : "click_reid";
+      const engine = selEng === "yolo_auto" ? "click_reid" : selEng;
+      const promptTxt = ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person";
+      btn.disabled = true;
+      btn.textContent = "Tracking…";
+      setPickTargetMode(false);
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/track-person`, {
+          engine,
+          text_prompt: promptTxt,
+          clicks: state.targetClicks,
+        });
+        state.trackingData = res;
+        state.trackPreview = null;
+        if ($("trackerStatusStrip")) {
+          $("trackerStatusStrip").className = "info-strip ok";
+          $("trackerStatusStrip").textContent = `🔒 Locked ${res.valid_frames}/${res.frames}f (${res.valid_pct}% via ${res.engine}) — ready for GPU capture!`;
+        }
+        renderVideoCanvas();
+        toast(`Actor locked across ${res.valid_frames} frames!`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔒 Track Clip";
+      }
+    });
+  }
+
+  if ($("btnClearPersonTrack")) {
+    $("btnClearPersonTrack").addEventListener("click", async () => {
+      setPickTargetMode(false);
+      state.targetClicks = [];
+      state.trackPreview = null;
+      state.trackingData = null;
+      if (state.take) {
+        await api("DELETE", `/api/takes/${encodeURIComponent(state.take.clip_name)}/tracking`).catch(() => {});
+      }
+      if ($("trackerStatusStrip")) {
+        $("trackerStatusStrip").className = "info-strip";
+        $("trackerStatusStrip").textContent = "Actor lock cleared. Using default YOLO11 auto-select.";
+      }
+      renderVideoCanvas();
+      toast("Cleared actor lock", "ok");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Persistent User Settings (/api/settings)
   // ---------------------------------------------------------------------------
   const PERSIST_IDS = [
     "inPreviewStep", "chkPreviewFace", "chkCapBody", "chkCapFace",
     "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend", "selSpeedPreset",
     "rngCaptureSkip", "selFovMode", "inFocalMm", "selResourceMode", "chkResourceSafety",
-    "selBodyEngine", "selCameraMotion",
+    "selBodyEngine", "selCameraMotion", "selTrackerEngine", "inTrackerPrompt",
     "selBvhMode", "selRestPose", "chkBvhHands", "chkBvhRoot", "chkFootLock",
     "chkAdmmContacts", "selContactMode", "chkFootPin", "rngFootSens",
     "chkBodyGround", "chkFeetFloor", "chkSmoothOn", "rngSmoothBody",

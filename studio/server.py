@@ -493,6 +493,8 @@ class CaptureReq(BaseModel):
     body_engine: str = "sam3d_fast"
     camera_motion: str = "static"
     temporal_strength: float = 0.65
+    tracker_mode: str = "yolo_auto"
+    tracker_prompt: str = "person"
     run_bvh_after: bool = True
     bvh: dict[str, Any] | None = None
 
@@ -624,6 +626,18 @@ class TemporalRefineReq(BaseModel):
     camera_mode: str = "static"
     remove_depth_pump: bool = True
     force: bool = True
+
+
+class TrackPreviewReq(BaseModel):
+    frame: int = 0
+    clicks: list[dict[str, Any]] = []
+    text_prompt: str = "person"
+
+
+class TrackPersonReq(BaseModel):
+    engine: str = "auto"          # auto | click_reid | sam31
+    text_prompt: str = "person"
+    clicks: list[dict[str, Any]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -1882,12 +1896,15 @@ def api_models_inventory():
     from pipeline.camera_solver import vggt_omega_ready
     from pipeline.flowhmr_engine import flowhmr_readiness
     from pipeline.model_registry import list_models_inventory
+    from pipeline.sam31_tracker import sam31_ready
 
     inv = list_models_inventory()
     ok_vggt, vggt_msg = vggt_omega_ready()
+    ok_sam31, sam31_msg = sam31_ready()
     inv["downloads"] = STATE.model_downloads.snapshot()
     inv["flowhmr"] = flowhmr_readiness()
     inv["vggt_omega"] = {"ready": ok_vggt, "detail": vggt_msg}
+    inv["sam31"] = {"ready": ok_sam31, "detail": sam31_msg}
     return {"ok": True, **inv}
 
 
@@ -2028,6 +2045,78 @@ def api_temporal_refine(clip_name: str, req: TemporalRefineReq):
         raise HTTPException(400, f"Temporal refinement failed: {exc}")
 
     return {"ok": True, "refine": ref}
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: SAM 3.1 Text/Click & Occlusion-Resistant ReID Person Tracking
+# ---------------------------------------------------------------------------
+@app.get("/api/takes/{clip_name}/tracking")
+def api_get_tracking(clip_name: str):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    from pipeline.sam31_tracker import load_tracking_summary, sam31_ready
+    tpath = Path(take.take_dir) / "tracking.npz"
+    summary = load_tracking_summary(tpath)
+    ok_s, s_msg = sam31_ready()
+    return {"ok": True, "sam31_ready": ok_s, "sam31_detail": s_msg, **summary}
+
+
+@app.post("/api/takes/{clip_name}/track-preview")
+def api_track_preview(clip_name: str, req: TrackPreviewReq):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    if not take.video_path or not os.path.isfile(take.video_path):
+        raise HTTPException(400, "No valid source video attached to this take.")
+    from pipeline.sam31_tracker import preview_click_target
+    try:
+        res = preview_click_target(
+            take.video_path,
+            frame_idx=int(req.frame),
+            clicks=req.clicks,
+            text_prompt=req.text_prompt,
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"Click preview failed: {exc}")
+    return res
+
+
+@app.post("/api/takes/{clip_name}/track-person")
+def api_track_person(clip_name: str, req: TrackPersonReq):
+    if STATE.runner.is_running or STATE.batch_queue.is_running:
+        raise HTTPException(409, "Cannot run person tracking while another job is running.")
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    if not take.video_path or not os.path.isfile(take.video_path):
+        raise HTTPException(400, "No valid source video attached to this take.")
+    from pipeline.sam31_tracker import load_tracking_summary, track_person
+    tpath = Path(take.take_dir) / "tracking.npz"
+    try:
+        track_person(
+            take.video_path,
+            engine=req.engine,
+            clicks=req.clicks,
+            output_npz=tpath,
+            text_prompt=req.text_prompt,
+            start_frame=int(take.start_frame or 0),
+            max_frames=int(take.max_frames or 0),
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"Person tracking failed: {exc}")
+    return {"ok": True, **load_tracking_summary(tpath)}
+
+
+@app.delete("/api/takes/{clip_name}/tracking")
+def api_clear_tracking(clip_name: str):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    tpath = Path(take.take_dir) / "tracking.npz"
+    if tpath.is_file():
+        tpath.unlink()
+    return {"ok": True, "available": False}
 
 
 # Mount static frontend (explicitly register .js & .glb MIME types for Windows ES modules & WebGL)
