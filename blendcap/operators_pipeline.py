@@ -1369,6 +1369,47 @@ def _multicam_capture_block(context):
         return ""
 
 
+class BLENDCAP_OT_set_capture_preset(bpy.types.Operator):
+    bl_idname = "blendcap.set_capture_preset"
+    bl_label = "Set Capture Target Preset"
+    bl_description = "Quickly switch between Body + Face, Body Only, or Face Only capture & BVH export"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preset: bpy.props.EnumProperty(  # type: ignore
+        name="Preset",
+        items=[
+            ('BOTH', "Body + Face", "Track and export both Body and Face"),
+            ('BODY', "Body Only", "Track and export Body + Hands only"),
+            ('FACE', "Face Only", "Track and export Face only (ARKit 52 + Face Bones BVH, skips Body)"),
+        ],
+        default='FACE',
+    )
+
+    def execute(self, context):
+        props = context.scene.blendcap_props
+        if self.preset == 'FACE':
+            props.track_body = False
+            props.track_face = True
+            props.export_body = False
+            props.export_hands = False
+            props.export_root = False
+            props.export_face = True
+            self.report({'INFO'}, "Switched to Face Only mode (Body skipped; exports Face Bones BVH & ARKit 52).")
+        elif self.preset == 'BOTH':
+            props.track_body = True
+            props.track_face = True
+            props.export_body = True
+            props.export_face = True
+            self.report({'INFO'}, "Switched to Body + Face mode.")
+        else:
+            props.track_body = True
+            props.track_face = False
+            props.export_body = True
+            props.export_face = False
+            self.report({'INFO'}, "Switched to Body Only mode.")
+        return {'FINISHED'}
+
+
 class BLENDCAP_OT_generate_mocap(bpy.types.Operator):
     bl_idname = "blendcap.generate_mocap"
     bl_label = "Generate Mocap & Preview"

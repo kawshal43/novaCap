@@ -59,7 +59,7 @@ class RefineConfig:
     # *_DEADZONE values are static floors; the effective deadzone per
     # channel is raised adaptively to the clip's own noise level,
     # measured on its neutral frames (see _adaptive_ramp).
-    UPPER_UP_FULL = 0.13       # lip-to-subnasale shrink at mouthUpperUp=1
+    UPPER_UP_FULL = 0.095      # lip-to-subnasale shrink at mouthUpperUp=1
     LOWER_DOWN_FULL = 0.10     # lip-to-chin shrink at mouthLowerDown=1
     LIP_DEADZONE = 0.008
 
@@ -334,17 +334,17 @@ def compute_geometric_channels(stab, template, detected, face_height,
 
     # ── Lip-part channels ─────────────────────────────────────────
     # Upper lip rises toward the subnasale (which barely moves with
-    # the lips); lower lip drops toward the chin. Measuring against
-    # the chin makes mouthLowerDown jaw-independent automatically: a
-    # jaw drop moves chin MORE than lip (ride ~0.8), so the lip-chin
-    # distance grows and the channel stays quiet.
+    # the lips); lower lip drops toward the chin. Gate BOTH by inner-lip
+    # gap so a closed-lip happy smile (which lifts the whole lip slightly)
+    # cannot falsely fire mouthUpperUp=1.0 while lips are sealed!
+    upper_gap_gate = _smoothstep(gap, 0.055, 0.14)
     upper_up_l = ramp("mouthUpperUpLeft",
                       rise_rel(topo.UPPER_LIP_INNER_LEFT, topo.SUBNASALE),
-                      cfg.LIP_DEADZONE, cfg.UPPER_UP_FULL)
+                      cfg.LIP_DEADZONE, cfg.UPPER_UP_FULL) * upper_gap_gate
     upper_up_r = ramp("mouthUpperUpRight",
                       rise_rel(topo.UPPER_LIP_INNER_RIGHT,
                                topo.SUBNASALE),
-                      cfg.LIP_DEADZONE, cfg.UPPER_UP_FULL)
+                      cfg.LIP_DEADZONE, cfg.UPPER_UP_FULL) * upper_gap_gate
     # mouthLowerDown is gap-gated: with lips SEALED over a jaw drop the
     # lower lip rides UP with the seal while the chin falls, so the
     # lip-chin distance shrinks and reads as a (false) depressor. A
@@ -373,21 +373,25 @@ def compute_geometric_channels(stab, template, detected, face_height,
                                     topo.SUBNASALE),
                    cfg.SNEER_DEADZONE, cfg.SNEER_FULL)
 
-    # ── Brow down: drop vs eye corners + glabella narrowing ───────
+    # ── Brow down: drop vs eye corners + inner V-scowl + glabella narrowing ─
+    # Angry scowls dip the INNER brow (corrugator/procerus) much harder than the
+    # outer brow tip; blending full-brow drop with inner-brow drop prevents outer
+    # arch height from diluting a real V-scowl.
     narrow = (float(T[topo.LEFT_BROW_INNER_LOW, 0]
                     - T[topo.RIGHT_BROW_INNER_LOW, 0])
               - (stab[:, topo.LEFT_BROW_INNER_LOW, 0]
                  - stab[:, topo.RIGHT_BROW_INNER_LOW, 0]))
     narrow = np.clip(narrow, 0.0, None)
-    brow_l = ramp("browDownLeft",
-                  -rise_rel(topo.LEFT_BROW_LOWER, topo.EYE_CORNERS_LEFT)
-                  + cfg.BROW_NARROW_WEIGHT * narrow,
-                  cfg.BROW_DEADZONE, cfg.BROW_FULL)
-    brow_r = ramp("browDownRight",
-                  -rise_rel(topo.RIGHT_BROW_LOWER,
-                            topo.EYE_CORNERS_RIGHT)
-                  + cfg.BROW_NARROW_WEIGHT * narrow,
-                  cfg.BROW_DEADZONE, cfg.BROW_FULL)
+    inner_brow_l = -rise_rel([topo.LEFT_BROW_INNER_LOW, topo.LEFT_BROW_INNER], [362])
+    inner_brow_r = -rise_rel([topo.RIGHT_BROW_INNER_LOW, topo.RIGHT_BROW_INNER], [133])
+    full_brow_l = -rise_rel(topo.LEFT_BROW_LOWER, topo.EYE_CORNERS_LEFT)
+    full_brow_r = -rise_rel(topo.RIGHT_BROW_LOWER, topo.EYE_CORNERS_RIGHT)
+    brow_l_raw = np.maximum(full_brow_l, 0.90 * inner_brow_l) + cfg.BROW_NARROW_WEIGHT * narrow
+    brow_r_raw = np.maximum(full_brow_r, 0.90 * inner_brow_r) + cfg.BROW_NARROW_WEIGHT * narrow
+    brow_l, base_bl, dz_bl = _adaptive_ramp(brow_l_raw, neutral_frames, cfg.BROW_DEADZONE, cfg.BROW_FULL, dz_cap_frac=0.32)
+    brow_r, base_br, dz_br = _adaptive_ramp(brow_r_raw, neutral_frames, cfg.BROW_DEADZONE, cfg.BROW_FULL, dz_cap_frac=0.32)
+    diag["browDownLeft"] = {"baseline": round(base_bl, 4), "deadzone": round(dz_bl, 4)}
+    diag["browDownRight"] = {"baseline": round(base_br, 4), "deadzone": round(dz_br, 4)}
 
     # ── Frown: corner drop relative to the outer-lip center ───────
     lip_c = [topo.UPPER_LIP_OUTER_C, topo.LOWER_LIP_OUTER_C]
@@ -397,6 +401,14 @@ def compute_geometric_channels(stab, template, detected, face_height,
     frown_r = ramp("mouthFrownRight",
                    -rise_rel([topo.MOUTH_CORNER_RIGHT], lip_c),
                    cfg.FROWN_DEADZONE, cfg.FROWN_FULL)
+
+    # Corner lift relative to rigid subnasale (separates real smiles from wide
+    # teeth-baring snarls / jaw opens where MediaPipe falsely fires mouthSmile!)
+    corner_lift_l = rise_rel([topo.MOUTH_CORNER_LEFT], topo.SUBNASALE)
+    corner_lift_r = rise_rel([topo.MOUTH_CORNER_RIGHT], topo.SUBNASALE)
+    if neutral_frames is not None and len(neutral_frames) >= 3:
+        corner_lift_l = corner_lift_l - float(np.median(corner_lift_l[neutral_frames]))
+        corner_lift_r = corner_lift_r - float(np.median(corner_lift_r[neutral_frames]))
 
     channels = {
         "jawOpen": jaw,
@@ -414,18 +426,23 @@ def compute_geometric_channels(stab, template, detected, face_height,
     for name in channels:
         channels[name] = np.where(det, channels[name], 0.0)
 
-    # Mouth-width shrink vs neutral (positive = narrower). Puckers
-    # narrow the mouth hard; jaw drops don't — the jaw fusion uses this
-    # to tell them apart.
+    # Mouth-width shrink / expansion vs neutral.
     width = np.linalg.norm(stab[:, topo.MOUTH_CORNER_LEFT, :2]
                            - stab[:, topo.MOUTH_CORNER_RIGHT, :2],
                            axis=1)
     width_t = float(np.linalg.norm(T[topo.MOUTH_CORNER_LEFT, :2]
                                    - T[topo.MOUTH_CORNER_RIGHT, :2]))
     width_shrink = np.clip(width_t - width, 0.0, None)
+    width_expand = np.clip(width - width_t, 0.0, None)
 
-    measures = {"chin_drop": chin_drop, "inner_gap": gap,
-                "width_shrink": width_shrink}
+    measures = {
+        "chin_drop": chin_drop,
+        "inner_gap": gap,
+        "width_shrink": width_shrink,
+        "width_expand": width_expand,
+        "corner_lift_l": corner_lift_l,
+        "corner_lift_r": corner_lift_r,
+    }
     return channels, measures, diag
 
 
@@ -851,12 +868,15 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
     # tell from a closed mouth.
     if gate is not None:
         gate_eff = gate if tongue is None else np.maximum(gate, tongue)
-        jaw = jaw * gate_eff
+        # On wide jaw drops (e.g. bright frontal lighting or pale protruding tongue),
+        # never let pixel gating crush a physically wide lip gap + chin drop below its chin floor.
+        wide_jaw_floor = _smoothstep(inner_gap, 0.40, 0.52) * np.clip(sealed_src, 0.0, 0.70)
+        jaw = np.maximum(jaw * gate_eff, wide_jaw_floor)
         if teeth_clamp is not None:
             clamp_eff = teeth_clamp if tongue is None \
                 else (teeth_clamp & (tongue < 0.3))
-            jaw = np.where(clamp_eff,
-                           np.minimum(jaw, cfg.TEETH_CLAMP_JAW), jaw)
+            clamp_cap = np.maximum(cfg.TEETH_CLAMP_JAW, wide_jaw_floor)
+            jaw = np.where(clamp_eff, np.minimum(jaw, clamp_cap), jaw)
         src += "+gate"
     # ...but the ungated gap ALSO over-reads on tongue frames — the
     # tongue itself holds the lips apart — so cap by the chin-driven
@@ -900,6 +920,56 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
             print(f"       tongueOut: {tongue_info['active_frames']} "
                   f"active frames (p95 {tongue_info['p95']:.2f})")
 
+    # ── Reconcile MediaPipe brow-raise baseline bias & browDown conflicts ──
+    # MediaPipe often outputs 0.30-0.50 on browOuterUp at REST for actors with
+    # naturally arched eyebrows, fighting browDown scowls and leaving rest brows raised.
+    bd_l = final["browDownLeft"][0] if "browDownLeft" in final else np.zeros(len(blendshapes))
+    bd_r = final["browDownRight"][0] if "browDownRight" in final else np.zeros(len(blendshapes))
+    for ch, conflict_bd in (
+        ("browOuterUpLeft",  bd_l),
+        ("browOuterUpRight", bd_r),
+        ("browInnerUp",      0.5 * (bd_l + bd_r)),
+    ):
+        col = bs_idx.get(ch)
+        if col is None:
+            continue
+        vals = blendshapes[:, int(col)].astype(np.float64).copy()
+        if len(neutral_idx) >= 3:
+            base = float(np.clip(np.median(vals[neutral_idx]), 0.0, 0.55))
+            if base > 0.04:
+                vals = np.clip((vals - base) / max(1.0 - base, 0.15), 0.0, 1.0)
+        # Active angry scowl suppresses simultaneous brow-raise on the same brow
+        vals = vals * (1.0 - 0.85 * np.clip(conflict_bd, 0.0, 1.0))
+        final[ch] = (vals, "mp+neutral_cal")
+
+    # ── Disambiguate real mouthSmile vs wide teeth-baring snarls / jaw opens ──
+    # MediaPipe's neural head fires mouthSmile=0.60-0.85 on wide clenched-teeth
+    # snarls and jaw drops even when mouth corners actually dropped below neutral.
+    # Gate mouthSmile by subnasale-relative corner lift and route suppressed wide
+    # teeth-baring pull cleanly into mouthStretch!
+    w_expand = measures.get("width_expand", np.zeros(len(blendshapes)))
+    wide_open_gate = _smoothstep(w_expand, 0.04, 0.16) * _smoothstep(inner_gap, 0.10, 0.25)
+    for sm_ch, st_ch, lift_key in (
+        ("mouthSmileLeft",  "mouthStretchLeft",  "corner_lift_l"),
+        ("mouthSmileRight", "mouthStretchRight", "corner_lift_r"),
+    ):
+        sm_col = bs_idx.get(sm_ch)
+        if sm_col is None or lift_key not in measures:
+            continue
+        raw_sm = blendshapes[:, int(sm_col)].astype(np.float64).copy()
+        c_lift = measures[lift_key]
+        # Real smile lifts corners above neutral (or stays >= -0.02 in an open laugh);
+        # snarls & wide jaw opens drop corners to -0.05..-0.16!
+        sm_gate = _smoothstep(c_lift, -0.045, 0.030)
+        new_sm = raw_sm * sm_gate
+        final[sm_ch] = (new_sm, "mp+corner_gate")
+        st_col = bs_idx.get(st_ch)
+        if st_col is not None:
+            raw_st = blendshapes[:, int(st_col)].astype(np.float64).copy()
+            suppressed = np.clip(raw_sm - new_sm, 0.0, 1.0)
+            new_st = np.clip(np.maximum(raw_st, suppressed * wide_open_gate), 0.0, 1.0)
+            final[st_ch] = (new_st, "mp+snarl_stretch")
+
     # ── Write into the blendshape array ───────────────────────────
     # Refined values crossfade with the original MediaPipe values by
     # per-frame face-size reliability (tiny face -> MediaPipe wins).
@@ -935,3 +1005,49 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
         except OSError as e:
             print(f"       WARNING: could not write refine report: {e}")
     return report
+
+
+def refine_face_npz_inplace(npz_path, mode=DEFAULT_MODE, neutral_frame=-1):
+    """Apply geometric + pixel + ICT refinement directly to a captured face_frames.npz.
+
+    Preserves the original MediaPipe channels in `face_blendshapes_raw_mp` and
+    marks `face_refined=True` so downstream BVH/HUD/Overlay/Bridge consumers
+    receive identical, accurate ARKit 52 data without double-refining.
+    """
+    from pipeline.face_export import load_face_data
+
+    npz_path = str(npz_path)
+    if not os.path.isfile(npz_path):
+        return None
+    raw_npz = np.load(npz_path, allow_pickle=True)
+    out = {k: raw_npz[k] for k in raw_npz.files}
+    raw_npz.close()
+
+    # Always refine from raw MediaPipe backup if present (idempotent!)
+    face_data = load_face_data(npz_path)
+    if "face_blendshapes_raw_mp" in out:
+        raw_mp = np.asarray(out["face_blendshapes_raw_mp"], dtype=np.float64)
+        raw_names = (
+            [str(n) for n in out["blendshape_names_raw_mp"]]
+            if "blendshape_names_raw_mp" in out
+            else [str(n) for n in out["blendshape_names"]][: raw_mp.shape[1]]
+        )
+        face_data["blendshapes"] = raw_mp.copy()
+        face_data["blendshape_names"] = list(raw_names)
+        face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
+    else:
+        out["face_blendshapes_raw_mp"] = np.asarray(out["face_blendshapes"], dtype=np.float32).copy()
+        out["blendshape_names_raw_mp"] = np.array(
+            [str(n) for n in out["blendshape_names"]], dtype=str
+        )
+
+    rep = apply_face_refine(face_data, mode=mode, neutral_frame=neutral_frame)
+    out["face_blendshapes"] = face_data["blendshapes"].astype(np.float32)
+    out["blendshape_names"] = np.array([str(n) for n in face_data["blendshape_names"]], dtype=str)
+    out["face_refined"] = np.array(True)
+    out["face_refine_version"] = np.array(2)
+
+    tmp_path = npz_path + ".tmp.npz"
+    np.savez_compressed(tmp_path, **out)
+    os.replace(tmp_path, npz_path)
+    return rep

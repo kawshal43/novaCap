@@ -4,7 +4,7 @@ from __future__ import annotations
 import bpy
 
 from .hair_physics import discover_hair_chains
-from .hair_rig import get_assigned_hair_objects, get_custom_hair_guides
+from .hair_rig import count_hair_marker_chains, get_assigned_hair_objects, get_selected_hair_objects
 from .markers import count_markers, get_marker_pos
 
 
@@ -186,12 +186,18 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
 
         # --- STEP 4: WOMEN'S / LONG HAIR RIGGING & BUILT-IN PHYSICS ---
         box4 = layout.box()
-        n_chains = len(discover_hair_chains(props.generated_rig)) if props.generated_rig else 0
-        n_guides = len(get_custom_hair_guides())
+        active_rig = props.generated_rig if (props.generated_rig and props.generated_rig.name in context.scene.objects) else None
+        n_chains = len(discover_hair_chains(active_rig)) if active_rig else 0
+        n_guides = count_hair_marker_chains(context.scene)
+        n_sel_hair = len(get_selected_hair_objects(context, props))
         hdr4 = box4.row(align=True)
+        hdr4_txt = f"4. Hair Chains & Physics ({n_chains} chains"
+        if n_guides:
+            hdr4_txt += f" | {n_guides} marked"
+        hdr4_txt += ")"
         hdr4.prop(
             props, "show_hair_section",
-            text=f"4. Hair Chains & Physics ({n_chains} chains)",
+            text=hdr4_txt,
             icon="TRIA_DOWN" if props.show_hair_section else "TRIA_RIGHT",
             emboss=False,
         )
@@ -201,14 +207,22 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
             row_hc.prop(props, "hair_chain_segments")
             row_hc.prop(props, "hair_mirror_draw", text="X-Mirror")
 
+            # Primary Select-Hair -> Auto-Mark -> Rig Workflow!
+            col_sel = box4.column(align=True)
+            col_sel.scale_y = 1.18
+            lbl_mark = f"Auto-Mark Selected Hair ({n_sel_hair})" if n_sel_hair else "Auto-Mark Hair Spheres"
+            col_sel.operator("novacap.autorig_auto_mark_hair", text=lbl_mark, icon="SHADERFX")
+            lbl_quick = f"Auto-Mark & Rig Selected Hair ({n_sel_hair})" if n_sel_hair else "Auto-Mark & Rig Hair (1-Click)"
+            col_sel.operator("novacap.autorig_quick_rig_selected_hair", text=lbl_quick, icon="STRANDS")
+
             row_draw = box4.row(align=True)
-            lbl_draw = f"Draw Hair Chain ({n_guides})" if n_guides else "Draw Hair Chain (Click)"
-            row_draw.operator("novacap.autorig_draw_hair_chain", text=lbl_draw, icon="GREASEPENCIL")
+            row_draw.operator("novacap.autorig_draw_hair_chain", text="Draw Chain (Click)", icon="GREASEPENCIL")
             row_draw.operator("novacap.autorig_clear_hair", text="", icon="TRASH")
 
             btn_gh = box4.row()
-            btn_gh.scale_y = 1.1
-            btn_gh.operator("novacap.autorig_generate_hair", text="Generate & Skin Hair Chains", icon="STRANDS")
+            btn_gh.scale_y = 1.08
+            lbl_gen = f"Build & Skin from Markers ({n_guides})" if n_guides else "Generate & Skin Hair Chains"
+            btn_gh.operator("novacap.autorig_generate_hair", text=lbl_gen, icon="OUTLINER_OB_ARMATURE")
 
             box4.separator(factor=0.5)
             box4.label(text="Hair Animation Physics (Post-Mocap)", icon="PHYSICS")

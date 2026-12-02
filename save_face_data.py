@@ -1858,6 +1858,16 @@ def main():
                   body_data=body_data, pose_estimator=pose_estimator,
                   face_detector=face_detector, detector_type=detector_type,
                   start_frame=args.start_frame, max_frames=args.max_frames)
+    # Apply geometric + pixel + ICT refinement directly into face_frames.npz
+    # (preserving raw MediaPipe in face_blendshapes_raw_mp) so Studio HUD,
+    # 2D overlay bars, BVH export, and Blender Shape Keys all stay 100% accurate!
+    if os.environ.get("BLENDCAP_FACE_REFINE", "full").lower() != "off":
+        try:
+            emit_progress(95, "Refining facial expressions (brow/snarl/jaw)")
+            from pipeline.face_refine import refine_face_npz_inplace
+            refine_face_npz_inplace(output, mode=os.environ.get("BLENDCAP_FACE_REFINE", "full"))
+        except Exception as _ref_err:
+            print(f"  WARNING: Capture-time face refinement skipped ({_ref_err})")
     emit_progress(100, "Face tracking complete")
 
     if args.body and body_data is not None:

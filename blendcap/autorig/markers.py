@@ -57,23 +57,124 @@ GUIDED_SEQUENCE = ["neck", "chin", "shoulder_l", "wrist_l", "spine_root", "ankle
 
 
 # ---------------------------------------------------------------------------
+# Safe ViewLayer / Selection / Mode Helpers (Prevents Blender RuntimeErrors!)
+# ---------------------------------------------------------------------------
+def _find_layer_collection(layer_col, target_col):
+    if layer_col.collection == target_col:
+        return layer_col
+    for child in layer_col.children:
+        found = _find_layer_collection(child, target_col)
+        if found is not None:
+            return found
+    return None
+
+
+def unexclude_collection_in_view_layer(context, col: bpy.types.Collection):
+    """Ensure a collection is linked to scene.collection and NOT excluded/hidden in active ViewLayer."""
+    if col is None:
+        return
+    scene = context.scene
+    if col.name not in scene.collection.children and col != scene.collection:
+        try:
+            scene.collection.children.link(col)
+        except RuntimeError:
+            pass
+    lc = _find_layer_collection(context.view_layer.layer_collection, col)
+    if lc is not None:
+        lc.exclude = False
+        lc.hide_viewport = False
+    if hasattr(col, "hide_viewport"):
+        col.hide_viewport = False
+
+
+def ensure_object_in_view_layer(context, obj: bpy.types.Object) -> bool:
+    """Guarantee `obj` is linked, visible, and selectable in `context.view_layer` before select_set / mode_set."""
+    if obj is None or obj.name not in bpy.data.objects:
+        return False
+    vl = context.view_layer
+    scene = context.scene
+
+    # If object is NOT in the active ViewLayer (e.g. unlinked orphan, other Scene, or excluded collection),
+    # link it directly into the root scene.collection (which is always active in the ViewLayer!).
+    if obj.name not in vl.objects:
+        try:
+            if obj.name not in scene.collection.objects:
+                scene.collection.objects.link(obj)
+        except RuntimeError:
+            pass
+        vl.update()
+
+    # If still hidden by an excluded parent collection, un-exclude any collection holding obj
+    if obj.name not in vl.objects:
+        for col in list(obj.users_collection):
+            unexclude_collection_in_view_layer(context, col)
+        vl.update()
+
+    if obj.name not in vl.objects:
+        return False
+
+    obj.hide_viewport = False
+    obj.hide_select = False
+    try:
+        obj.hide_set(False)
+    except Exception:
+        pass
+    vl.update()
+    return True
+
+
+def safe_object_mode(context):
+    """Safely switch Blender to OBJECT mode from EDIT/POSE/WEIGHT_PAINT/SCULPT without context crashes."""
+    if context.mode == "OBJECT":
+        return
+    try:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        # Active object might be hidden/unlinked — temporarily bind any visible scene object and retry
+        for o in context.view_layer.objects:
+            if not o.hide_viewport and not o.hide_get():
+                context.view_layer.objects.active = o
+                try:
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                    break
+                except Exception:
+                    pass
+
+
+def safe_deselect_all(context):
+    """Deselect all objects in active ViewLayer without triggering select_all poll failures."""
+    for o in list(context.selected_objects):
+        try:
+            o.select_set(False)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Geometry & Island Analysis Helpers
 # ---------------------------------------------------------------------------
 def get_world_bbox(obj: bpy.types.Object) -> Tuple[Vector, Vector]:
-    """Return (min_co, max_co) in world space from actual mesh vertices."""
-    if obj is None or obj.type != "MESH" or not obj.data.vertices:
+    """Return (min_co, max_co) in world space from mesh vertices or object bound_box (works for MESH & CURVES!)."""
+    if obj is None:
         return Vector((0, 0, 0)), Vector((0, 0, 1.7))
     mw = obj.matrix_world
-    verts = obj.data.vertices
-    # Fast vectorized transform when possible, pure mathutils fallback
-    xs, ys, zs = [], [], []
-    step = max(1, len(verts) // 50000)
-    for i in range(0, len(verts), step):
-        p = mw @ verts[i].co
-        xs.append(p.x)
-        ys.append(p.y)
-        zs.append(p.z)
-    return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
+    if obj.type == "MESH" and obj.data and obj.data.vertices:
+        verts = obj.data.vertices
+        xs, ys, zs = [], [], []
+        step = max(1, len(verts) // 50000)
+        for i in range(0, len(verts), step):
+            p = mw @ verts[i].co
+            xs.append(p.x)
+            ys.append(p.y)
+            zs.append(p.z)
+        return Vector((min(xs), min(ys), min(zs))), Vector((max(xs), max(ys), max(zs)))
+    if hasattr(obj, "bound_box") and obj.bound_box:
+        corners = [mw @ Vector(c) for c in obj.bound_box]
+        return (
+            Vector((min(c.x for c in corners), min(c.y for c in corners), min(c.z for c in corners))),
+            Vector((max(c.x for c in corners), max(c.y for c in corners), max(c.z for c in corners))),
+        )
+    return Vector((0, 0, 0)), Vector((0, 0, 1.7))
 
 
 def get_mesh_islands(obj: bpy.types.Object) -> List[Dict]:
@@ -267,6 +368,8 @@ def ensure_marker_collection(scene: bpy.types.Scene) -> bpy.types.Collection:
             scene.collection.children.link(col)
         except RuntimeError:
             pass
+    if bpy.context and bpy.context.view_layer:
+        unexclude_collection_in_view_layer(bpy.context, col)
     return col
 
 
@@ -1008,6 +1111,12 @@ class NOVACAP_OT_autorig_click_marker(bpy.types.Operator):
             rv3d = context.region_data
             if region is None or rv3d is None:
                 return {"PASS_THROUGH"}
+            # Ignore clicks outside the 3D viewport canvas (e.g. N-panel sidebar / header)
+            if not (0 <= event.mouse_region_x <= region.width and 0 <= event.mouse_region_y <= region.height):
+                return {"PASS_THROUGH"}
+            props = context.scene.novacap_autorig
+            if props.body_mesh is None or props.body_mesh.name not in context.scene.objects:
+                return self._finish(context, cancelled=True)
             coord = (event.mouse_region_x, event.mouse_region_y)
             ray_origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
             ray_dir = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)

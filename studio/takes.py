@@ -313,11 +313,39 @@ class TakeManifest:
             return [c["id"].lower() for c in self.enabled_cameras()]
         return ["a"] if self.camera_json else []
 
+    def find_face_bvh(self) -> str:
+        """Return path to a standalone Face-Only BVH (*_F.bvh) if one exists in this take."""
+        if self.bvh_path and os.path.isfile(self.bvh_path) and Path(self.bvh_path).stem.endswith("_F"):
+            return self.bvh_path
+        d = Path(self.take_dir)
+        cand = d / f"{self.clip_name}_F.bvh"
+        if cand.is_file():
+            return str(cand)
+        if d.is_dir():
+            face_bvhs = sorted(d.glob("*_F.bvh"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if face_bvhs:
+                return str(face_bvhs[0])
+        return ""
+
+    def is_face_only(self) -> bool:
+        """True if this take is configured or captured strictly as Face-Only (no body)."""
+        has_body = bool(self.body_npz and os.path.isfile(self.body_npz))
+        has_face = bool(self.face_npz and os.path.isfile(self.face_npz))
+        if self.take_type == "face":
+            return True
+        if has_face and not has_body:
+            return True
+        if self.capture_settings and self.capture_settings.get("capture_body") is False:
+            return True
+        return False
+
     def badges(self) -> str:
         tags = []
         if self.take_type == "multicam":
             n_en = len(self.enabled_cameras())
             tags.append(f"{n_en}CAM")
+        elif self.is_face_only():
+            tags.append("FACE ONLY")
         if self.body_npz and os.path.isfile(self.body_npz):
             tags.append("BODY")
         if self.face_npz and os.path.isfile(self.face_npz):
@@ -326,6 +354,8 @@ class TakeManifest:
                 tags.append("HMC+AUD")
             elif fmode == "hmc_video":
                 tags.append("HMC")
+            elif fmode == "audio_only":
+                tags.append("AUDIO")
             elif fmode == "arkit_csv":
                 tags.append("CSV")
             else:
@@ -341,18 +371,28 @@ class TakeManifest:
         return " · ".join(tags) if tags else "RAW"
 
 
-def create_or_open_take(video_path: str, meta: dict[str, Any] | None = None) -> TakeManifest:
-    """Create or load the studio take folder for a single-camera video file."""
+def create_or_open_take(
+    video_path: str,
+    meta: dict[str, Any] | None = None,
+    face_only: bool = False,
+    default_face_mode: str = "body_cams",
+) -> TakeManifest:
+    """Create or load the studio take folder for a single-camera or face-only video file."""
     TAKES_DIR.mkdir(parents=True, exist_ok=True)
     raw_stem = Path(video_path).stem
-    clip = sanitize_clip_name(raw_stem)
+    clip = sanitize_clip_name(f"{raw_stem}_face" if face_only else raw_stem)
     take_dir = TAKES_DIR / clip
     manifest_file = take_dir / "take.json"
     if manifest_file.is_file():
         try:
             take = TakeManifest.load(manifest_file)
             take.video_path = str(Path(video_path).resolve())
-            take.display_name = raw_stem
+            take.display_name = f"{raw_stem} (Face)" if face_only else raw_stem
+            if face_only:
+                take.take_type = "face"
+                if take.face_cam.get("mode", "off") == "off":
+                    take.face_cam["mode"] = default_face_mode or "body_cams"
+                take.face_cam["video_path"] = take.video_path
             if meta:
                 take.video_fps = float(meta.get("fps", take.video_fps))
                 take.video_frames = int(meta.get("frames", take.video_frames))
@@ -365,16 +405,27 @@ def create_or_open_take(video_path: str, meta: dict[str, Any] | None = None) -> 
             pass
 
     meta = meta or {}
+    fc = default_face_cam()
+    if face_only:
+        fc["mode"] = default_face_mode or "body_cams"
+        fc["video_path"] = str(Path(video_path).resolve())
+        fc["fps"] = float(meta.get("fps", 30.0))
+        fc["frames"] = int(meta.get("frames", 0))
+        fc["width"] = int(meta.get("width", 0))
+        fc["height"] = int(meta.get("height", 0))
+        fc["has_audio"] = bool(meta.get("has_audio", False))
     take = TakeManifest(
         clip_name=clip,
-        display_name=raw_stem,
-        take_type="single",
+        display_name=f"{raw_stem} (Face)" if face_only else raw_stem,
+        take_type="face" if face_only else "single",
         take_dir=str(take_dir),
         video_path=str(Path(video_path).resolve()),
         video_fps=float(meta.get("fps", 30.0)),
         video_frames=int(meta.get("frames", 0)),
         video_width=int(meta.get("width", 0)),
         video_height=int(meta.get("height", 0)),
+        face_cam=fc,
+        capture_settings={"capture_body": not face_only, "capture_face": face_only} if face_only else {},
     )
     take.refresh_artifacts()
     take.save()

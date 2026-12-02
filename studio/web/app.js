@@ -662,6 +662,91 @@
   // ---------------------------------------------------------------------------
   // Multi-Cam Studio Deck (1-6 Body Cams A-F) & User-Selectable Face Routing
   // ---------------------------------------------------------------------------
+  function syncCaptureModeUI() {
+    const bodyOn = $("chkCapBody").checked;
+    const fmode = $("selFaceMode").value;
+    const faceOn = fmode !== "off";
+    const isFaceOnly = !bodyOn && faceOn;
+    const activeMode = bodyOn ? (faceOn ? "both" : "body") : (faceOn ? "face" : "body");
+
+    document.querySelectorAll("#capModeSwitch .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.capmode === activeMode);
+    });
+
+    const quickMethodRow = $("rowQuickFaceMethod");
+    if (quickMethodRow) quickMethodRow.style.display = faceOn ? "flex" : "none";
+    const qSel = $("selQuickFaceMethod");
+    if (qSel && faceOn && [...qSel.options].some((o) => o.value === fmode)) {
+      qSel.value = fmode;
+    }
+
+    // Hide body-only controls in Face-Only mode so the Capture panel stays crystal clear
+    const setShow = (id, show, disp = "flex") => {
+      const el = $(id);
+      if (el) el.style.display = show ? disp : "none";
+    };
+    setShow("rowRefineHands", bodyOn);
+    setShow("rowMultiPerson", bodyOn);
+    setShow("rowPreviewFace", bodyOn);
+    setShow("cardGpuSpeed", bodyOn, "flex");
+
+    const engTag = $("analyzeEngineTag");
+    if (engTag) engTag.textContent = isFaceOnly ? "MediaPipe Face Preview" : "YOLO11 Preview";
+    const ovlHint = $("lblOverlayHint");
+    if (ovlHint) ovlHint.textContent = isFaceOnly ? "478-point Face Mesh overlay" : "Single or Multiview A–F + Face";
+
+    if (!state.running) {
+      $("btnRunAnalyze").textContent = isFaceOnly
+        ? "▶ Analyze Face Detection (MediaPipe)"
+        : "▶ Run Fast Analyze Preview";
+      $("btnRunFull").textContent = isFaceOnly
+        ? "● Capture Face Only + Build Face BVH"
+        : "● Capture + Build BVH (Full Pipeline)";
+      $("btnRunCapOnly").textContent = isFaceOnly ? "Capture Face NPZ Only" : "Capture NPZ Only";
+    }
+  }
+
+  function applyCaptureMode(mode, persist = true) {
+    if (mode === "face") {
+      $("chkCapBody").checked = false;
+      if ($("selFaceMode").value === "off") {
+        $("selFaceMode").value = $("inHmcVideoPath").value.trim()
+          ? (state.wav2arkitOk ? "hmc_hybrid" : "hmc_video")
+          : "body_cams";
+      }
+      $("selBvhMode").value = "face";
+    } else if (mode === "both") {
+      $("chkCapBody").checked = true;
+      if ($("selFaceMode").value === "off") {
+        $("selFaceMode").value = $("inHmcVideoPath").value.trim()
+          ? (state.wav2arkitOk ? "hmc_hybrid" : "hmc_video")
+          : "body_cams";
+      }
+      $("selBvhMode").value = "both";
+    } else {
+      $("chkCapBody").checked = true;
+      $("selFaceMode").value = "off";
+      $("selBvhMode").value = "body";
+    }
+    syncFaceSectionVisibility();
+    if (persist) {
+      persistLiveFaceConfig(false);
+      scheduleSaveSettings();
+    }
+  }
+
+  document.querySelectorAll("#capModeSwitch .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyCaptureMode(btn.dataset.capmode, true));
+  });
+
+  if ($("selQuickFaceMethod")) {
+    $("selQuickFaceMethod").addEventListener("change", () => {
+      $("selFaceMode").value = $("selQuickFaceMethod").value;
+      syncFaceSectionVisibility();
+      persistLiveFaceConfig(true);
+    });
+  }
+
   function syncFaceSectionVisibility() {
     const mode = $("selFaceMode").value;
     $("facePickCamRow").style.display = mode === "body_cam_pick" ? "flex" : "none";
@@ -675,6 +760,7 @@
     // Sync Capture tab quick toggle & routing summary
     $("chkCapFace").checked = mode !== "off";
     $("lblQuickFaceMode").textContent = FACE_MODE_LABELS[mode] || mode;
+    syncCaptureModeUI();
     updateRoutingSummary();
     updateEstimate();
   }
@@ -682,8 +768,15 @@
   function updateRoutingSummary() {
     const strip = $("activeRoutingStrip");
     const t = state.take;
+    const bodyOn = $("chkCapBody").checked;
     const fmode = $("selFaceMode").value;
     const fLabel = FACE_MODE_LABELS[fmode] || fmode;
+    if (!bodyOn) {
+      strip.className = "info-strip ok";
+      strip.innerHTML = `<strong>Face-Only Mode</strong> · Method: <strong>${fLabel}</strong> <small style="color:var(--text-muted)">(Body skipped · exports Face BVH + ARKit 52)</small>`;
+      $("forceRecapRow").style.display = "none";
+      return;
+    }
     if (t && t.take_type === "multicam" && t.cameras && t.cameras.length >= 2) {
       const en = t.cameras.filter((c) => c.enabled !== false && c.video_path);
       const ids = en.map((c) => c.id).join("");
@@ -1221,7 +1314,9 @@
       : Math.max(0, state.totalFrames - 1);
     state.curFrame = state.trimIn;
 
-    const camTag = take.take_type === "multicam" ? `${(take.cameras || []).filter((c) => c.enabled !== false).length}CAM · ` : "";
+    const camTag = take.take_type === "multicam"
+      ? `${(take.cameras || []).filter((c) => c.enabled !== false).length}CAM · `
+      : (take.is_face_only ? "FACE ONLY · " : "");
     $("topTakeName").textContent = take.display_name || take.clip_name;
     $("topTakeMeta").textContent = `${camTag}${take.video_width ? `${take.video_width}×${take.video_height} · ` : ""}${state.fps.toFixed(0)}fps`;
     $("videoHudRes").textContent = `${camTag}${take.video_width ? `${take.video_width}×${take.video_height} · ` : ""}${state.fps.toFixed(1)} fps`;
@@ -1249,7 +1344,8 @@
         const per = Object.entries(ana.per_camera_coverage).map(([k, v]) => `${k}:${v}%`).join(" · ");
         aStrip.textContent = `Multi-Cam Analyze OK (Avg ${ana.coverage_pct}%): ${per}`;
       } else {
-        aStrip.textContent = `Analyze OK: ${ana.detected_frames}/${ana.sampled_frames} sampled frames detected (${ana.coverage_pct}% coverage).`;
+        const kind = ana.face_only ? "Face Analyze OK" : "Analyze OK";
+        aStrip.textContent = `${kind}: ${ana.detected_frames}/${ana.sampled_frames} sampled frames detected (${ana.coverage_pct}% coverage).`;
       }
     } else if (take.has_preview) {
       aStrip.classList.add("ok");
@@ -1258,18 +1354,18 @@
       aStrip.textContent = "Run Analyze to verify your performer is cleanly detected across the clip before full GPU capture.";
     }
 
-    // Bridge payload chips + Multi-Cam View dropdown!
+    // Bridge payload chips + Multi-Cam View dropdown + Face-Only Bridge defaults!
     $("payloadTakeName").textContent = take.clip_name;
     const setChip = (id, ok, txt) => {
       const el = $(id);
       el.classList.toggle("ready", ok);
       el.querySelector(".chip-state").textContent = ok ? txt : "—";
     };
-    setChip("chipBvh", take.has_bvh, "READY");
+    setChip("chipBvh", take.has_bvh || take.has_face_bvh, take.is_face_only ? "FACE BVH" : "READY");
     setChip("chipCam", take.has_camera, take.camera_views && take.camera_views.length > 1 ? `${take.camera_views.length} CAMS` : "READY");
     setChip("chipFace", take.has_face, take.has_hybrid_tracks ? "HYBRID" : "READY");
     setChip("chipOvl", take.has_overlay, "READY");
-    $("inBrName").value = take.bvh_stem || `${take.clip_name}_BHR`;
+    $("inBrName").value = take.bvh_stem || `${take.clip_name}${take.is_face_only ? "_F" : "_BHR"}`;
 
     const viewSel = $("selBrCamView");
     const views = (take.camera_views && take.camera_views.length) ? take.camera_views : ["a"];
@@ -1289,8 +1385,25 @@
     if (take.has_face) {
       $("chkBrFace").checked = true;
     }
+    $("btnPushBlender").textContent = take.is_face_only
+      ? "🚀 Send Face Data to Blender"
+      : "🚀 Send Mocap Data to Blender";
+    const btnFaceOnlyPush = $("btnPushFaceOnly");
+    if (btnFaceOnlyPush) {
+      btnFaceOnlyPush.style.display = (take.has_face && !take.is_face_only) ? "inline-flex" : "none";
+    }
 
     hydrateCamerasPanelFromTake(take);
+    if (take.is_face_only) {
+      $("chkCapBody").checked = false;
+      $("selBvhMode").value = "face";
+      if ($("selFaceMode").value === "off") $("selFaceMode").value = "body_cams";
+      syncFaceSectionVisibility();
+    } else if (take.has_body) {
+      $("chkCapBody").checked = true;
+      syncCaptureModeUI();
+      updateRoutingSummary();
+    }
     setVideoTrack(targetTrack);
     updateTrimUI();
     updateTimecode();
@@ -1354,14 +1467,29 @@
       stage3d.setSkeleton(state.skel3d);
       stage3d.setFaceHud(state.faceHud);
       const start = state.take ? (state.take.start_frame || 0) : 0;
+      const isFaceScene = Boolean(
+        (state.skel3d && state.skel3d.is_face_only)
+        || (!state.skel3d && state.faceHud)
+        || (state.take && state.take.is_face_only)
+      );
+      if (isFaceScene) {
+        stage3d.setPreset("face");
+        document.querySelectorAll("#camPresetSwitch .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.cam === "face");
+        });
+      }
       stage3d.setFrame(state.curFrame, start);
 
-      $("stage3dEmpty").classList.toggle("hidden", Boolean(state.skel3d));
+      $("stage3dEmpty").classList.toggle("hidden", Boolean(state.skel3d || state.faceHud));
       if (state.skel3d) {
-        const srcTag = state.skel3d.source === "bvh" ? "BVH (Post-Processed)" : "Raw MHR 3D";
+        const srcTag = state.skel3d.is_face_only
+          ? "Face BVH"
+          : (state.skel3d.source === "bvh" ? "BVH (Post-Processed)" : "Raw MHR 3D");
         $("stageSourceBadge").textContent = `${srcTag} · ${state.skel3d.total_frames}f`;
+      } else if (state.faceHud) {
+        $("stageSourceBadge").textContent = `Face ARKit 52 · ${state.faceHud.total_frames}f`;
       } else {
-        $("stageSourceBadge").textContent = "No Skeleton";
+        $("stageSourceBadge").textContent = "Character Ready";
       }
       buildFaceHudDom();
       renderVideoCanvas();
@@ -1371,14 +1499,20 @@
     }
   }
 
-  async function browseAndOpenVideo() {
+  async function browseAndOpenVideo(faceOnly = false) {
     try {
       const dlg = await api("POST", "/api/dialog/open-video");
       if (!dlg.path) return;
-      const res = await api("POST", "/api/takes/open-video", { video_path: dlg.path });
+      const res = await api("POST", "/api/takes/open-video", { video_path: dlg.path, face_only: faceOnly });
       await activateTake(res.take, "source");
       await loadTakesList();
-      toast(`Loaded ${res.take.display_name || res.take.clip_name}`, "ok");
+      if (faceOnly) {
+        applyCaptureMode("face", false);
+        switchPanel("capture");
+        toast(`Loaded Face-Only take: ${res.take.display_name || res.take.clip_name}`, "ok");
+      } else {
+        toast(`Loaded ${res.take.display_name || res.take.clip_name}`, "ok");
+      }
     } catch (err) {
       toast(err.message, "err");
     }
@@ -1401,9 +1535,12 @@
     switchPanel("cameras");
   }
 
-  $("btnTopOpenVideo").addEventListener("click", browseAndOpenVideo);
-  $("btnEmptyOpenVideo").addEventListener("click", browseAndOpenVideo);
-  $("btnTakesNew").addEventListener("click", browseAndOpenVideo);
+  $("btnTopOpenVideo").addEventListener("click", () => browseAndOpenVideo(false));
+  $("btnEmptyOpenVideo").addEventListener("click", () => browseAndOpenVideo(false));
+  $("btnTakesNew").addEventListener("click", () => browseAndOpenVideo(false));
+  if ($("btnTopFaceVideo")) $("btnTopFaceVideo").addEventListener("click", () => browseAndOpenVideo(true));
+  if ($("btnEmptyFaceVideo")) $("btnEmptyFaceVideo").addEventListener("click", () => browseAndOpenVideo(true));
+  if ($("btnTakesNewFace")) $("btnTakesNewFace").addEventListener("click", () => browseAndOpenVideo(true));
   $("btnTopMultiCam").addEventListener("click", openMultiCamBuilder);
   $("btnEmptyMultiCam").addEventListener("click", openMultiCamBuilder);
   $("btnTakesNewMulti").addEventListener("click", () => {
@@ -1469,11 +1606,15 @@
       if (t.take_type === "multicam") {
         const nEn = (t.cameras || []).filter((c) => c.enabled !== false).length;
         badges.push(`<span class="mini-badge multi">${nEn}CAM</span>`);
+      } else if (t.is_face_only && !t.has_body) {
+        badges.push(`<span class="mini-badge face">FACE ONLY</span>`);
       }
       if (t.has_body) badges.push(`<span class="mini-badge body">BODY</span>`);
       if (t.has_face) {
         const fl = t.has_hybrid_tracks ? "HMC+AUD" : "FACE";
-        badges.push(`<span class="mini-badge face">${fl}</span>`);
+        if (!(t.is_face_only && !t.has_body && fl === "FACE")) {
+          badges.push(`<span class="mini-badge face">${fl}</span>`);
+        }
       }
       if (t.has_bvh) badges.push(`<span class="mini-badge bvh">BVH</span>`);
       if (t.has_camera) badges.push(`<span class="mini-badge cam">CAM</span>`);
@@ -1591,7 +1732,21 @@
   bindSlider("rngAudioMix", "lblAudioMix", (v) => `${Math.round(v * 100)}%`);
   bindSlider("rngVadThr", "lblVadThr", (v) => v.toFixed(2));
 
-  ["chkCapBody", "chkRefineHands", "selBackend", "selSpeedPreset"].forEach((id) => $(id).addEventListener("change", updateEstimate));
+  $("chkCapBody").addEventListener("change", () => {
+    if (!$("chkCapBody").checked && $("selFaceMode").value === "off") {
+      $("selFaceMode").value = $("inHmcVideoPath").value.trim()
+        ? (state.wav2arkitOk ? "hmc_hybrid" : "hmc_video")
+        : "body_cams";
+      $("selBvhMode").value = "face";
+      syncFaceSectionVisibility();
+      persistLiveFaceConfig(false);
+    } else {
+      syncCaptureModeUI();
+      updateRoutingSummary();
+      updateEstimate();
+    }
+  });
+  ["chkRefineHands", "selBackend", "selSpeedPreset"].forEach((id) => $(id).addEventListener("change", updateEstimate));
   $("selFovMode").addEventListener("change", () => {
     $("focalRow").style.display = $("selFovMode").value === "MANUAL" ? "flex" : "none";
   });
@@ -1708,18 +1863,26 @@
     ["btnRunAnalyze", "btnRunFull", "btnRunCapOnly", "btnRebuildBvh"].forEach((id) => {
       $(id).disabled = running;
     });
+    if (!running) syncCaptureModeUI();
   }
 
   $("btnRunAnalyze").addEventListener("click", async () => {
     if (!state.take) { toast("Open a video or Multi-Cam take first", "err"); return; }
     stopPlay();
     await persistTrim();
+    const capBody = $("chkCapBody").checked;
     try {
-      setRunningUI(true, "Starting Fast Analyze (YOLO11)...", 2, "2%");
+      setRunningUI(
+        true,
+        capBody ? "Starting Fast Analyze (YOLO11)..." : "Starting Face-Only Analyze (MediaPipe)...",
+        2,
+        "2%"
+      );
       await api("POST", "/api/jobs/analyze", {
         clip_name: state.take.clip_name,
         preview_step: parseInt($("inPreviewStep").value, 10) || 10,
-        include_face: $("chkPreviewFace").checked,
+        capture_body: capBody,
+        include_face: !capBody || $("chkPreviewFace").checked,
         backend: $("selBackend").value,
       });
     } catch (err) {
@@ -1944,28 +2107,36 @@
     }
   });
 
-  $("btnPushBlender").addEventListener("click", async () => {
+  async function pushToBlender(faceOnlyPush = false) {
     if (!state.take) { toast("Load or capture a take first", "err"); return; }
+    const isFacePush = Boolean(faceOnlyPush || state.take.is_face_only);
     const btn = $("btnPushBlender");
+    const btnFace = $("btnPushFaceOnly");
     const resBox = $("bridgePushResult");
     btn.disabled = true;
-    btn.textContent = "Streaming to Blender...";
+    if (btnFace) btnFace.disabled = true;
+    btn.textContent = isFacePush ? "Sending Face Data to Blender..." : "Streaming to Blender...";
     resBox.style.display = "block";
     resBox.className = "info-strip";
-    resBox.textContent = "Sending BVH, studio camera(s), and ARKit face data over 127.0.0.1...";
+    resBox.textContent = isFacePush
+      ? "Sending Face Bones BVH & ARKit 52 blendshape data over 127.0.0.1..."
+      : "Sending BVH, studio camera(s), and ARKit face data over 127.0.0.1...";
     try {
       const res = await api("POST", "/api/bridge/push", {
         clip_name: state.take.clip_name,
         port: parseInt($("inBridgePort").value, 10) || 19876,
+        face_only_push: isFacePush,
         import_bvh: $("chkBrBvh").checked,
-        armature_name: $("inBrName").value.trim(),
+        armature_name: isFacePush && !state.take.is_face_only
+          ? `${state.take.clip_name}_F`
+          : $("inBrName").value.trim(),
         set_retarget_source: $("chkBrRetarget").checked,
         target_rig: $("selBrTargetRig").value,
-        import_camera: $("chkBrCam").checked,
+        import_camera: isFacePush ? false : $("chkBrCam").checked,
         camera_view: $("selBrCamView").value || "a",
         show_camera_footage: $("chkBrCamBg").checked,
         import_overlay: $("chkBrOvl").checked,
-        apply_face_shapekeys: $("chkBrFace").checked,
+        apply_face_shapekeys: isFacePush ? ($("chkBrFace").checked || !$("chkBrBvh").checked) : $("chkBrFace").checked,
         target_mesh: $("selBrMesh").value,
         face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
         sync_scene: $("chkBrSyncFps").checked,
@@ -1976,20 +2147,29 @@
       if (res.retarget_target_set) parts.push(`Target: ${res.retarget_target_set}`);
       if (res.cameras && res.cameras.length > 1) parts.push(`${res.cameras.length} Studio Cams`);
       else if (res.camera) parts.push(`Cam: ${res.camera}`);
-      if (res.face_mesh) parts.push(`Face: ${res.face_keys_matched} keys → ${res.face_mesh}`);
+      if (res.face_mesh) parts.push(`Face Keys: ${res.face_keys_matched} → ${res.face_mesh}`);
       if (res.overlay) parts.push("Overlay Loaded");
+      const warnTxt = (res.warnings && res.warnings.length) ? ` (${res.warnings.join("; ")})` : "";
       resBox.className = "info-strip ok";
-      resBox.textContent = "✓ Imported into Blender — " + (parts.join(" · ") || "Done");
-      toast("Mocap take sent to Blender!", "ok");
+      resBox.textContent = "✓ Imported into Blender — " + (parts.join(" · ") || "Done") + warnTxt;
+      toast(isFacePush ? "Face data sent to Blender!" : "Mocap take sent to Blender!", "ok");
     } catch (err) {
       resBox.className = "info-strip err";
       resBox.textContent = `✕ ${err.message}`;
       toast(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "🚀 Send Mocap Data to Blender";
+      if (btnFace) btnFace.disabled = false;
+      btn.textContent = (state.take && state.take.is_face_only)
+        ? "🚀 Send Face Data to Blender"
+        : "🚀 Send Mocap Data to Blender";
     }
-  });
+  }
+
+  $("btnPushBlender").addEventListener("click", () => pushToBlender(false));
+  if ($("btnPushFaceOnly")) {
+    $("btnPushFaceOnly").addEventListener("click", () => pushToBlender(true));
+  }
 
   // ---------------------------------------------------------------------------
   // SSE Live Telemetry (GPU + Progress + Queue + Logs)

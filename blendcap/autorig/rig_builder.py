@@ -10,14 +10,20 @@ from typing import Dict, List, Optional, Tuple
 
 import bpy
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from .markers import (
+    auto_detect_character_meshes,
     auto_place_all_markers,
     build_world_bvhtree,
     compute_eye_centers_from_meshes,
     compute_teeth_split_z,
+    ensure_object_in_view_layer,
     get_marker_pos,
+    get_mesh_islands,
     get_world_bbox,
+    safe_deselect_all,
+    safe_object_mode,
 )
 
 # Exact bone sets for organized bone collections & skinning roles
@@ -25,6 +31,23 @@ EYE_BONES = ("LeftEye", "RightEye")
 TEETH_BONES = ("UpperTeeth", "LowerTeeth")
 TONGUE_BONES = ("Tongue", "Tongue1", "Tongue2")
 NON_BODY_SKIN_BONES = ("Root",) + EYE_BONES + TEETH_BONES + TONGUE_BONES
+
+EYELID_VISOR_BONES = (
+    "LeftUpperLid_Def", "LeftLowerLid_Def",
+    "RightUpperLid_Def", "RightLowerLid_Def",
+)
+
+FACIAL_SURFACE_BONES = (
+    "LeftUpperLid", "LeftLowerLid", "RightUpperLid", "RightLowerLid",
+    "LeftBrow", "LeftBrow1", "LeftBrow2", "LeftBrow3", "LeftBrowInner",
+    "RightBrow", "RightBrow1", "RightBrow2", "RightBrow3", "RightBrowInner",
+    "UpperLip", "LeftUpperLip", "RightUpperLip",
+    "LowerLip", "LeftLowerLip", "RightLowerLip",
+    "LeftMouthCorner", "RightMouthCorner",
+    "LeftCheekUpper", "RightCheekUpper", "LeftCheekLower", "RightCheekLower",
+    "Chin", "Chin1",
+    "Nose", "Nose1", "Nose2", "LeftNostril", "RightNostril",
+) + EYELID_VISOR_BONES
 
 FINGER_NAMES = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 
@@ -36,14 +59,120 @@ def _safe_tail(head: Vector, tail: Vector, fallback_dir: Vector, min_len: float 
     return tail
 
 
-def _snap_front_surface(tree, pt: Vector, span: float = 0.20) -> Vector:
-    """Snap a facial landmark cleanly onto the front (-Y facing) head surface."""
+def _build_main_skin_bvhtree(body: bpy.types.Object) -> Optional[BVHTree]:
+    """Build a world-space BVHTree over ONLY the main skin island (excluding loose eyelashes/caruncles)."""
+    if body is None or body.type != "MESH" or not body.data.polygons:
+        return None
+    me = body.data
+    mw = body.matrix_world
+    islands = get_mesh_islands(body)
+    main_verts = set(islands[0]["vert_indices"]) if islands else set(range(len(me.vertices)))
+    # Exclude polygons with eyelash materials (even if welded on some meshes)
+    lash_slots = {
+        idx for idx, mat in enumerate(me.materials)
+        if mat is not None and "lash" in mat.name.lower()
+    }
+    verts_w = [mw @ v.co for v in me.vertices]
+    polys = [
+        tuple(p.vertices)
+        for p in me.polygons
+        if p.material_index not in lash_slots and p.vertices[0] in main_verts
+    ]
+    if not polys:
+        return build_world_bvhtree(body)
+    return BVHTree.FromPolygons(verts_w, polys)
+
+
+def _snap_front_surface(tree, pt: Vector, span: float = 0.20, max_y: Optional[float] = None) -> Vector:
+    """Snap a facial landmark cleanly onto the front (-Y facing) exterior head skin surface."""
     if tree is None:
         return pt.copy()
-    hit, _, _, _ = tree.ray_cast(Vector((pt.x, pt.y - span, pt.z)), Vector((0.0, 1.0, 0.0)), span * 2.0)
+    hit, nrm, _, _ = tree.ray_cast(Vector((pt.x, pt.y - span, pt.z)), Vector((0.0, 1.0, 0.0)), span * 2.0)
     if hit is not None and abs(hit.y - pt.y) < span * 0.9:
-        return hit
+        if max_y is None or hit.y <= max_y:
+            if nrm is None or nrm.y < 0.25:
+                return hit
     return pt.copy()
+
+
+def _estimate_eye_front_and_radius(props, eye_l: Vector, eye_r: Vector, ipd: float, mid_x: float) -> Tuple[float, float]:
+    """Return (eye_front_y, eye_rad_z) from assigned eye mesh(es), falling back to IPD proportions."""
+    eye_objs = []
+    if props.eye_mode == "COMBINED" and props.eye_combined_mesh and props.eye_combined_mesh.type == "MESH":
+        eye_objs.append(props.eye_combined_mesh)
+    elif props.eye_mode == "SEPARATE":
+        if props.eye_left_mesh and props.eye_left_mesh.type == "MESH":
+            eye_objs.append(props.eye_left_mesh)
+        if props.eye_right_mesh and props.eye_right_mesh.type == "MESH":
+            eye_objs.append(props.eye_right_mesh)
+
+    front_ys = []
+    rads = []
+    for eo in eye_objs:
+        mn, mx = get_world_bbox(eo)
+        front_ys.append(mn.y)
+        rads.append(0.5 * (mx.z - mn.z))
+
+    if front_ys and rads:
+        return min(front_ys), max(0.008, sum(rads) / len(rads))
+    rad = max(0.010, 0.20 * ipd)
+    return min(eye_l.y, eye_r.y) - rad, rad
+
+
+def _find_eyelid_rims(
+    face_tree: Optional[BVHTree],
+    eye_c: Vector,
+    eye_front_y: float,
+    eye_rad_z: float,
+    ipd: float,
+    span: float,
+) -> Tuple[Vector, Vector]:
+    """Scan vertically from eyeball center to locate exact front upper & lower eyelid skin margins.
+
+    Prevents rays from shooting straight through open eye sockets onto the back socket wall!
+    """
+    fallback_dz = max(0.007, 0.14 * ipd)
+    fallback_y = min(eye_front_y - 0.001, eye_c.y - eye_rad_z)
+    up_pt = Vector((eye_c.x, fallback_y, eye_c.z + fallback_dz))
+    lo_pt = Vector((eye_c.x, fallback_y, eye_c.z - fallback_dz))
+    if face_tree is None:
+        return up_pt, lo_pt
+
+    # Valid front eyelid skin must sit IN FRONT of the eyeball's front hemisphere (never behind center!)
+    y_max_valid = eye_front_y + max(0.010, 0.42 * eye_rad_z)
+    max_scan = max(0.42 * ipd, 1.35 * eye_rad_z)
+    step = 0.0012
+
+    def _scan(sign_z: float) -> Optional[Vector]:
+        z_off = 0.002
+        while z_off <= max_scan:
+            z_test = eye_c.z + sign_z * z_off
+            hit, nrm, _, _ = face_tree.ray_cast(
+                Vector((eye_c.x, eye_front_y - span, z_test)),
+                Vector((0.0, 1.0, 0.0)),
+                span * 2.0,
+            )
+            if hit is not None and hit.y <= y_max_valid and (nrm is None or nrm.y < -0.10):
+                # Step slightly onto the solid lid margin (1.5mm past the sharp opening edge)
+                z_solid = z_test + sign_z * 0.0015
+                hit2, nrm2, _, _ = face_tree.ray_cast(
+                    Vector((eye_c.x, eye_front_y - span, z_solid)),
+                    Vector((0.0, 1.0, 0.0)),
+                    span * 2.0,
+                )
+                if hit2 is not None and hit2.y <= y_max_valid and (nrm2 is None or nrm2.y < -0.10):
+                    return hit2
+                return hit
+            z_off += step
+        return None
+
+    found_up = _scan(+1.0)
+    found_lo = _scan(-1.0)
+    if found_up is not None:
+        up_pt = found_up
+    if found_lo is not None:
+        lo_pt = found_lo
+    return up_pt, lo_pt
 
 
 def _assign_bone_collection(arm_data: bpy.types.Armature, bone_name: str, coll_name: str):
@@ -79,8 +208,11 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
     scene = context.scene
     props = scene.novacap_autorig
     body = props.body_mesh
-    if body is None or body.type != "MESH":
-        return False, "Assign a Body Mesh first.", None
+    if body is None or body.type != "MESH" or body.name not in scene.objects:
+        auto_detect_character_meshes(context)
+        body = props.body_mesh
+    if body is None or body.type != "MESH" or body.name not in scene.objects:
+        return False, "Assign a Body Mesh in this scene first.", None
 
     # Ensure core markers exist — auto-place if user hasn't placed any yet!
     if get_marker_pos("spine_root") is None or get_marker_pos("neck") is None:
@@ -154,9 +286,16 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
     hand_tail_l = mid_base_l if mid_base_l is not None else (wrist_l + (wrist_l - elbow_l).normalized() * (0.052 * H))
     hand_tail_r = mid_base_r if mid_base_r is not None else (wrist_r + (wrist_r - elbow_r).normalized() * (0.052 * H))
 
-    # --- Create or replace Armature ---
+    # --- Create or safely reuse Armature in the active ViewLayer ---
     rig_name = (props.rig_name or "NovaCap_Rig").strip() or "NovaCap_Rig"
-    arm_obj = bpy.data.objects.get(rig_name)
+    arm_obj = scene.objects.get(rig_name)
+    if arm_obj is None and props.generated_rig is not None and props.generated_rig.name in scene.objects and props.generated_rig.type == "ARMATURE":
+        arm_obj = props.generated_rig
+    if arm_obj is None:
+        orphan = bpy.data.objects.get(rig_name)
+        if orphan is not None and orphan.type == "ARMATURE":
+            arm_obj = orphan
+
     if arm_obj is not None and arm_obj.type == "ARMATURE":
         arm_data = arm_obj.data
     else:
@@ -164,19 +303,19 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
         arm_obj = bpy.data.objects.new(rig_name, arm_data)
         scene.collection.objects.link(arm_obj)
 
+    if not ensure_object_in_view_layer(context, arm_obj):
+        return False, f"Could not bring armature '{arm_obj.name}' into active ViewLayer.", None
+
     arm_obj.location = Vector((0.0, 0.0, 0.0))
     arm_obj.rotation_euler = (0.0, 0.0, 0.0)
     arm_obj.scale = (1.0, 1.0, 1.0)
     arm_obj.show_in_front = True
     arm_data.display_type = "OCTAHEDRAL"
+    arm_data.pose_position = "POSE"
 
-    # Switch cleanly to Edit Mode on our armature
-    if context.mode != "OBJECT":
-        try:
-            bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:
-            pass
-    bpy.ops.object.select_all(action="DESELECT")
+    # Switch cleanly to Edit Mode on our armature (works from ANY mode / ViewLayer state!)
+    safe_object_mode(context)
+    safe_deselect_all(context)
     arm_obj.select_set(True)
     context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode="EDIT")
@@ -358,61 +497,126 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
         _add_bone("Tongue2", tg2, tg3, "Tongue1", True,  True, Vector((0, 0, 1)), "Eyes & Mouth", "THEME06")
 
         # --- Facial Surface Expression Deform Bones (Exact face_calibration.json names!) ---
+        # Snap strictly onto the main skin island (ignoring loose eyelashes/caruncles!)
+        face_tree = _build_main_skin_bvhtree(body) or tree
         stub = max(0.008, 0.14 * ipd)
+        snap_span = 0.14 * H
 
-        def _surf_bone(name: str, pos: Vector, parent_name: str, col_t: str = "THEME06", tail_vec: Optional[Vector] = None):
-            p = _snap_front_surface(tree, pos, span=0.14 * H)
+        def _add_surf_at(name: str, p: Vector, parent_name: str, col_t: str = "THEME06", tail_vec: Optional[Vector] = None):
             tv = tail_vec if tail_vec is not None else Vector((0.0, 0.0, stub))
             _add_bone(name, p, p + tv, parent_name, False, True, Vector((0, -1, 0)), "Face Expression", col_t)
 
-        # Eyelids (upper & lower lids on front eye rim)
-        lid_dz = max(0.006, 0.12 * ipd)
-        _surf_bone("LeftUpperLid",  Vector((eye_l.x, eye_l.y - 0.012, eye_l.z + lid_dz)), "Head", "THEME04")
-        _surf_bone("LeftLowerLid",  Vector((eye_l.x, eye_l.y - 0.012, eye_l.z - lid_dz)), "Head", "THEME04")
-        _surf_bone("RightUpperLid", Vector((eye_r.x, eye_r.y - 0.012, eye_r.z + lid_dz)), "Head", "THEME01")
-        _surf_bone("RightLowerLid", Vector((eye_r.x, eye_r.y - 0.012, eye_r.z - lid_dz)), "Head", "THEME01")
+        def _surf_bone(name: str, pos: Vector, parent_name: str, col_t: str = "THEME06", tail_vec: Optional[Vector] = None):
+            p = _snap_front_surface(face_tree, pos, span=snap_span)
+            _add_surf_at(name, p, parent_name, col_t, tail_vec)
 
-        # Brow ridge (outer -> inner: 5 native bones per side)
-        for side, col_t, br, ey, sign in (
-            ("Left",  "THEME04", brow_l, eye_l, +1.0),
-            ("Right", "THEME01", brow_r, eye_r, -1.0),
+        def _surf_pair(
+            left_name: str,
+            right_name: str,
+            pos_l: Vector,
+            pos_r: Vector,
+            parent_name: str,
         ):
-            inner_x = mid_x + sign * (0.22 * ipd)
-            outer_x = mid_x + sign * (0.76 * ipd)
-            arch_z = br.z
-            pts_brow = [
-                (f"{side}Brow",      outer_x,                           arch_z - 0.05 * ipd),
-                (f"{side}Brow1",     outer_x * 0.72 + inner_x * 0.28,   arch_z + 0.02 * ipd),
-                (f"{side}Brow2",     0.50 * (outer_x + inner_x),        arch_z + 0.04 * ipd),
-                (f"{side}Brow3",     outer_x * 0.25 + inner_x * 0.75,   arch_z + 0.01 * ipd),
-                (f"{side}BrowInner", inner_x,                           arch_z - 0.04 * ipd),
-            ]
-            for bname, bx, bz in pts_brow:
-                _surf_bone(bname, Vector((bx, br.y, bz)), "Head", col_t)
+            """Snap a L/R facial bone pair cleanly onto main skin with exact Y/Z symmetry."""
+            pl = _snap_front_surface(face_tree, pos_l, span=snap_span)
+            pr = _snap_front_surface(face_tree, pos_r, span=snap_span)
+            # Symmetrize Y & Z so minor mesh asymmetry never warps left vs right facial skinning
+            sym_y = 0.5 * (pl.y + pr.y)
+            sym_z = 0.5 * (pl.z + pr.z)
+            pl = Vector((pl.x, sym_y, sym_z))
+            pr = Vector((pr.x, sym_y, sym_z))
+            _add_surf_at(left_name, pl, parent_name, "THEME04")
+            _add_surf_at(right_name, pr, parent_name, "THEME01")
+
+        # Eyelids (anatomical ray scan finds exact front upper/lower eyelid margins — never shoots into socket!)
+        # LeftUpperLid/RightUpperLid/LeftLowerLid/RightLowerLid act as non-deform 1:1 BVH retarget handles,
+        # while *_Def visor bones pivot at the EXACT eyeball sphere center and DAMPED_TRACK the handles so
+        # eyelids glide spherically over the eyeball with ZERO clipping even on stylized big-eyed characters!
+        eye_front_y, eye_rad_z = _estimate_eye_front_and_radius(props, eye_l, eye_r, ipd, mid_x)
+        up_lid_l, lo_lid_l = _find_eyelid_rims(face_tree, eye_l, eye_front_y, eye_rad_z, ipd, snap_span)
+        up_lid_r, lo_lid_r = _find_eyelid_rims(face_tree, eye_r, eye_front_y, eye_rad_z, ipd, snap_span)
+        # Guarantee exact L/R eyelid Y/Z symmetry
+        up_sym_y = min(up_lid_l.y, up_lid_r.y) if abs(up_lid_l.y - up_lid_r.y) > 0.004 else 0.5 * (up_lid_l.y + up_lid_r.y)
+        up_sym_z = 0.5 * (up_lid_l.z + up_lid_r.z)
+        lo_sym_y = min(lo_lid_l.y, lo_lid_r.y) if abs(lo_lid_l.y - lo_lid_r.y) > 0.004 else 0.5 * (lo_lid_l.y + lo_lid_r.y)
+        lo_sym_z = 0.5 * (lo_lid_l.z + lo_lid_r.z)
+        ul_pos_l = Vector((eye_l.x, up_sym_y, up_sym_z))
+        ul_pos_r = Vector((eye_r.x, up_sym_y, up_sym_z))
+        ll_pos_l = Vector((eye_l.x, lo_sym_y, lo_sym_z))
+        ll_pos_r = Vector((eye_r.x, lo_sym_y, lo_sym_z))
+        _add_bone("LeftUpperLid",  ul_pos_l, ul_pos_l + Vector((0, 0, stub)), "Head", False, False, Vector((0, -1, 0)), "Face Expression", "THEME04")
+        _add_bone("RightUpperLid", ul_pos_r, ul_pos_r + Vector((0, 0, stub)), "Head", False, False, Vector((0, -1, 0)), "Face Expression", "THEME01")
+        _add_bone("LeftLowerLid",  ll_pos_l, ll_pos_l + Vector((0, 0, stub)), "Head", False, False, Vector((0, -1, 0)), "Face Expression", "THEME04")
+        _add_bone("RightLowerLid", ll_pos_r, ll_pos_r + Vector((0, 0, stub)), "Head", False, False, Vector((0, -1, 0)), "Face Expression", "THEME01")
+        # Spherical Visor Eyelid deform bones (head at exact eyeball sphere center -> tail at eyelid rim)
+        _add_bone("LeftUpperLid_Def",  eye_l, ul_pos_l, "Head", False, True, Vector((0, 0, 1)), "Eyes & Mouth", "THEME04")
+        _add_bone("RightUpperLid_Def", eye_r, ul_pos_r, "Head", False, True, Vector((0, 0, 1)), "Eyes & Mouth", "THEME01")
+        _add_bone("LeftLowerLid_Def",  eye_l, ll_pos_l, "Head", False, True, Vector((0, 0, 1)), "Eyes & Mouth", "THEME04")
+        _add_bone("RightLowerLid_Def", eye_r, ll_pos_r, "Head", False, True, Vector((0, 0, 1)), "Eyes & Mouth", "THEME01")
+
+        # Brow ridge (outer -> inner: 5 native symmetric bones per side)
+        inner_dx = 0.22 * ipd
+        outer_dx = 0.76 * ipd
+        arch_z = 0.5 * (brow_l.z + brow_r.z)
+        brow_y = 0.5 * (brow_l.y + brow_r.y)
+        brow_specs = [
+            ("Brow",      outer_dx,                           arch_z - 0.05 * ipd),
+            ("Brow1",     outer_dx * 0.72 + inner_dx * 0.28,  arch_z + 0.02 * ipd),
+            ("Brow2",     0.50 * (outer_dx + inner_dx),       arch_z + 0.04 * ipd),
+            ("Brow3",     outer_dx * 0.25 + inner_dx * 0.75,  arch_z + 0.01 * ipd),
+            ("BrowInner", inner_dx,                           arch_z - 0.04 * ipd),
+        ]
+        for suffix, bdx, bz in brow_specs:
+            _surf_pair(
+                f"Left{suffix}",
+                f"Right{suffix}",
+                Vector((mid_x + bdx, brow_y, bz)),
+                Vector((mid_x - bdx, brow_y, bz)),
+                "Head",
+            )
 
         # Lips & Mouth Corners
         lip_dy = max(0.004, 0.07 * ipd)
-        _surf_bone("UpperLip",        Vector((mid_x, mouth_c.y, mouth_c.z + lip_dy)), "Head", "THEME06")
-        _surf_bone("LeftUpperLip",    Vector((0.5 * (mid_x + mouth_cl.x), mouth_c.y, mouth_c.z + lip_dy * 0.85)), "Head", "THEME04")
-        _surf_bone("RightUpperLip",   Vector((0.5 * (mid_x + mouth_cr.x), mouth_c.y, mouth_c.z + lip_dy * 0.85)), "Head", "THEME01")
-        _surf_bone("LowerLip",        Vector((mid_x, mouth_c.y, mouth_c.z - lip_dy)), "Jaw",  "THEME06")
-        _surf_bone("LeftLowerLip",    Vector((0.5 * (mid_x + mouth_cl.x), mouth_c.y, mouth_c.z - lip_dy * 0.85)), "Jaw",  "THEME04")
-        _surf_bone("RightLowerLip",   Vector((0.5 * (mid_x + mouth_cr.x), mouth_c.y, mouth_c.z - lip_dy * 0.85)), "Jaw",  "THEME01")
-        _surf_bone("LeftMouthCorner",  mouth_cl, "Head", "THEME04")
-        _surf_bone("RightMouthCorner", mouth_cr, "Head", "THEME01")
+        _surf_bone("UpperLip", Vector((mid_x, mouth_c.y, mouth_c.z + lip_dy)), "Head", "THEME06")
+        _surf_pair(
+            "LeftUpperLip", "RightUpperLip",
+            Vector((0.5 * (mid_x + mouth_cl.x), mouth_c.y, mouth_c.z + lip_dy * 0.85)),
+            Vector((0.5 * (mid_x + mouth_cr.x), mouth_c.y, mouth_c.z + lip_dy * 0.85)),
+            "Head",
+        )
+        _surf_bone("LowerLip", Vector((mid_x, mouth_c.y, mouth_c.z - lip_dy)), "Jaw", "THEME06")
+        _surf_pair(
+            "LeftLowerLip", "RightLowerLip",
+            Vector((0.5 * (mid_x + mouth_cl.x), mouth_c.y, mouth_c.z - lip_dy * 0.85)),
+            Vector((0.5 * (mid_x + mouth_cr.x), mouth_c.y, mouth_c.z - lip_dy * 0.85)),
+            "Jaw",
+        )
+        _surf_pair("LeftMouthCorner", "RightMouthCorner", mouth_cl, mouth_cr, "Head")
 
         # Cheeks, Chin & Nose
-        _surf_bone("LeftCheekUpper",  Vector((mid_x + 0.68 * ipd, eye_l.y, 0.55 * eye_l.z + 0.45 * nose_tip.z)), "Head", "THEME04")
-        _surf_bone("RightCheekUpper", Vector((mid_x - 0.68 * ipd, eye_r.y, 0.55 * eye_r.z + 0.45 * nose_tip.z)), "Head", "THEME01")
-        _surf_bone("LeftCheekLower",  Vector((mid_x + 0.72 * ipd, mouth_c.y, mouth_c.z)), "Head", "THEME04")
-        _surf_bone("RightCheekLower", Vector((mid_x - 0.72 * ipd, mouth_c.y, mouth_c.z)), "Head", "THEME01")
+        _surf_pair(
+            "LeftCheekUpper", "RightCheekUpper",
+            Vector((mid_x + 0.68 * ipd, eye_l.y, 0.55 * eye_l.z + 0.45 * nose_tip.z)),
+            Vector((mid_x - 0.68 * ipd, eye_r.y, 0.55 * eye_r.z + 0.45 * nose_tip.z)),
+            "Head",
+        )
+        _surf_pair(
+            "LeftCheekLower", "RightCheekLower",
+            Vector((mid_x + 0.72 * ipd, mouth_c.y, mouth_c.z)),
+            Vector((mid_x - 0.72 * ipd, mouth_c.y, mouth_c.z)),
+            "Head",
+        )
         _surf_bone("Chin",  chin, "Jaw", "THEME06")
         _surf_bone("Chin1", chin.lerp(mouth_c, 0.45), "Jaw", "THEME06")
         _surf_bone("Nose",  Vector((mid_x, eye_l.y - 0.01, eye_l.z - 0.04 * head_h)), "Head", "THEME06")
         _surf_bone("Nose1", nose_tip.lerp(Vector((mid_x, eye_l.y - 0.01, eye_l.z)), 0.42), "Head", "THEME06")
         _surf_bone("Nose2", nose_tip, "Head", "THEME06")
-        _surf_bone("LeftNostril",  Vector((mid_x + 0.24 * ipd, nose_tip.y + 0.006, nose_tip.z - 0.004)), "Head", "THEME04")
-        _surf_bone("RightNostril", Vector((mid_x - 0.24 * ipd, nose_tip.y + 0.006, nose_tip.z - 0.004)), "Head", "THEME01")
+        _surf_pair(
+            "LeftNostril", "RightNostril",
+            Vector((mid_x + 0.24 * ipd, nose_tip.y + 0.006, nose_tip.z - 0.004)),
+            Vector((mid_x - 0.24 * ipd, nose_tip.y + 0.006, nose_tip.z - 0.004)),
+            "Head",
+        )
 
     # Exit Edit Mode so bone data commits cleanly
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -427,6 +631,23 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
             con.name = "NovaCap_EyeGaze"
             con.target = arm_obj
             con.subtarget = tgt_b
+            con.track_axis = "TRACK_Y"
+
+    # Wire spherical Visor Eyelid DAMPED_TRACK constraints so eyelids orbit cleanly around eyeball spheres!
+    for def_b, ctrl_b in (
+        ("LeftUpperLid_Def",  "LeftUpperLid"),
+        ("RightUpperLid_Def", "RightUpperLid"),
+        ("LeftLowerLid_Def",  "LeftLowerLid"),
+        ("RightLowerLid_Def", "RightLowerLid"),
+    ):
+        if def_b in arm_obj.pose.bones and ctrl_b in arm_obj.pose.bones:
+            pb = arm_obj.pose.bones[def_b]
+            for c in list(pb.constraints):
+                pb.constraints.remove(c)
+            con = pb.constraints.new("DAMPED_TRACK")
+            con.name = "NovaCap_EyelidVisor"
+            con.target = arm_obj
+            con.subtarget = ctrl_b
             con.track_axis = "TRACK_Y"
 
     # Assign Bone Collections & Color Themes

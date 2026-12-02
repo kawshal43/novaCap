@@ -504,6 +504,19 @@ def _draw_capture_section(layout, context, props, is_running, hide_clear_all):
         if is_multi and not multi_low:
             _draw_multicam_section(box, context, props, is_running)
 
+        # 1-Click Capture Target Mode row (Body+Face | Body Only | Face Only)
+        if not is_people:
+            prow = box.row(align=True)
+            is_both = bool(props.track_body and props.track_face)
+            is_body_only = bool(props.track_body and not props.track_face)
+            is_face_only = bool((not props.track_body) and props.track_face)
+            op_b = prow.operator("blendcap.set_capture_preset", text="Body+Face", depress=is_both)
+            op_b.preset = 'BOTH'
+            op_bo = prow.operator("blendcap.set_capture_preset", text="Body Only", depress=is_body_only)
+            op_bo.preset = 'BODY'
+            op_fo = prow.operator("blendcap.set_capture_preset", text="Face Only", depress=is_face_only)
+            op_fo.preset = 'FACE'
+
         row = box.row()
         row.prop(props, "track_body", text="Body")
         # Multi-person: each face is found from its body's head, so

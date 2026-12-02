@@ -212,6 +212,15 @@ def load_face_data(face_npz_path):
     # — consumed by pipeline/face_refine.py. Absent in older captures.
     data["mouth_stats"] = (face["mouth_stats"].astype(np.float64)
                            if "mouth_stats" in face else None)
+    data["face_refined"] = bool(face["face_refined"]) if "face_refined" in face else False
+    data["face_refine_version"] = int(face["face_refine_version"]) if "face_refine_version" in face else 0
+    if "face_blendshapes_raw_mp" in face:
+        data["blendshapes_raw_mp"] = face["face_blendshapes_raw_mp"].astype(np.float64)
+        data["blendshape_names_raw_mp"] = (
+            [str(n) for n in face["blendshape_names_raw_mp"]]
+            if "blendshape_names_raw_mp" in face
+            else data["blendshape_names"][: data["blendshapes_raw_mp"].shape[1]]
+        )
 
     n = len(data["landmarks"])
     print(f"       {n} frames, {data['detected'].sum()} with face detected, "

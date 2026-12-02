@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Nova Cap — Multi-Cam GPU Mocap &amp; Blender Studio</title>
-  <link rel="stylesheet" href="/static/studio.css?v=3.2.0" />
+  <link rel="stylesheet" href="/static/studio.css?v=3.3.0" />
 </head>
 <body>
 <div class="app-shell">
@@ -17,7 +17,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 1.8l2.4 6.6 6.8 2.4-6.8 2.4L12 20l-2.4-6.8-6.8-2.4 6.8-2.4L12 1.8z"/></svg>
         </div>
         <span class="brand-title">NOVA CAP</span>
-        <span class="brand-tag">v3.2</span>
+        <span class="brand-tag">v3.3</span>
       </div>
 
       <div class="active-take-pill" id="activeTakePill" title="Active mocap take">
@@ -26,6 +26,7 @@
       </div>
 
       <button class="btn btn-primary btn-sm" id="btnTopOpenVideo" title="Open single performance video">+ Video</button>
+      <button class="btn btn-sm" id="btnTopFaceVideo" title="Open a face video for fast Face-Only ARKit 52 + Face Bones capture">+ Face Only</button>
       <button class="btn btn-sm" id="btnTopMultiCam" title="Create or configure 2-6 Multi-Cam + Android HMC take">+ Multi-Cam</button>
     </div>
 
@@ -121,6 +122,7 @@
             <p>Load a single clip or build a 2–6 camera studio take with optional Android HMC facial mocap &amp; hybrid lip-sync.</p>
             <div style="display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; justify-content:center;">
               <button class="btn btn-primary" id="btnEmptyOpenVideo">Open Single Video…</button>
+              <button class="btn" id="btnEmptyFaceVideo">Open Face-Only Video…</button>
               <button class="btn" id="btnEmptyMultiCam">Setup Multi-Cam + HMC…</button>
               <button class="btn" id="btnEmptyImportCache">Import Cache…</button>
             </div>
@@ -363,12 +365,12 @@
           <div class="info-strip" id="activeRoutingStrip">Active Routing: Single Camera · Face Off</div>
 
           <div class="card">
-            <div class="card-title"><span>1. Fast Subject Analyze</span><span>YOLO11 Preview</span></div>
+            <div class="card-title"><span>1. Fast Subject Analyze</span><span id="analyzeEngineTag">YOLO11 Preview</span></div>
             <div class="row">
               <div class="row-label"><span>Sample Step</span><small>Check every Nth frame</small></div>
               <input type="number" id="inPreviewStep" class="w-sm" min="1" max="60" value="10" />
             </div>
-            <div class="row">
+            <div class="row" id="rowPreviewFace">
               <div class="row-label"><span>Include Face Check</span><small>Verify MediaPipe face crop too</small></div>
               <label class="switch"><input type="checkbox" id="chkPreviewFace" /><span class="switch-track"></span></label>
             </div>
@@ -378,6 +380,11 @@
 
           <div class="card">
             <div class="card-title"><span>2. Capture Targets</span><span>Local Offline</span></div>
+            <div class="segmented" id="capModeSwitch" style="width:100%; margin-bottom:6px; display:flex;">
+              <button class="seg-btn" data-capmode="both" style="flex:1;">Body + Face</button>
+              <button class="seg-btn active" data-capmode="body" style="flex:1;">Body Only</button>
+              <button class="seg-btn" data-capmode="face" style="flex:1;">Face Only</button>
+            </div>
             <div class="row">
               <div class="row-label"><span>Body + Hands</span><small>SAM 3D Body on CUDA GPU</small></div>
               <label class="switch"><input type="checkbox" id="chkCapBody" checked /><span class="switch-track"></span></label>
@@ -386,15 +393,25 @@
               <div class="row-label"><span>Face ARKit 52</span><small id="lblQuickFaceMode">Default cam (configure in Cameras tab)</small></div>
               <label class="switch"><input type="checkbox" id="chkCapFace" /><span class="switch-track"></span></label>
             </div>
-            <div class="row">
+            <div class="row" id="rowQuickFaceMethod" style="display:none;">
+              <div class="row-label"><span>Face Method</span><small>Video, Hybrid Audio, or CSV</small></div>
+              <select id="selQuickFaceMethod" style="width:185px;">
+                <option value="body_cams">Video Face (MediaPipe 52)</option>
+                <option value="hmc_hybrid">Video + Audio Lip-Sync (Best)</option>
+                <option value="hmc_video">Close-Up HMC Face Video</option>
+                <option value="audio_only">Audio-Only Lip-Sync</option>
+                <option value="arkit_csv">Import ARKit 52 CSV</option>
+              </select>
+            </div>
+            <div class="row" id="rowRefineHands">
               <div class="row-label"><span>Refine Hand Tracking</span><small>2× slower · close-up finger pass</small></div>
               <label class="switch"><input type="checkbox" id="chkRefineHands" /><span class="switch-track"></span></label>
             </div>
             <div class="row">
-              <div class="row-label"><span>Render 2D Overlay MP4</span><small>Single or Multiview A–F + Face</small></div>
+              <div class="row-label"><span>Render 2D Overlay MP4</span><small id="lblOverlayHint">Single or Multiview A–F + Face</small></div>
               <label class="switch"><input type="checkbox" id="chkMakeOverlay" checked /><span class="switch-track"></span></label>
             </div>
-            <div class="row">
+            <div class="row" id="rowMultiPerson">
               <div class="row-label"><span>Multi-Person Mode</span><small>Track every actor in frame</small></div>
               <label class="switch"><input type="checkbox" id="chkMultiPerson" /><span class="switch-track"></span></label>
             </div>
@@ -404,7 +421,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" id="cardGpuSpeed">
             <div class="card-title"><span>3. GPU &amp; Speed</span><span>CUDA Graphs + Batch</span></div>
             <div class="row">
               <div class="row-label"><span>Compute Backend</span></div>
@@ -664,13 +681,15 @@
           </div>
 
           <button class="btn btn-bridge" id="btnPushBlender">🚀 Send Mocap Data to Blender</button>
+          <button class="btn btn-sm" id="btnPushFaceOnly" style="display:none; margin-top:5px;" title="Send ONLY Face Data (ARKit 52 Shape Keys + standalone Face Bones BVH) without Body">😊 Send Face Data Only (No Body)</button>
           <div class="info-strip" id="bridgePushResult" style="display:none;"></div>
         </div>
 
         <!-- VIEW 5: TAKES LIBRARY -->
         <div class="panel-view" id="panel-takes">
-          <div style="display:flex; gap:6px;">
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button class="btn btn-primary btn-sm" id="btnTakesNew" style="flex:1;">+ Video</button>
+            <button class="btn btn-sm" id="btnTakesNewFace" title="Open a video in Face-Only mode">+ Face</button>
             <button class="btn btn-sm" id="btnTakesNewMulti">+ Multi-Cam</button>
             <button class="btn btn-sm" id="btnTakesImportCache">Cache…</button>
             <button class="btn btn-sm" id="btnTakesRefresh">↻</button>
@@ -716,7 +735,7 @@
   </div>
 </div>
 
-<script src="/static/viewport3d.js?v=3.2.0"></script>
-<script src="/static/app.js?v=3.2.0"></script>
+<script src="/static/viewport3d.js?v=3.6.0"></script>
+<script src="/static/app.js?v=3.6.0"></script>
 </body>
 </html>

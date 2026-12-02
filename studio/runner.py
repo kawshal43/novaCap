@@ -30,8 +30,8 @@ from .takes import (
 _PROGRESS_RE = re.compile(r"\[PROGRESS\s+(\d+)\]\s*(.*)")
 _FRAME_RE = re.compile(r"(?:Body|Face|Overlay|Preview)\s+frame\s+(\d+)/(\d+)", re.IGNORECASE)
 _DETECT_RE = re.compile(r"Detected.*?(\d+)\s*/\s*(\d+)", re.IGNORECASE)
-_CHECKED_RE = re.compile(r"(\d+)\s+frames\s+checked:\s*(\d+)\s+body\s+OK", re.IGNORECASE)
-_PREVIEW_FRAME_RE = re.compile(r"Frame\s+(\d+)\s*-\s*(body OK|NO PERSON|no body)", re.IGNORECASE)
+_CHECKED_RE = re.compile(r"(\d+)\s+frames\s+checked:\s*(\d+)\s+(?:body|face)\s+OK", re.IGNORECASE)
+_PREVIEW_FRAME_RE = re.compile(r"Frame\s+(\d+)\s*-\s*(body OK|face OK|NO PERSON|no body|no face)", re.IGNORECASE)
 
 
 def _set_windows_keep_awake(enable: bool):
@@ -251,6 +251,48 @@ def build_bvh_command(take: TakeManifest, cfg: BvhConfig) -> tuple[list[str], Pa
         cmd.extend(["--face-boost", f"{cfg.face_boost:.2f}"])
 
     return cmd, bvh_path, cam_sidecar, stem
+
+
+def ensure_face_bvh_sync(
+    take: TakeManifest,
+    face_boost: float = 1.0,
+    smooth_face: float = 0.23,
+) -> tuple[str, str]:
+    """Ensure a standalone Face-Only BVH (<clip>_F.bvh) exists for `take`, building it synchronously if needed.
+
+    Returns (bvh_path, stem). Raises RuntimeError if face_npz is missing or export fails.
+    """
+    existing = take.find_face_bvh()
+    if existing and os.path.isfile(existing):
+        return existing, Path(existing).stem
+    if not take.face_npz or not os.path.isfile(take.face_npz):
+        raise RuntimeError("No Face capture (face_frames.npz) exists yet for this take.")
+    cfg = BvhConfig(export_mode="face", smooth_face=float(smooth_face), face_boost=float(face_boost))
+    cmd, bvh_path, _cam, stem = build_bvh_command(take, cfg)
+    env = build_subprocess_env("GPU")
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        **kwargs,
+    )
+    if proc.returncode != 0 or not bvh_path.is_file():
+        tail = (proc.stdout or "").strip().splitlines()[-4:]
+        raise RuntimeError(f"Face BVH export failed (exit {proc.returncode}): {' | '.join(tail)}")
+    if not take.bvh_path:
+        take.bvh_path = str(bvh_path)
+        take.bvh_stem = stem
+        take.save()
+    return str(bvh_path), stem
 
 
 def _cam_cache_signature(
@@ -561,7 +603,7 @@ class PipelineRunner:
             d.mkdir(parents=True, exist_ok=True)
             env = build_subprocess_env(cfg.backend)
 
-            if take.take_type == "multicam" and len(take.enabled_cameras()) >= 2:
+            if take.take_type == "multicam" and len(take.enabled_cameras()) >= 2 and cfg.capture_body:
                 ok, msg = self._analyze_multicam(take, cfg, env)
                 self._finish(ok, msg, take)
                 return
@@ -575,7 +617,32 @@ class PipelineRunner:
             if take.max_frames > 0:
                 base_trim += ["--max-frames", str(take.max_frames)]
 
-            if cfg.capture_face:
+            # Pure Face-Only Analyze (no YOLO11 body detection needed — works on close-up face clips!)
+            if not cfg.capture_body:
+                fc = normalize_face_cam(take.face_cam)
+                face_vid = (
+                    str(fc.get("video_path") or "").strip()
+                    if fc.get("mode") in ("hmc_video", "hmc_hybrid") and fc.get("video_path") and os.path.isfile(str(fc["video_path"]))
+                    else take.video_path
+                )
+                if not face_vid or not os.path.isfile(face_vid):
+                    self._finish(False, "Valid face video required for Face Analyze.", take)
+                    return
+                if boxes_json.is_file():
+                    try:
+                        boxes_json.unlink()
+                    except OSError:
+                        pass
+                cmd_f = [
+                    str(VENV_PYTHON),
+                    str(ROOT_DIR / "save_face_data.py"),
+                    "--video", face_vid,
+                    "--preview",
+                    "--preview-step", str(max(1, cfg.preview_step)),
+                    "--output", str(preview_mp4),
+                ] + base_trim
+                rc, tail = self._run_step("Analyze Face Only (MediaPipe)", cmd_f, env, 0.0, 100.0)
+            elif cfg.capture_face:
                 cmd1 = [
                     str(VENV_PYTHON),
                     str(ROOT_DIR / "save_mhr_data.py"),
@@ -621,7 +688,8 @@ class PipelineRunner:
                 self._finish(False, f"Analyze preview failed (exit {rc}).", take)
                 return
 
-            summary = self._parse_analyze_summary(boxes_json, tail, cfg.preview_step, cfg.capture_face)
+            summary = self._parse_analyze_summary(boxes_json, tail, cfg.preview_step, cfg.capture_face or not cfg.capture_body)
+            summary["face_only"] = not cfg.capture_body
             take.preview_mp4 = str(preview_mp4) if preview_mp4.is_file() else ""
             take.boxes_json = str(boxes_json) if boxes_json.is_file() else ""
             take.analyze_summary = summary
@@ -858,11 +926,14 @@ class PipelineRunner:
             self._on_log(f"[Face Audio] Generated {res['frames']} frames of ARKit 52 lip-sync.")
             return True, "", ""
 
-        # Mode C: Dedicated HMC Face Video (Video-Only OR Hybrid Video + wav2arkit Audio)
+        # Mode C: Dedicated HMC / Single-Clip Face Video (Video-Only OR Hybrid Video + wav2arkit Audio)
         if face_mode in ("hmc_video", "hmc_hybrid"):
             hmc_vid = str(fc.get("video_path") or "").strip()
             if not hmc_vid or not os.path.isfile(hmc_vid):
-                return False, "Dedicated HMC Face video file not set or missing.", ""
+                # Allow running Hybrid / HMC Face directly on a single opened Face video!
+                hmc_vid = str(take.video_path or "").strip()
+            if not hmc_vid or not os.path.isfile(hmc_vid):
+                return False, "Face video file not set or missing.", ""
 
             raw_vid_npz = fdir / "face_frames_video.npz"
             cmd = [
@@ -877,11 +948,11 @@ class PipelineRunner:
                 cmd += ["--max-frames", str(num_frames)]
 
             vid_span = pct_span * (0.68 if face_mode == "hmc_hybrid" else 0.90)
-            rc, _ = self._run_step("Face Capture (Android HMC Video)", cmd, env, pct_base, vid_span)
+            rc, _ = self._run_step("Face Capture (MediaPipe Face Video)", cmd, env, pct_base, vid_span)
             if self._cancelled:
-                return False, "Cancelled during HMC Face capture.", ""
+                return False, "Cancelled during Face video capture.", ""
             if rc != 0 or not raw_vid_npz.is_file():
-                return False, f"HMC Face capture failed (exit {rc}).", ""
+                return False, f"Face capture failed (exit {rc}).", ""
 
             # Ensure exact length match if num_frames > 0
             if num_frames > 0:
@@ -900,7 +971,7 @@ class PipelineRunner:
                         if (fc.get("audio_source") == "external" and aud_path != hmc_vid)
                         else face_start_frame / max(1.0, fps)
                     )
-                    self._on_log(f"\n=== Hybrid HMC + wav2arkit Lip-Sync Fusion ===\nAudio: {aud_path}")
+                    self._on_log(f"\n=== Hybrid Face Video + wav2arkit Lip-Sync Fusion ===\nAudio: {aud_path}")
                     try:
                         fres = fuse_face_hybrid(
                             video_face_npz=raw_vid_npz,
@@ -919,19 +990,19 @@ class PipelineRunner:
                             f"(audio_mix={int(fres['audio_mix'] * 100)}%, speech detected on {fres['speech_pct']}% of frames)"
                         )
                     except Exception as exc:
-                        self._on_log(f"[WARNING] Hybrid audio lip-sync skipped ({exc}); using pure HMC Video face.")
+                        self._on_log(f"[WARNING] Hybrid audio lip-sync skipped ({exc}); using pure MediaPipe Video face.")
                         shutil.copy2(raw_vid_npz, out_face)
                         warn = f" (audio lip-sync fallback: {exc})"
                 else:
-                    self._on_log("[WARNING] wav2arkit weights missing — using pure HMC Video face.")
+                    self._on_log("[WARNING] wav2arkit weights missing — using pure MediaPipe Video face.")
                     shutil.copy2(raw_vid_npz, out_face)
-                    warn = " (wav2arkit weights not installed — used pure HMC video)"
+                    warn = " (wav2arkit weights not installed — used pure video face)"
             else:
                 shutil.copy2(raw_vid_npz, out_face)
 
             take.face_npz = str(out_face)
 
-            # Render optional HMC face overlay clip for multiview tile!
+            # Render optional HMC face overlay clip for multiview tile (reused by single-cam Face-Only too!)
             hmc_ovl = fdir / "overlay.mp4"
             cmd_ov = [
                 str(VENV_PYTHON),
@@ -940,7 +1011,7 @@ class PipelineRunner:
                 "--face", str(out_face),
                 "--output", str(hmc_ovl),
             ]
-            rc_ov, _ = self._run_step("Render HMC Face Overlay", cmd_ov, env, pct_base + pct_span * 0.90, pct_span * 0.10)
+            rc_ov, _ = self._run_step("Render Face 2D Overlay", cmd_ov, env, pct_base + pct_span * 0.90, pct_span * 0.10)
             if rc_ov == 0 and hmc_ovl.is_file():
                 hmc_overlay = str(hmc_ovl)
             return True, warn, hmc_overlay
@@ -1086,8 +1157,9 @@ class PipelineRunner:
             take.save()
 
         face_warning = ""
+        hmc_ovl_ready = ""
         if want_face:
-            ok_f, warn_f, _hmc_ovl = self._run_selected_face_pipeline(
+            ok_f, warn_f, hmc_ovl_ready = self._run_selected_face_pipeline(
                 take=take,
                 face_mode=face_mode,
                 env=env,
@@ -1095,7 +1167,7 @@ class PipelineRunner:
                 num_frames=n_frames,
                 fps=float(take.video_fps or 24.0),
                 face_start_frame=int(win["face_start"]),
-                body_npz_for_crop=take.body_npz if face_mode == "body_cams" else "",
+                body_npz_for_crop=(take.body_npz if (cap_cfg.capture_body and face_mode == "body_cams") else ""),
                 pct_base=cursor,
                 pct_span=spans["face"],
             )
@@ -1114,40 +1186,57 @@ class PipelineRunner:
             take.save()
 
         if cap_cfg.make_overlay and (take.body_npz or take.face_npz):
-            ovl_video = (
-                take.face_cam.get("video_path")
-                if (not take.body_npz and face_mode in ("hmc_video", "hmc_hybrid") and take.face_cam.get("video_path"))
-                else take.video_path
-            )
-            if ovl_video and os.path.isfile(ovl_video):
-                cmd = [
-                    str(VENV_PYTHON),
-                    str(ROOT_DIR / "overlay_track.py"),
-                    "--video", ovl_video,
-                    "--output", str(overlay_mp4),
-                ]
-                if cap_cfg.multi_person and (d / "people.json").is_file():
-                    cmd += ["--people", str(d)]
-                else:
-                    if take.body_npz and os.path.isfile(take.body_npz):
-                        cmd += ["--input", take.body_npz]
-                    if take.face_npz and os.path.isfile(take.face_npz) and face_mode == "body_cams":
-                        cmd += ["--face", take.face_npz]
-                rc, _ = self._run_step("Render 2D Overlay", cmd, env, cursor, spans["overlay"])
+            # If Face-Only already rendered a crisp face overlay in _run_selected_face_pipeline, reuse it!
+            if not cap_cfg.capture_body and hmc_ovl_ready and os.path.isfile(hmc_ovl_ready):
+                shutil.copy2(hmc_ovl_ready, overlay_mp4)
+                take.overlay_mp4 = str(overlay_mp4)
+                take.save()
                 cursor += spans["overlay"]
-                if self._cancelled:
-                    return False, "Cancelled during overlay."
-                if rc == 0 and overlay_mp4.is_file():
-                    take.overlay_mp4 = str(overlay_mp4)
-                    take.save()
+            else:
+                ovl_video = (
+                    take.face_cam.get("video_path")
+                    if (not cap_cfg.capture_body and face_mode in ("hmc_video", "hmc_hybrid") and take.face_cam.get("video_path") and os.path.isfile(str(take.face_cam.get("video_path"))))
+                    else take.video_path
+                )
+                has_body_ovl = bool(cap_cfg.capture_body and take.body_npz and os.path.isfile(take.body_npz))
+                has_face_ovl = bool(
+                    take.face_npz and os.path.isfile(take.face_npz)
+                    and face_mode in ("body_cams", "body_cam_pick", "hmc_video", "hmc_hybrid")
+                )
+                if ovl_video and os.path.isfile(ovl_video) and (has_body_ovl or has_face_ovl):
+                    cmd = [
+                        str(VENV_PYTHON),
+                        str(ROOT_DIR / "overlay_track.py"),
+                        "--video", ovl_video,
+                        "--output", str(overlay_mp4),
+                    ]
+                    if cap_cfg.multi_person and has_body_ovl and (d / "people.json").is_file():
+                        cmd += ["--people", str(d)]
+                    else:
+                        if has_body_ovl:
+                            cmd += ["--input", take.body_npz]
+                        if has_face_ovl:
+                            cmd += ["--face", take.face_npz]
+                    rc, _ = self._run_step("Render 2D Overlay", cmd, env, cursor, spans["overlay"])
+                    cursor += spans["overlay"]
+                    if self._cancelled:
+                        return False, "Cancelled during overlay."
+                    if rc == 0 and overlay_mp4.is_file():
+                        take.overlay_mp4 = str(overlay_mp4)
+                        take.save()
 
         if run_bvh_after and bvh_cfg is not None:
+            if not cap_cfg.capture_body and take.face_npz and os.path.isfile(take.face_npz):
+                bvh_cfg.export_mode = "face"
+            elif cap_cfg.capture_body and take.face_npz and os.path.isfile(take.face_npz) and bvh_cfg.export_mode == "body":
+                bvh_cfg.export_mode = "both"
             ok_b, msg_b = self._run_bvh_inline(take, bvh_cfg, env, cursor, spans["bvh"])
             if not ok_b:
                 return False, msg_b
 
-        self._on_progress(ProgressEvent(100.0, "Complete", "Capture finished" + face_warning))
-        return True, "Mocap capture completed successfully" + face_warning + "."
+        done_label = "Face-Only capture completed" if not cap_cfg.capture_body else "Mocap capture completed successfully"
+        self._on_progress(ProgressEvent(100.0, "Complete", done_label + face_warning))
+        return True, done_label + face_warning + "."
 
     # ------------------------------------------------------------------
     # Multi-Cam Capture Worker (2-6 Body Cameras A-F + User-Selectable Face)
@@ -1174,6 +1263,62 @@ class PipelineRunner:
         env = build_subprocess_env(cap_cfg.backend, cap_cfg.speed_preset)
         face_mode = _resolve_face_mode(take, cap_cfg)
         mhr_model = CHECKPOINTS_DIR / "sam-3d-body-dinov3" / "assets" / "mhr_model.pt"
+
+        # Face-Only capture on a Multi-Cam take: skip SAM 3D Body & 3D merge completely!
+        if not cap_cfg.capture_body:
+            if face_mode == "off":
+                return False, "Enable Body capture or select a Face source first."
+            # If user left face_mode as 'body_cams', route cleanly to primary enabled camera A!
+            eff_mode = "body_cam_pick" if face_mode == "body_cams" else face_mode
+            ok_f, warn_f, hmc_ovl = self._run_selected_face_pipeline(
+                take=take,
+                face_mode=eff_mode,
+                env=env,
+                start_frame_body=int(win["effective_start"]),
+                num_frames=n_frames,
+                fps=fps,
+                face_start_frame=int(win["face_start"]),
+                body_npz_for_crop="",
+                pct_base=0.0,
+                pct_span=72.0,
+            )
+            if self._cancelled:
+                return False, "Cancelled during Face-Only capture."
+            if not ok_f:
+                return False, warn_f or "Face capture failed."
+            take.capture_settings = asdict(cap_cfg)
+            take.save()
+
+            if cap_cfg.make_overlay and take.face_npz and os.path.isfile(take.face_npz):
+                out_ovl = d / "overlay.mp4"
+                if hmc_ovl and os.path.isfile(hmc_ovl):
+                    shutil.copy2(hmc_ovl, out_ovl)
+                    take.overlay_mp4 = str(out_ovl)
+                    take.save()
+                elif eff_mode == "body_cam_pick":
+                    fc = normalize_face_cam(take.face_cam)
+                    pick_id = str(fc.get("body_cam_id") or enabled[0]["id"]).upper()
+                    picked = next((c for c in enabled if c["id"] == pick_id), enabled[0])
+                    cmd_o = [
+                        str(VENV_PYTHON),
+                        str(ROOT_DIR / "overlay_track.py"),
+                        "--video", picked["video_path"],
+                        "--face", take.face_npz,
+                        "--output", str(out_ovl),
+                    ]
+                    rc_o, _ = self._run_step(f"Face Overlay (Cam {picked['id']})", cmd_o, env, 72.0, 14.0)
+                    if rc_o == 0 and out_ovl.is_file():
+                        take.overlay_mp4 = str(out_ovl)
+                        take.save()
+
+            if run_bvh_after and bvh_cfg is not None:
+                bvh_cfg.export_mode = "face"
+                ok_b, msg_b = self._run_bvh_inline(take, bvh_cfg, env, 86.0, 14.0)
+                if not ok_b:
+                    return False, msg_b
+
+            self._on_progress(ProgressEvent(100.0, "Complete", "Face-Only capture ready" + warn_f))
+            return True, "Face-Only capture complete" + warn_f + "."
 
         # Allocate progress spans cleanly across all stages
         n_cams = len(enabled)

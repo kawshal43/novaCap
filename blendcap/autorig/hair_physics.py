@@ -18,6 +18,7 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 from .hair_rig import HAIR_BONE_PREFIX
+from .markers import ensure_object_in_view_layer, safe_object_mode
 
 
 # ---------------------------------------------------------------------------
@@ -52,54 +53,58 @@ def discover_hair_chains(arm_obj: bpy.types.Object) -> Dict[str, List[str]]:
 def _extract_body_capsules(
     arm_obj: bpy.types.Object,
     margin: float,
+    use_rest: bool = False,
 ) -> List[Tuple[str, Vector, Vector, float]]:
-    """Extract live animated world-space body collision capsules (name, pA, pB, radius)."""
+    """Extract world-space body collision capsules (name, pA, pB, radius) from REST or animated POSE bones."""
     amw = arm_obj.matrix_world
-    pbones = arm_obj.pose.bones
+    src = arm_obj.data.bones if use_rest else arm_obj.pose.bones
+
+    def _head(bn: str) -> Vector:
+        b = src[bn]
+        return amw @ (b.head_local if use_rest else b.head)
+
+    def _tail(bn: str) -> Vector:
+        b = src[bn]
+        return amw @ (b.tail_local if use_rest else b.tail)
 
     head_len = 0.21
-    if "Head" in pbones:
-        hl = (amw @ pbones["Head"].tail - amw @ pbones["Head"].head).length
-        head_len = max(0.12, hl)
+    if "Head" in src:
+        head_len = max(0.12, (_tail("Head") - _head("Head")).length)
 
     sh_half_w = 0.14
-    if "LeftArm" in pbones and "RightArm" in pbones:
-        sh_half_w = max(0.08, 0.5 * (amw @ pbones["LeftArm"].head - amw @ pbones["RightArm"].head).length)
+    if "LeftArm" in src and "RightArm" in src:
+        sh_half_w = max(0.08, 0.5 * (_head("LeftArm") - _head("RightArm")).length)
 
     capsules: List[Tuple[str, Vector, Vector, float]] = []
 
     def _add_cap(tag: str, b_start: str, b_end: Optional[str], rad: float, use_tail: bool = True):
-        if b_start not in pbones:
+        if b_start not in src:
             return
-        pa = amw @ pbones[b_start].head
-        if b_end and b_end in pbones:
-            pb = amw @ (pbones[b_end].tail if use_tail else pbones[b_end].head)
+        pa = _head(b_start)
+        if b_end and b_end in src:
+            pb = _tail(b_end) if use_tail else _head(b_end)
         else:
-            pb = amw @ pbones[b_start].tail
+            pb = _tail(b_start)
         capsules.append((tag, pa, pb, max(0.015, rad + margin)))
 
     # Skull ellipsoid approximated by 2-point head capsule
-    if "Head" in pbones:
-        hh = amw @ pbones["Head"].head
-        ht = amw @ pbones["Head"].tail
+    if "Head" in src:
+        hh = _head("Head")
+        ht = _tail("Head")
         capsules.append(("Skull", hh.lerp(ht, 0.34), hh.lerp(ht, 0.72), max(0.05, 0.40 * head_len + margin)))
 
     # Neck, Chest/Upper Back, and Shoulders/Upper Arms
     _add_cap("Neck", "Neck", None, 0.24 * head_len)
-    if "Spine2" in pbones and "Spine3" in pbones:
+    if "Spine2" in src and "Spine3" in src:
         _add_cap("Chest", "Spine2", "Spine3", 0.62 * sh_half_w, use_tail=True)
-    elif "Spine3" in pbones:
+    elif "Spine3" in src:
         _add_cap("Chest", "Spine3", None, 0.62 * sh_half_w)
 
     for side in ("Left", "Right"):
-        if f"{side}Shoulder" in pbones and f"{side}Arm" in pbones:
-            pa = amw @ pbones[f"{side}Shoulder"].head
-            pb = amw @ pbones[f"{side}Arm"].head
-            capsules.append((f"{side}Shoulder", pa, pb, 0.27 * head_len + margin))
-        if f"{side}Arm" in pbones:
-            pa = amw @ pbones[f"{side}Arm"].head
-            pb = amw @ pbones[f"{side}Arm"].tail
-            capsules.append((f"{side}UpperArm", pa, pb, 0.22 * head_len + margin))
+        if f"{side}Shoulder" in src and f"{side}Arm" in src:
+            capsules.append((f"{side}Shoulder", _head(f"{side}Shoulder"), _head(f"{side}Arm"), 0.27 * head_len + margin))
+        if f"{side}Arm" in src:
+            capsules.append((f"{side}UpperArm", _head(f"{side}Arm"), _tail(f"{side}Arm"), 0.22 * head_len + margin))
 
     return capsules
 
@@ -154,10 +159,12 @@ def simulate_and_bake_hair_physics(
     """Simulate realistic Spring-Verlet hair dynamics across timeline & bake keyframes onto Hair_* bones."""
     scene = context.scene
     props = scene.novacap_autorig
-    if arm_obj is None or arm_obj.type != "ARMATURE":
-        return False, "Assign or generate a Nova Cap Rig first."
+    if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.name not in scene.objects:
+        return False, "Assign or generate a Nova Cap Rig in this scene first."
     if "Head" not in arm_obj.pose.bones:
         return False, "Rig is missing 'Head' bone."
+    safe_object_mode(context)
+    ensure_object_in_view_layer(context, arm_obj)
 
     chains = discover_hair_chains(arm_obj)
     if not chains:
@@ -201,8 +208,8 @@ def simulate_and_bake_hair_physics(
     head_rest_inv = head_rest_m.inverted()
     amw = arm_obj.matrix_world
 
-    # Temporarily evaluate rest capsules in armature rest pose
-    rest_caps = _extract_body_capsules(arm_obj, coll_margin) if use_coll else []
+    # Evaluate body capsules strictly in pure REST pose (immune to active mocap pose on current frame!)
+    rest_caps = _extract_body_capsules(arm_obj, coll_margin, use_rest=True) if use_coll else []
 
     chain_data: Dict[str, dict] = {}
     for c_idx, (cname, blist) in enumerate(chains.items()):
@@ -424,14 +431,18 @@ def simulate_and_bake_hair_cloth_proxy(
     """Build hidden pinned Cloth guide strips + Body Collision, drive Hair_* via DAMPED_TRACK, bake & clean up."""
     scene = context.scene
     props = scene.novacap_autorig
-    if arm_obj is None or arm_obj.type != "ARMATURE":
-        return False, "Assign or generate a Nova Cap Rig first."
+    if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.name not in scene.objects:
+        return False, "Assign or generate a Nova Cap Rig in this scene first."
+    safe_object_mode(context)
+    ensure_object_in_view_layer(context, arm_obj)
 
     chains = discover_hair_chains(arm_obj)
     if not chains:
         return False, "No Hair_* bone chains found on rig. Click 'Generate & Skin Hair Chains' first."
 
     f0, f1 = int(scene.frame_start), int(scene.frame_end)
+    if f1 < f0:
+        f0, f1 = f1, f0
     all_hair_bones = [bn for blist in chains.values() for bn in blist]
     _clear_hair_fcurves(arm_obj, all_hair_bones)
 
@@ -442,7 +453,7 @@ def simulate_and_bake_hair_cloth_proxy(
     temp_objs: List[bpy.types.Object] = []
     temp_constraints: List[Tuple[bpy.types.PoseBone, bpy.types.Constraint]] = []
     added_body_coll = False
-    body_obj = props.body_mesh
+    body_obj = props.body_mesh if (props.body_mesh and props.body_mesh.name in scene.objects) else None
 
     try:
         # Ensure Body Mesh has a Collision modifier during cloth simulation if requested
@@ -453,31 +464,30 @@ def simulate_and_bake_hair_cloth_proxy(
                 body_obj.collision.thickness_outer = max(0.008, float(props.hair_collision_margin))
                 added_body_coll = True
 
-        amw = arm_obj.matrix_world
-        # Create one pinned low-poly Cloth ribbon + target Empties per Hair_* chain
+        # Create one pinned low-poly Cloth ribbon + target Empties per Hair_* chain (in arm_obj local space!)
         for cname, blist in chains.items():
-            verts_w: List[Vector] = []
+            verts_l: List[Vector] = []
             for bi, bn in enumerate(blist):
                 b = arm_obj.data.bones[bn]
                 if bi == 0:
-                    verts_w.append(amw @ b.head_local)
-                verts_w.append(amw @ b.tail_local)
+                    verts_l.append(b.head_local.copy())
+                verts_l.append(b.tail_local.copy())
 
-            # Build narrow 2-column quad ribbon so Blender's Cloth solver evaluates cleanly
             me = bpy.data.meshes.new(f"NC_HairCloth_{cname}")
             v_list = []
             f_list = []
             strip_w = 0.008
-            for p in verts_w:
+            for p in verts_l:
                 v_list.append((p.x - strip_w, p.y, p.z))
                 v_list.append((p.x + strip_w, p.y, p.z))
-            for i in range(len(verts_w) - 1):
+            for i in range(len(verts_l) - 1):
                 a, b, c, d = 2 * i, 2 * i + 1, 2 * (i + 1) + 1, 2 * (i + 1)
                 f_list.append((a, b, c, d))
             me.from_pydata(v_list, [], f_list)
             me.update()
 
             cloth_obj = bpy.data.objects.new(f"NC_HairCloth_{cname}", me)
+            cloth_obj.matrix_world = arm_obj.matrix_world.copy()
             scene.collection.objects.link(cloth_obj)
             temp_objs.append(cloth_obj)
 
