@@ -57,9 +57,9 @@ def _clean_armature_modifiers(obj: bpy.types.Object, arm_obj: bpy.types.Object, 
     mod.use_vertex_groups = True
     mod.use_deform_preserve_volume = True
 
-    # Place Armature modifier ABOVE any PARTICLE_SYSTEM / SUBSURF / SOLIDIFY / MASK modifiers
-    # so hair/eyebrow particle systems & subdivision surfaces deform cleanly with the rig!
-    post_deform_types = {"PARTICLE_SYSTEM", "SUBSURF", "SOLIDIFY", "MASK", "SMOOTH", "CORRECTIVE_SMOOTH"}
+    # Place Armature modifier ABOVE any PARTICLE_SYSTEM / SUBSURF / SOLIDIFY / MASK / SHRINKWRAP modifiers
+    # so hair/eyebrow particle systems, subdivision & hair safety shields deform cleanly with the rig!
+    post_deform_types = {"PARTICLE_SYSTEM", "SUBSURF", "SOLIDIFY", "MASK", "SMOOTH", "CORRECTIVE_SMOOTH", "SHRINKWRAP"}
     target_idx = None
     for idx, m in enumerate(obj.modifiers):
         if m == mod:

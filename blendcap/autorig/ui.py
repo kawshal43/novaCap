@@ -9,6 +9,7 @@ from .hair_physics import (
     hair_sim_progress_state,
 )
 from .hair_rig import count_hair_marker_chains, get_assigned_hair_objects, get_selected_hair_objects
+from .hair_wizard import count_hair_guide_curves, has_hair_mobility_mask
 from .markers import count_markers, get_marker_pos
 
 
@@ -235,15 +236,20 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
         box3.prop(props, "auto_link_retarget")
         box3.operator("novacap.autorig_link_retarget", text="Link 1:1 to Nova Cap Retargeter", icon="LINKED")
 
-        # --- STEP 4: WOMEN'S / LONG HAIR RIGGING & BUILT-IN PHYSICS ---
+        # --- STEP 4: STUDIO HAIR WIZARD & FILM PHYSICS ---
         box4 = layout.box()
         active_rig = _resolve_active_hair_rig(context)
         n_chains = len(discover_hair_chains(active_rig)) if active_rig else 0
         n_guides = count_hair_marker_chains(context.scene)
+        n_curves = count_hair_guide_curves(context.scene)
         n_sel_hair = len(get_selected_hair_objects(context, props))
+        assigned_hairs = get_assigned_hair_objects(props, context.scene)
+        has_mask = has_hair_mobility_mask(assigned_hairs)
         hdr4 = box4.row(align=True)
-        hdr4_txt = f"4. Hair Chains & Physics ({n_chains} chains"
-        if n_guides:
+        hdr4_txt = f"4. Studio Hair Rig & Physics ({n_chains} chains"
+        if n_curves:
+            hdr4_txt += f" | {n_curves} curves"
+        elif n_guides:
             hdr4_txt += f" | {n_guides} marked"
         hdr4_txt += ")"
         hdr4.prop(
@@ -253,30 +259,78 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
             emboss=False,
         )
         if props.show_hair_section:
-            box4.prop(props, "hair_style", text="Style")
-            row_hc = box4.row(align=True)
-            row_hc.prop(props, "hair_chain_segments")
-            row_hc.prop(props, "hair_mirror_draw", text="X-Mirror")
+            # ── Guided Studio Hair Wizard (Select -> Mobility Paint -> Card Curves -> Build) ──
+            wbox = box4.box()
+            wbox.label(text="Step A · Select Hair & Mobility Mask", icon="WPAINT_HLT")
+            wbox.prop(props, "hair_source_collection", text="Collection")
+            grid_m = wbox.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            grid_m.prop(props, "hair_mask_scalp_margin")
+            grid_m.prop(props, "hair_mask_falloff")
 
-            # Primary Select-Hair -> Auto-Mark -> Rig Workflow!
-            col_sel = box4.column(align=True)
-            col_sel.scale_y = 1.18
-            lbl_mark = f"Auto-Mark Selected Hair ({n_sel_hair})" if n_sel_hair else "Auto-Mark Hair Spheres"
-            col_sel.operator("novacap.autorig_auto_mark_hair", text=lbl_mark, icon="SHADERFX")
-            lbl_quick = f"Auto-Mark & Rig Selected Hair ({n_sel_hair})" if n_sel_hair else "Auto-Mark & Rig Hair (1-Click)"
-            col_sel.operator("novacap.autorig_quick_rig_selected_hair", text=lbl_quick, icon="STRANDS")
+            row_p1 = wbox.row(align=True)
+            row_p1.scale_y = 1.18
+            if props.hair_source_collection is not None:
+                lbl_paint = f"Auto-Paint '{props.hair_source_collection.name}'"
+            elif n_sel_hair:
+                lbl_paint = f"Auto-Paint Selected Hair ({n_sel_hair})"
+            else:
+                lbl_paint = "Auto-Paint Mobility (Blue -> Red)"
+            row_p1.operator("novacap.hair_wizard_paint_mobility", text=lbl_paint, icon="BRUSH_DATA")
 
-            row_draw = box4.row(align=True)
-            row_draw.operator("novacap.autorig_draw_hair_chain", text="Draw Chain (Click)", icon="GREASEPENCIL")
-            row_draw.operator("novacap.autorig_clear_hair", text="", icon="TRASH")
+            row_wp = wbox.row(align=True)
+            in_wp = (context.mode == "PAINT_WEIGHT")
+            wp_lbl = "Done Weight Painting" if in_wp else ("Touch-Up Weight Paint" if has_mask else "Open Weight Paint")
+            row_wp.operator(
+                "novacap.hair_wizard_toggle_weight_paint",
+                text=wp_lbl,
+                icon="CHECKMARK" if in_wp else "WPAINT_HLT",
+                depress=in_wp,
+            )
 
-            btn_gh = box4.row()
-            btn_gh.scale_y = 1.08
-            lbl_gen = f"Build & Skin from Markers ({n_guides})" if n_guides else "Generate & Skin Hair Chains"
-            btn_gh.operator("novacap.autorig_generate_hair", text=lbl_gen, icon="OUTLINER_OB_ARMATURE")
+            # ── Step B: Per-Card Detection & Editable Guide Curves ──
+            cbox = box4.box()
+            cbox.label(text="Step B · Detect Cards & Guide Curves", icon="CURVE_BEZCURVE")
+            cbox.prop(props, "hair_accuracy_preset", text="Detail")
+            grid_c = cbox.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            grid_c.prop(props, "hair_target_chains")
+            grid_c.prop(props, "hair_chain_segments")
+            cbox.prop(props, "hair_mask_threshold")
+
+            row_det = cbox.row(align=True)
+            row_det.scale_y = 1.18
+            lbl_det = f"Confirm Mask & Detect Cards ({n_curves})" if n_curves else "Confirm Mask & Detect Hair Cards"
+            row_det.operator("novacap.hair_wizard_detect_cards", text=lbl_det, icon="OUTLINER_OB_CURVE")
+            if n_curves:
+                row_det.operator("novacap.hair_wizard_toggle_curves_vis", text="", icon="HIDE_OFF")
+                row_det.operator("novacap.autorig_clear_hair", text="", icon="TRASH")
+
+            if n_curves:
+                n_cards = int(getattr(props, "hair_detected_cards_count", 0))
+                info_c = f"{n_cards} card(s) -> {n_curves} curves (Tab/G edit, X delete)" if n_cards else f"{n_curves} curves (Tab/G edit, X delete)"
+                cbox.label(text=info_c, icon="INFO")
+
+            # ── Step C: Confirm Curves & Build Rig ──
+            bbox = box4.box()
+            bbox.label(text="Step C · Build Natural Hair Rig", icon="OUTLINER_OB_ARMATURE")
+            row_opt = bbox.row(align=True)
+            row_opt.prop(props, "hair_use_bbones", text="Bendy Bones")
+            row_opt.prop(props, "hair_outside_surface_shield", text="0% Clip Shield")
+
+            row_bld = bbox.row()
+            row_bld.scale_y = 1.25
+            lbl_bld = f"Confirm {n_curves} Curves & Build Rig" if n_curves else "Build Natural Hair Rig"
+            row_bld.operator("novacap.hair_wizard_build_rig", text=lbl_bld, icon="STRANDS")
+
+            # Quick tools row (1-Click Legacy Auto-Mark / Manual Click-Draw / Clear)
+            row_q = box4.row(align=True)
+            row_q.operator("novacap.autorig_quick_rig_selected_hair", text="1-Click Quick", icon="SHADERFX")
+            row_q.operator("novacap.autorig_draw_hair_chain", text="Draw Chain", icon="GREASEPENCIL")
+            if n_guides:
+                row_q.operator("novacap.autorig_generate_hair", text=f"Markers ({n_guides})", icon="BONE_DATA")
+            row_q.operator("novacap.autorig_clear_hair", text="", icon="TRASH")
 
             box4.separator(factor=0.5)
-            box4.label(text="Hair Animation Physics (Post-Mocap)", icon="PHYSICS")
+            box4.label(text="Film Hair Physics (Post-Mocap)", icon="PHYSICS")
             box4.prop(props, "hair_physics_preset", text="Preset")
 
             grid_p = box4.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
@@ -285,9 +339,15 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
             grid_p.prop(props, "hair_damping")
             grid_p.prop(props, "hair_wind_strength")
 
-            row_col = box4.row(align=True)
-            row_col.prop(props, "hair_body_collision", text="Body Collision")
-            row_col.prop(props, "hair_substeps", text="Steps")
+            grid_col = box4.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+            grid_col.prop(props, "hair_body_collision", text="Body Coll.")
+            grid_col.prop(props, "hair_mesh_surface_collision", text="Face/Hands BVH")
+            grid_col.prop(props, "hair_self_collision", text="Self-Collision")
+            grid_col.prop(props, "hair_preroll_frames")
+
+            row_sub = box4.row(align=True)
+            row_sub.prop(props, "hair_cohesion")
+            row_sub.prop(props, "hair_substeps", text="Steps")
 
             # Live % Progress Bar + ESC Cancel while simulating, or Simulate buttons when idle!
             _draw_hair_sim_controls(box4, props, show_secondary=True)
@@ -360,6 +420,12 @@ class VIEW3D_PT_novacap_hair_modify(bpy.types.Panel):
         grid_lim.prop(props, "hair_bangs_bend_deg")
         grid_lim.prop(props, "hair_root_pin")
         grid_lim.prop(props, "hair_collision_margin", text="Coll. Margin")
+        grid_lim.prop(props, "hair_self_collision_radius", text="Strand Rad.")
+        grid_lim.prop(props, "hair_cohesion")
+        grid_lim.prop(props, "hair_air_drag_aniso")
+        grid_lim.prop(props, "hair_twist_coupling")
+        grid_lim.prop(props, "hair_preroll_frames")
+        grid_lim.prop(props, "hair_bbone_segments")
 
         grid_w = box_t.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         grid_w.prop(props, "hair_wind_strength", text="Wind Power")
@@ -391,9 +457,13 @@ class VIEW3D_PT_novacap_hair_modify(bpy.types.Panel):
         row_sh.prop(props, "hair_mod_time_shift")
         row_sh.operator("novacap.hair_modify_time_shift", text="Shift", icon="TIME")
 
-        # --- 4. HAIR MESH DEFORMATION & VOLUME ---
+        # --- 4. HAIR MESH SMOOTH, 0%-CLIP SHIELD & VOLUME ---
         box_m = layout.box()
-        box_m.label(text="4. Hair Mesh Smooth & Volume", icon="MOD_SMOOTH")
+        box_m.label(text="4. Hair Mesh Smooth, Shield & Volume", icon="MOD_SMOOTH")
+        row_shd = box_m.row(align=True)
+        row_shd.prop(props, "hair_outside_surface_shield", text="0% Clip Shield")
+        if props.hair_outside_surface_shield:
+            row_shd.prop(props, "hair_shield_offset", text="Gap")
         grid_m = box_m.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
         grid_m.prop(props, "hair_mesh_corrective_smooth")
         grid_m.prop(props, "hair_mesh_volume_offset")

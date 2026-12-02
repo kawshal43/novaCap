@@ -32,6 +32,23 @@ def _on_hair_physics_preset_update(self, context):
     self.hair_wind_strength = preset["wind"]
 
 
+_HAIR_ACCURACY_PRESETS = {
+    "FAST":     {"chains": 8,  "segments": 4, "bbones": False, "bbone_segs": 4},
+    "BALANCED": {"chains": 20, "segments": 6, "bbones": True,  "bbone_segs": 6},
+    "FILM":     {"chains": 45, "segments": 8, "bbones": True,  "bbone_segs": 8},
+}
+
+
+def _on_hair_accuracy_preset_update(self, context):
+    preset = _HAIR_ACCURACY_PRESETS.get(self.hair_accuracy_preset)
+    if not preset:
+        return
+    self.hair_target_chains = preset["chains"]
+    self.hair_chain_segments = preset["segments"]
+    self.hair_use_bbones = preset["bbones"]
+    self.hair_bbone_segments = preset["bbone_segs"]
+
+
 class NovaCapHairMeshItem(bpy.types.PropertyGroup):
     """One hair mesh or Blender Curves hair object attached to the character."""
 
@@ -248,11 +265,97 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
         description="Hair bone chain preset auto-fitted to your hair meshes",
     )
     hair_chain_segments: bpy.props.IntProperty(  # type: ignore
-        name="Segments",
-        default=5,
+        name="Bones / Chain",
+        default=6,
         min=2,
-        max=8,
+        max=12,
         description="Number of bones per hair chain (more segments = smoother curves)",
+    )
+    # --- Studio Hair Rigging Wizard (Select -> Auto Mobility Paint -> Card Curves -> Build) ---
+    hair_wizard_step: bpy.props.IntProperty(  # type: ignore
+        name="Hair Wizard Step",
+        default=1,
+        min=1,
+        max=4,
+        description="Current guided step in the Studio Hair Rigging Wizard (1=Select, 2=Paint Mask, 3=Guide Curves, 4=Rig & Sim)",
+    )
+    hair_source_collection: bpy.props.PointerProperty(  # type: ignore
+        name="Hair Collection",
+        type=bpy.types.Collection,
+        description="Optional Collection containing multiple hair meshes/cards to rig together",
+    )
+    hair_mask_scalp_margin: bpy.props.FloatProperty(  # type: ignore
+        name="Scalp Lock",
+        default=0.014,
+        min=0.0,
+        max=0.08,
+        subtype="DISTANCE",
+        description="Distance from skull/head surface auto-painted solid Blue (0.0 = 100% locked to Head)",
+    )
+    hair_mask_falloff: bpy.props.FloatProperty(  # type: ignore
+        name="Fade Length",
+        default=0.075,
+        min=0.01,
+        max=0.35,
+        subtype="DISTANCE",
+        description="Distance over which Blue smoothly fades through Green to Red (1.0 = fully free hair)",
+    )
+    hair_mask_threshold: bpy.props.FloatProperty(  # type: ignore
+        name="Active Cutoff",
+        default=0.12,
+        min=0.02,
+        max=0.80,
+        description="Minimum mobility weight for a hair card/region to receive animated guide curves & bones",
+    )
+    hair_accuracy_preset: bpy.props.EnumProperty(  # type: ignore
+        name="Detail Preset",
+        items=[
+            ("FAST", "Fast / Game (8 chains)", "Lightweight clump chains for fast playback and game-engine export"),
+            ("BALANCED", "Balanced (20 chains + B-Bones)", "Natural multi-strand hair flow with Bendy Bones & fast baking"),
+            ("FILM", "Film Accuracy (45 chains + B-Bones)", "Maximum per-card strand fidelity, outer flyaways & silky B-Bones"),
+            ("CUSTOM", "Custom", "Use custom Target Chains, Bones/Chain & Bendy Bone settings"),
+        ],
+        default="BALANCED",
+        update=_on_hair_accuracy_preset_update,
+        description="Choose chain density & accuracy level when auto-detecting hair cards into guide curves",
+    )
+    hair_target_chains: bpy.props.IntProperty(  # type: ignore
+        name="Target Chains",
+        default=20,
+        min=1,
+        max=120,
+        description="Target number of guide curves / bone chains (uses 1:1 per card when fewer cards are detected)",
+    )
+    hair_use_bbones: bpy.props.BoolProperty(  # type: ignore
+        name="Bendy Bones",
+        default=True,
+        description="Enable smooth multi-segment Blender Bendy Bones on Hair_* chains (eliminates polygonal kinks)",
+    )
+    hair_bbone_segments: bpy.props.IntProperty(  # type: ignore
+        name="B-Bone Segs",
+        default=6,
+        min=2,
+        max=16,
+        description="Number of smooth spline subdivisions inside each Hair_* Bendy Bone",
+    )
+    hair_outside_surface_shield: bpy.props.BoolProperty(  # type: ignore
+        name="0% Clip Shield",
+        default=True,
+        description="Attach non-destructive Outside-Surface Shrinkwrap + Corrective Smooth shield so 0% of hair vertices enter face/body/hands",
+    )
+    hair_shield_offset: bpy.props.FloatProperty(  # type: ignore
+        name="Shield Gap",
+        default=0.002,
+        min=0.0005,
+        max=0.02,
+        subtype="DISTANCE",
+        description="Minimum clearance gap maintained outside the face/body/hands by the zero-clip safety shield",
+    )
+    hair_detected_cards_count: bpy.props.IntProperty(  # type: ignore
+        name="Detected Hair Cards",
+        default=0,
+        min=0,
+        description="Number of active hair-card islands detected in the last card scan",
     )
     hair_mirror_draw: bpy.props.BoolProperty(  # type: ignore
         name="X-Mirror Chain",
@@ -321,10 +424,57 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
     )
     hair_substeps: bpy.props.IntProperty(  # type: ignore
         name="Substeps",
-        default=4,
+        default=5,
         min=1,
-        max=10,
-        description="Physics substeps per frame (higher = smoother stability during fast head turns)",
+        max=12,
+        description="Physics substeps per frame (higher = smoother stability & zero hand tunneling)",
+    )
+    # --- Film-Grade Natural Hair Physics Controls ---
+    hair_preroll_frames: bpy.props.IntProperty(  # type: ignore
+        name="Pre-Roll (f)",
+        default=18,
+        min=0,
+        max=60,
+        description="Automatic gravity-settling warm-up frames before Start Frame (prevents frame-1 drop/pop)",
+    )
+    hair_mesh_surface_collision: bpy.props.BoolProperty(  # type: ignore
+        name="Face/Body/Hands BVH",
+        default=True,
+        description="Exact animated mesh surface collision against face, nose, cheeks, neck, shoulders, torso & moving hands",
+    )
+    hair_self_collision: bpy.props.BoolProperty(  # type: ignore
+        name="Hair Self-Collision",
+        default=True,
+        description="Strand-to-strand repulsion so hair locks stack with real volume instead of slicing through each other",
+    )
+    hair_self_collision_radius: bpy.props.FloatProperty(  # type: ignore
+        name="Strand Radius",
+        default=0.012,
+        min=0.002,
+        max=0.05,
+        subtype="DISTANCE",
+        description="Minimum physical separation radius between neighboring hair chains",
+    )
+    hair_cohesion: bpy.props.FloatProperty(  # type: ignore
+        name="Strand Cohesion",
+        default=0.32,
+        min=0.0,
+        max=1.0,
+        description="Vellum-style soft clumping between adjacent hair chains (keeps volume cohesive while tips break apart naturally)",
+    )
+    hair_air_drag_aniso: bpy.props.FloatProperty(  # type: ignore
+        name="Silky Air Drag",
+        default=0.45,
+        min=0.0,
+        max=1.0,
+        description="Anisotropic perpendicular air drag for floating silk follow-through during jumps, turns & dance spins",
+    )
+    hair_twist_coupling: bpy.props.FloatProperty(  # type: ignore
+        name="Natural Twist",
+        default=0.35,
+        min=0.0,
+        max=1.0,
+        description="Subtle axial roll/twist when hair ribbons swing sideways (eliminates stiff cardboard look)",
     )
 
     # --- Hair Modification Panel Properties ---

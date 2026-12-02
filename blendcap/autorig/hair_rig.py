@@ -954,33 +954,47 @@ def generate_hair_bones_on_armature(
 ) -> Tuple[bool, str, List[str]]:
     """Add (or rebuild) dynamic Hair_* bone chains parented to Head on arm_obj.
 
-    100% WYSIWYG: if draggable Smart Hair Marker spheres (`NC_HMKR_*`) exist in the scene,
-    bones are built directly through those exact sphere positions. Otherwise, polylines are
-    auto-computed from assigned hair meshes AND the spheres are placed for easy tweaking.
+    100% WYSIWYG priority:
+      1. Editable Blender Curve guides (`NC_HCURVE_*` from Studio Hair Wizard) if present.
+      2. Draggable Smart Hair Marker spheres (`NC_HMKR_*`) if present.
+      3. Automatic preset polylines from assigned hair meshes.
+    Supports optional Blender Bendy Bones (`B-Bones`) for ultra-smooth spline curvature!
     """
+    import json as _json
+    from .hair_wizard import get_hair_curve_chains
+
     props = context.scene.novacap_autorig
     if arm_obj is None or arm_obj.type != "ARMATURE":
         return False, "Generate or assign a Nova Cap Rig first.", []
     if "Head" not in arm_obj.data.bones:
         return False, "Armature has no 'Head' bone.", []
 
-    # Auto-detect hair meshes if user hasn't added any yet and no markers exist
-    existing_markers = get_hair_marker_chains(context.scene)
-    if len(get_assigned_hair_objects(props, context.scene)) == 0 and not existing_markers:
-        auto_detect_hair_objects(context)
-
-    chains = compute_hair_chain_polylines(
-        props,
-        arm_obj=arm_obj,
-        include_existing_markers=True,
-        scene=context.scene,
+    # Priority 1: Editable Blender Curve guides from Studio Hair Wizard
+    curve_chains, curve_meta = get_hair_curve_chains(
+        context.scene,
+        target_segments=max(2, min(12, int(props.hair_chain_segments))),
     )
+    existing_markers = get_hair_marker_chains(context.scene)
 
-    # If no spheres were placed yet, automatically place them so user can visually inspect & drag!
-    if not existing_markers and chains:
-        src_tag = ",".join(sorted(o.name for o in get_assigned_hair_objects(props, context.scene)))
-        for cname, pts in chains.items():
-            place_hair_chain_markers(context.scene, cname, pts, source_tag=src_tag)
+    if curve_chains:
+        chains = curve_chains
+    else:
+        # Auto-detect hair meshes if user hasn't added any yet and no markers exist
+        if len(get_assigned_hair_objects(props, context.scene)) == 0 and not existing_markers:
+            auto_detect_hair_objects(context)
+
+        chains = compute_hair_chain_polylines(
+            props,
+            arm_obj=arm_obj,
+            include_existing_markers=True,
+            scene=context.scene,
+        )
+
+        # If no spheres were placed yet, automatically place them so user can visually inspect & drag!
+        if not existing_markers and chains:
+            src_tag = ",".join(sorted(o.name for o in get_assigned_hair_objects(props, context.scene)))
+            for cname, pts in chains.items():
+                place_hair_chain_markers(context.scene, cname, pts, source_tag=src_tag)
 
     # Switch cleanly to Edit Mode on arm_obj (safe from any mode or excluded collection!)
     if not ensure_object_in_view_layer(context, arm_obj):
@@ -999,6 +1013,9 @@ def generate_hair_bones_on_armature(
         if b.name.startswith(HAIR_BONE_PREFIX):
             eb.remove(b)
 
+    use_bbones = bool(getattr(props, "hair_use_bbones", True))
+    bbone_segs = max(2, min(16, int(getattr(props, "hair_bbone_segments", 6))))
+
     created_bones: List[str] = []
     chain_meta: Dict[str, List[str]] = {}
     head_eb = eb["Head"]
@@ -1008,10 +1025,11 @@ def generate_hair_bones_on_armature(
             continue
         prev_eb = head_eb
         c_bones: List[str] = []
-        for idx in range(len(pts) - 1):
+        n_segs = len(pts) - 1
+        for idx in range(n_segs):
             p0 = amw_inv @ pts[idx]
             p1 = amw_inv @ pts[idx + 1]
-            if (p1 - p0).length < 0.006:
+            if (p1 - p0).length < 0.005:
                 p1 = p0 + Vector((0.0, 0.0, -0.02))
             bname = f"{HAIR_BONE_PREFIX}{cname}_{idx + 1:02d}"
             b = eb.new(bname)
@@ -1021,6 +1039,16 @@ def generate_hair_bones_on_armature(
             b.use_connect = (idx > 0)
             b.use_deform = True
             b.align_roll(Vector((0.0, -1.0, 0.0)))
+            if use_bbones:
+                b.bbone_segments = bbone_segs
+                b.bbone_x = 0.0045
+                b.bbone_z = 0.0045
+                b.bbone_handle_type_start = "TANGENT" if idx == 0 else "AUTO"
+                b.bbone_handle_type_end = "TANGENT" if idx == n_segs - 1 else "AUTO"
+                b.bbone_easein = 1.0
+                b.bbone_easeout = 1.0
+            else:
+                b.bbone_segments = 1
             prev_eb = b
             created_bones.append(bname)
             c_bones.append(bname)
@@ -1034,10 +1062,21 @@ def generate_hair_bones_on_armature(
         _color_hair_bone(arm_obj, bname)
 
     arm_obj["novacap_hair_chains"] = ",".join(chain_meta.keys())
+    if curve_meta:
+        arm_obj["novacap_hair_meta_json"] = _json.dumps(
+            {cn: curve_meta[cn] for cn in chain_meta if cn in curve_meta}
+        )
+    else:
+        arm_obj["novacap_hair_meta_json"] = ""
+
+    bb_note = f" (B-Bones ×{bbone_segs})" if (use_bbones and created_bones) else ""
     if not created_bones:
         msg = "Hair set to Rigid Scalp Lock (100% Head; 0 dynamic chains)."
     else:
-        msg = f"Generated {len(chain_meta)} hair chain(s) ({len(created_bones)} bones): {', '.join(chain_meta.keys())}"
+        preview_names = ", ".join(list(chain_meta.keys())[:6])
+        if len(chain_meta) > 6:
+            preview_names += f", ... (+{len(chain_meta) - 6} more)"
+        msg = f"Generated {len(chain_meta)} hair chain(s) ({len(created_bones)} bones{bb_note}): {preview_names}"
     props.status_message = msg
     return True, msg, created_bones
 
@@ -1108,11 +1147,23 @@ def skin_hair_object(
         _clean_armature_modifiers(hair_obj, arm_obj, clean_old=clean_old)
         return f"{hair_obj.name}(100% Head)"
 
-    # Case 3: Dynamic Hair_* bone chains -> Rigid Scalp Lock + Vectorized Smooth Chain Skinning!
+    # Case 3: Dynamic Hair_* bone chains -> Mobility-Mask Card-Pure Skinning (or Skull-Lock Fallback)!
+    import json as _json
+    from .hair_wizard import find_mesh_islands_fast, read_hair_mobility_weights
+
     amw = arm_obj.matrix_world
     skull_c, skull_r = _estimate_skull_ellipsoid(arm_obj)
     sc_np = np.array([skull_c.x, skull_c.y, skull_c.z], dtype=np.float32)
     sr_np = np.array([max(0.04, skull_r.x), max(0.04, skull_r.y), max(0.04, skull_r.z)], dtype=np.float32)
+
+    # Read optional per-chain source metadata so multi-mesh hair (e.g. Air_bangs + Double_high) never cross-bind!
+    chain_meta_raw: Dict[str, dict] = {}
+    try:
+        meta_str = str(arm_obj.get("novacap_hair_meta_json", "") or "")
+        if meta_str:
+            chain_meta_raw = _json.loads(meta_str)
+    except Exception:
+        chain_meta_raw = {}
 
     # Group Hair_* bones by chain name (e.g. "Ponytail": [Hair_Ponytail_01, ...])
     chains: Dict[str, List[str]] = {}
@@ -1131,10 +1182,15 @@ def skin_hair_object(
     seg_b_list: List[List[float]] = []
 
     chain_names = list(chains.keys())
+    chain_sources: List[str] = []
+    chain_segs_map: Dict[int, np.ndarray] = {}
     for cid, cname in enumerate(chain_names):
         blist = chains[cname]
         nb = len(blist)
-        is_bang = "bang" in cname.lower() or "fringe" in cname.lower()
+        cm = chain_meta_raw.get(cname, {})
+        chain_sources.append(str(cm.get("source", "")))
+        is_bang = bool(cm.get("is_bang", "bang" in cname.lower() or "fringe" in cname.lower()))
+        seg_start_idx = len(seg_bones)
         for bi, bname in enumerate(blist):
             b = arm_obj.data.bones[bname]
             ha = amw @ b.head_local
@@ -1146,6 +1202,7 @@ def skin_hair_object(
             seg_is_bang.append(is_bang)
             seg_a_list.append([ha.x, ha.y, ha.z])
             seg_b_list.append([tb.x, tb.y, tb.z])
+        chain_segs_map[cid] = np.arange(seg_start_idx, len(seg_bones), dtype=np.int32)
 
     seg_a = np.asarray(seg_a_list, dtype=np.float32)             # (S, 3)
     seg_b = np.asarray(seg_b_list, dtype=np.float32)             # (S, 3)
@@ -1163,17 +1220,142 @@ def skin_hair_object(
     hmw = np.array(hair_obj.matrix_world, dtype=np.float32)
     wco = co @ hmw[:3, :3].T + hmw[:3, 3]                        # (V, 3)
 
-    # Skull normalized ellipsoid distance per vertex (<= 1.02 => rigid scalp!)
-    ell_d = np.linalg.norm((wco - sc_np[None, :]) / sr_np[None, :], axis=1)  # (V,)
-
     # Pre-create vertex groups
     vg_head = _get_or_create_vg(hair_obj, "Head")
     vg_hair = {bn: _get_or_create_vg(hair_obj, bn) for bn in seg_bones}
-    bone_add_idx: Dict[str, List[int]] = {"Head": []}
-    bone_add_w: Dict[str, List[float]] = {"Head": []}
-    for bn in seg_bones:
-        bone_add_idx[bn] = []
-        bone_add_w[bn] = []
+
+    # --- PATH A: Mobility-Mask Driven Card-Pure Skinning (Studio Hair Wizard!) ---
+    mob = read_hair_mobility_weights(hair_obj)
+    if mob is not None:
+        # Restrict candidate chains to those authored from this mesh when available
+        own_cids = [cid for cid, src in enumerate(chain_sources) if src == hair_obj.name]
+        allowed_cids = own_cids if own_cids else list(range(len(chain_names)))
+        allowed_segs = np.concatenate([chain_segs_map[cid] for cid in allowed_cids]) if allowed_cids else np.arange(len(seg_bones), dtype=np.int32)
+
+        sa_sub = seg_a[allowed_segs]
+        sab_sub = seg_ab[allowed_segs]
+        slen2_sub = seg_ab_len2[allowed_segs]
+        scid_sub = seg_cid_arr[allowed_segs]
+
+        islands = find_mesh_islands_fast(hair_obj.data)
+        is_card_mesh = len(islands) >= 2
+
+        if is_card_mesh:
+            # Card-Pure Assignment: every hair card island binds to ONE single winning chain (ZERO tearing!)
+            for v_idxs in islands:
+                m_i = mob[v_idxs]
+                if float(m_i.max()) <= 0.015:
+                    vg_head.add(v_idxs.tolist(), 1.0, "REPLACE")
+                    continue
+
+                # Pick the winning chain for the entire card using its active vertices
+                act_local = v_idxs[m_i >= 0.05]
+                if len(act_local) == 0:
+                    act_local = v_idxs
+                step = max(1, len(act_local) // 16)
+                sample_pts = wco[act_local[::step]]              # (P, 3)
+                ap_s = sample_pts[:, None, :] - sa_sub[None, :, :]
+                tl_s = np.clip(np.sum(ap_s * sab_sub[None, :, :], axis=2) / slen2_sub[None, :], 0.0, 1.0)
+                cl_s = sa_sub[None, :, :] + tl_s[:, :, None] * sab_sub[None, :, :]
+                d_s = np.linalg.norm(sample_pts[:, None, :] - cl_s, axis=2)  # (P, S_sub)
+
+                best_cid = allowed_cids[0]
+                best_score = 1e9
+                for cid in allowed_cids:
+                    cmask = scid_sub == cid
+                    if not np.any(cmask):
+                        continue
+                    score = float(np.mean(d_s[:, cmask].min(axis=1)))
+                    if score < best_score:
+                        best_score = score
+                        best_cid = cid
+
+                # Compute exact distance of every card vertex to ONLY the winning chain's segments
+                win_segs = chain_segs_map[best_cid]
+                pts_i = wco[v_idxs]
+                ap_i = pts_i[:, None, :] - seg_a[win_segs][None, :, :]
+                tl_i = np.clip(np.sum(ap_i * seg_ab[win_segs][None, :, :], axis=2) / seg_ab_len2[win_segs][None, :], 0.0, 1.0)
+                cl_i = seg_a[win_segs][None, :, :] + tl_i[:, :, None] * seg_ab[win_segs][None, :, :]
+                d_i = np.linalg.norm(pts_i[:, None, :] - cl_i, axis=2)       # (M, S_win)
+
+                is_bg = bool(seg_bang_arr[win_segs[0]])
+                avg_seg_len = float(np.mean(np.sqrt(seg_ab_len2[win_segs])))
+                sigma = max(0.016, min(0.045, avg_seg_len * (0.85 if is_bg else 1.15)))
+
+                for li in range(len(v_idxs)):
+                    vi = int(v_idxs[li])
+                    mv = float(m_i[li])
+                    if mv <= 0.01:
+                        vg_head.add([vi], 1.0, "REPLACE")
+                        continue
+                    w_head = max(0.0, min(1.0, 1.0 - mv))
+                    cdists = d_i[li]
+                    raw_w = np.exp(-0.5 * ((cdists - cdists.min()) / sigma) ** 2)
+                    sel = win_segs
+                    if len(raw_w) > 3:
+                        top_k = np.argsort(raw_w)[-3:]
+                        sel = win_segs[top_k]
+                        raw_w = raw_w[top_k]
+                    w_sum = float(raw_w.sum())
+                    if w_sum <= 1e-8:
+                        vg_head.add([vi], 1.0, "REPLACE")
+                        continue
+                    if w_head > 0.004:
+                        vg_head.add([vi], w_head, "REPLACE")
+                    scale = (1.0 - w_head) / w_sum
+                    for si_idx, rw in zip(sel, raw_w):
+                        bw = float(rw) * scale
+                        if bw > 0.002:
+                            vg_hair[seg_bones[int(si_idx)]].add([vi], bw, "REPLACE")
+        else:
+            # Single welded sculpted hair mesh with Mobility Mask
+            chunk = 4096
+            for s0 in range(0, n_verts, chunk):
+                s1 = min(n_verts, s0 + chunk)
+                pts = wco[s0:s1]
+                mv_arr = mob[s0:s1]
+                ap = pts[:, None, :] - sa_sub[None, :, :]
+                tl = np.clip(np.sum(ap * sab_sub[None, :, :], axis=2) / slen2_sub[None, :], 0.0, 1.0)
+                cl = sa_sub[None, :, :] + tl[:, :, None] * sab_sub[None, :, :]
+                dist = np.linalg.norm(pts[:, None, :] - cl, axis=2)
+                best_local = np.argmin(dist, axis=1)
+                best_cids = scid_sub[best_local]
+                for li in range(s1 - s0):
+                    vi = s0 + li
+                    mv = float(mv_arr[li])
+                    if mv <= 0.01:
+                        vg_head.add([vi], 1.0, "REPLACE")
+                        continue
+                    cid = int(best_cids[li])
+                    win_segs = chain_segs_map[cid]
+                    sub_pos = np.where(scid_sub == cid)[0]
+                    cdists = dist[li, sub_pos]
+                    is_bg = bool(seg_bang_arr[win_segs[0]])
+                    sigma = 0.025 if is_bg else 0.040
+                    raw_w = np.exp(-0.5 * ((cdists - cdists.min()) / sigma) ** 2)
+                    sel = win_segs
+                    if len(raw_w) > 3:
+                        top_k = np.argsort(raw_w)[-3:]
+                        sel = win_segs[top_k]
+                        raw_w = raw_w[top_k]
+                    w_sum = float(raw_w.sum())
+                    w_head = max(0.0, min(1.0, 1.0 - mv))
+                    if w_sum <= 1e-8:
+                        vg_head.add([vi], 1.0, "REPLACE")
+                        continue
+                    if w_head > 0.004:
+                        vg_head.add([vi], w_head, "REPLACE")
+                    scale = (1.0 - w_head) / w_sum
+                    for si_idx, rw in zip(sel, raw_w):
+                        bw = float(rw) * scale
+                        if bw > 0.002:
+                            vg_hair[seg_bones[int(si_idx)]].add([vi], bw, "REPLACE")
+
+        _clean_armature_modifiers(hair_obj, arm_obj, clean_old=clean_old)
+        return f"{hair_obj.name}({len(allowed_cids)} chains, mask-bound, {n_verts}v)"
+
+    # --- PATH B: Legacy Auto Skull-Ellipsoid Skinning (when no NC_Hair_Mobility mask exists) ---
+    ell_d = np.linalg.norm((wco - sc_np[None, :]) / sr_np[None, :], axis=1)  # (V,)
 
     # Process in vectorized chunks of 4096 verts (keeps peak RAM tiny even on 50k-vert hair!)
     chunk = 4096
@@ -1450,16 +1632,20 @@ class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
 class NOVACAP_OT_autorig_clear_hair(bpy.types.Operator):
     bl_idname = "novacap.autorig_clear_hair"
     bl_label = "Clear Hair Chains & Guides"
-    bl_description = "Remove all Smart Hair Marker spheres and Hair_* bone chains"
+    bl_description = "Remove all Hair Guide Curves, Smart Hair Marker spheres, and Hair_* bone chains"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
+        from .hair_wizard import clear_hair_guide_curves
+
         props = context.scene.novacap_autorig
         clear_custom_hair_guides()
+        n_c = clear_hair_guide_curves()
         arm = _resolve_active_rig(context, props)
         n = clear_hair_bones_on_armature(context, arm) if arm else 0
         props.hair_chains.clear()
-        msg = f"Cleared Smart Hair Markers and {n} Hair_* bones."
+        props.hair_wizard_step = 1
+        msg = f"Cleared {n_c} guide curve(s), Smart Hair Markers, and {n} Hair_* bones."
         props.status_message = msg
         self.report({"INFO"}, msg)
         return {"FINISHED"}

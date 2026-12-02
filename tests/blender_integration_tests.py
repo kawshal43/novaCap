@@ -25,7 +25,7 @@ ROOT = r"e:\2026\BlendCap-main\BlendCap-main"
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from blendcap.autorig import markers, rig_builder, skinner, hair_rig, hair_physics
+from blendcap.autorig import markers, rig_builder, skinner, hair_rig, hair_wizard, hair_physics
 from blendcap import retarget as bc_retarget
 import bridge as nc_bridge
 
@@ -73,6 +73,11 @@ def run_all():
         "novacap.hair_modify_time_shift",
         "novacap.hair_apply_mesh_modifiers",
         "novacap.hair_reset_pose",
+        "novacap.hair_wizard_paint_mobility",
+        "novacap.hair_wizard_toggle_weight_paint",
+        "novacap.hair_wizard_detect_cards",
+        "novacap.hair_wizard_build_rig",
+        "novacap.hair_wizard_toggle_curves_vis",
         "blendcap.retarget_apply",
         "blendcap.import_bvh",
     ):
@@ -338,6 +343,152 @@ def run_all():
         pb.location = (0, 0, 0)
         pb.rotation_quaternion = (1, 0, 0, 0)
         pb.rotation_euler = (0, 0, 0)
+
+    # ── TEST 3B: Studio Hair Wizard (Mobility Paint -> Card Curves -> B-Bones + 0%-Clip Shield + Film Physics) ──
+    print("\n=== [3B] Studio Hair Wizard, Card Curves, B-Bones & Film BVH/Self-Collision Physics ===")
+    bangs_obj = bpy.data.objects.get("Air_bangs")
+    check(bangs_obj is not None, "Hair mesh 'Air_bangs' present for multi-object wizard test")
+    if hair_obj is not None and bangs_obj is not None:
+        markers.safe_deselect_all(bpy.context)
+        hair_obj.select_set(True)
+        bangs_obj.select_set(True)
+        bpy.context.view_layer.objects.active = hair_obj
+
+        # Step A: Auto-Paint Skull-Distance Mobility Mask (Blue = Scalp, Green -> Red = Free Flow)
+        ok_m, msg_m, painted_objs = hair_wizard.auto_paint_hair_mobility_mask(
+            bpy.context, enter_weight_paint=False
+        )
+        check(ok_m and len(painted_objs) == 2, f"auto_paint_hair_mobility_mask painted 2 hair meshes: {msg_m}")
+        mob_dh = hair_wizard.read_hair_mobility_weights(hair_obj)
+        mob_ab = hair_wizard.read_hair_mobility_weights(bangs_obj)
+        check(
+            mob_dh is not None and float(mob_dh.min()) <= 0.02 and float(mob_dh.max()) >= 0.85,
+            f"Double_high NC_Hair_Mobility spans Blue->Red ({float(mob_dh.min()):.2f}..{float(mob_dh.max()):.2f})",
+        )
+        check(
+            mob_ab is not None and float(mob_ab.min()) <= 0.05 and float(mob_ab.max()) >= 0.45,
+            f"Air_bangs NC_Hair_Mobility spans Blue->Green/Red ({float(mob_ab.min()):.2f}..{float(mob_ab.max()):.2f})",
+        )
+
+        # Step B: Detect EVERY Hair Card & Build Real Editable Blender Guide Curves!
+        props.hair_accuracy_preset = "BALANCED"
+        props.hair_target_chains = 12
+        props.hair_chain_segments = 5
+        check(bpy.ops.novacap.hair_wizard_detect_cards() == {"FINISHED"}, "novacap.hair_wizard_detect_cards finished")
+        n_cards = int(props.hair_detected_cards_count)
+        n_curves_init = hair_wizard.count_hair_guide_curves(scene)
+        check(n_cards >= 10, f"Detected {n_cards} active hair-card islands across Double_high + Air_bangs")
+        check(4 <= n_curves_init <= 12, f"Created {n_curves_init} editable Blender Curve guide lines (NC_HCURVE_*)")
+
+        # Verify WYSIWYG curve deletion: delete 1 editable curve and confirm build builds exact (n-1) chains!
+        curve_objs = [o for o in scene.objects if o.type == "CURVE" and o.get("novacap_hair_curve")]
+        bpy.data.objects.remove(curve_objs[-1], do_unlink=True)
+        expected_chains = n_curves_init - 1
+
+        # Step C: Confirm Curves -> Build Hair_* Chains (with Bendy Bones + Mobility Skinning + 0%-Clip Shield!)
+        props.hair_use_bbones = True
+        props.hair_bbone_segments = 6
+        props.hair_outside_surface_shield = True
+        props.hair_shield_offset = 0.002
+        check(bpy.ops.novacap.hair_wizard_build_rig() == {"FINISHED"}, "novacap.hair_wizard_build_rig finished")
+        wiz_chains = hair_physics.discover_hair_chains(arm_obj)
+        check(
+            len(wiz_chains) == expected_chains,
+            f"WYSIWYG editable curves built exact {len(wiz_chains)}/{expected_chains} Hair_* chains",
+        )
+        wiz_bones = [bn for bl in wiz_chains.values() for bn in bl]
+        bbone_ok = all(arm_obj.data.bones[bn].bbone_segments == 6 for bn in wiz_bones)
+        check(bbone_ok, f"All {len(wiz_bones)} Hair_* bones have Bendy Bones enabled (bbone_segments=6)")
+
+        # Verify Blue-painted scalp verts stayed 100% Head while Red tips bound to Hair_* bones!
+        vg_dh = {vg.index: vg.name for vg in hair_obj.vertex_groups}
+        blue_idxs = [i for i in range(len(mob_dh)) if mob_dh[i] <= 0.01][:50]
+        red_idxs = [i for i in range(len(mob_dh)) if mob_dh[i] >= 0.85][:50]
+        blue_head_ok = all(
+            sum(g.weight for g in hair_obj.data.vertices[i].groups if vg_dh.get(g.group) == "Head") >= 0.98
+            for i in blue_idxs
+        ) if blue_idxs else True
+        red_hair_ok = any(
+            sum(g.weight for g in hair_obj.data.vertices[i].groups if vg_dh.get(g.group, "").startswith("Hair_")) >= 0.70
+            for i in red_idxs
+        ) if red_idxs else True
+        check(blue_head_ok and red_hair_ok, f"Card-pure Mobility Skinning: Blue=100% Head ({len(blue_idxs)} checked), Red=Hair_* ({len(red_idxs)} checked)")
+
+        # Verify 0%-Clip Outside-Surface Safety Shield attached to BOTH hair meshes
+        check(
+            hair_obj.modifiers.get("NovaCap_HairShield") is not None
+            and hair_obj.modifiers["NovaCap_HairShield"].wrap_mode == "OUTSIDE_SURFACE"
+            and bangs_obj.modifiers.get("NovaCap_HairShield") is not None,
+            "0%-Clip Outside-Surface Safety Shield (NovaCap_HairShield) attached to Double_high & Air_bangs",
+        )
+
+        # Step D: Film-Grade Coupled Physics Bake (Pre-Roll + Face/Body/Hands BVH + Hair Self-Collision + Cohesion + Air Drag!)
+        head_pb = arm_obj.pose.bones["Head"]
+        head_pb.rotation_mode = "XYZ"
+        for f, rot in ((1, (0.0, 0.0, 0.0)), (8, (0.32, 0.0, 0.35)), (16, (-0.25, 0.0, -0.30))):
+            head_pb.rotation_euler = rot
+            head_pb.keyframe_insert(data_path="rotation_euler", frame=f)
+        if "LeftArm" in arm_obj.pose.bones and "LeftForeArm" in arm_obj.pose.bones:
+            la = arm_obj.pose.bones["LeftArm"]
+            lfa = arm_obj.pose.bones["LeftForeArm"]
+            la.rotation_mode = "XYZ"
+            lfa.rotation_mode = "XYZ"
+            for f, r_a, r_f in (
+                (1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                (8, (-0.9, 0.0, 0.6), (0.0, 0.0, 1.1)),
+                (16, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            ):
+                la.rotation_euler = r_a
+                lfa.rotation_euler = r_f
+                la.keyframe_insert(data_path="rotation_euler", frame=f)
+                lfa.keyframe_insert(data_path="rotation_euler", frame=f)
+
+        props.hair_use_custom_range = True
+        props.hair_frame_start = 1
+        props.hair_frame_end = 16
+        props.hair_preroll_frames = 6
+        props.hair_mesh_surface_collision = True
+        props.hair_self_collision = True
+        props.hair_cohesion = 0.35
+        props.hair_air_drag_aniso = 0.45
+        props.hair_twist_coupling = 0.35
+        props.hair_substeps = 4
+
+        ok_film, msg_film = hair_physics.simulate_and_bake_hair_physics(bpy.context, arm_obj, frame_start=1, frame_end=16)
+        check(
+            ok_film and "Face/Body/Hands BVH" in msg_film and "Self-Collision" in msg_film and "Pre-Roll" in msg_film,
+            f"Film Hair Physics baked with BVH + Self-Collision + Pre-Roll: {msg_film}",
+        )
+
+        # Verify 0 NaN/Inf across all baked multi-strand Hair_* F-Curves & check BVH penetration on peak frame 8!
+        scene.frame_set(8)
+        bpy.context.view_layer.update()
+        eval_bvh = hair_physics._build_body_surface_bvh(body_obj, bpy.context.evaluated_depsgraph_get(), scene)
+        deep_clips = 0
+        nan_quats = 0
+        for bn in wiz_bones:
+            pb = arm_obj.pose.bones[bn]
+            if not all(math.isfinite(c) for c in pb.rotation_quaternion):
+                nan_quats += 1
+            if eval_bvh is not None:
+                tip_w = arm_obj.matrix_world @ pb.tail
+                bvh_t, mw_t, mwi_t, nm_t = eval_bvh
+                loc_l, no_l, _i, _d = bvh_t.find_nearest(mwi_t @ tip_w)
+                if loc_l is not None and no_l is not None:
+                    sd = (tip_w - (mw_t @ loc_l)).dot((nm_t @ no_l).normalized())
+                    if sd < -0.008:
+                        deep_clips += 1
+        check(nan_quats == 0, f"Film Hair Physics produced 0 NaN quaternions across {len(wiz_bones)} bones")
+        check(deep_clips == 0, f"Zero deep face/body/hand bone penetrations on peak frame 8 (clips={deep_clips})")
+
+        # Clean up wizard test guides/action cleanly before TEST 4
+        props.hair_use_custom_range = False
+        hair_wizard.clear_hair_guide_curves()
+        arm_obj.animation_data_clear()
+        for pb in arm_obj.pose.bones:
+            pb.location = (0, 0, 0)
+            pb.rotation_quaternion = (1, 0, 0, 0)
+            pb.rotation_euler = (0, 0, 0)
 
     # ── TEST 4: Face-Only BVH Import & Retargeting (Fast + Classic FK!) ──────
     print("\n=== [4] Face-Only BVH Import & Retargeting (Fast + Classic FK) ===")

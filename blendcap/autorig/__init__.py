@@ -25,6 +25,13 @@ from .hair_rig import (
     NOVACAP_OT_autorig_clear_hair,
     NOVACAP_OT_autorig_draw_hair_chain,
 )
+from .hair_wizard import (
+    NOVACAP_OT_hair_wizard_paint_mobility,
+    NOVACAP_OT_hair_wizard_toggle_weight_paint,
+    NOVACAP_OT_hair_wizard_detect_cards,
+    NOVACAP_OT_hair_wizard_build_rig,
+    NOVACAP_OT_hair_wizard_toggle_curves_vis,
+)
 from .hair_physics import (
     NOVACAP_OT_autorig_bake_hair_physics,
     NOVACAP_OT_autorig_bake_hair_cloth,
@@ -69,6 +76,11 @@ CLASSES = (
     NOVACAP_OT_autorig_generate_hair,
     NOVACAP_OT_autorig_clear_hair,
     NOVACAP_OT_autorig_draw_hair_chain,
+    NOVACAP_OT_hair_wizard_paint_mobility,
+    NOVACAP_OT_hair_wizard_toggle_weight_paint,
+    NOVACAP_OT_hair_wizard_detect_cards,
+    NOVACAP_OT_hair_wizard_build_rig,
+    NOVACAP_OT_hair_wizard_toggle_curves_vis,
     NOVACAP_OT_autorig_bake_hair_physics,
     NOVACAP_OT_autorig_bake_hair_cloth,
     NOVACAP_OT_autorig_cancel_hair_sim,

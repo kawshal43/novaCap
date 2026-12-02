@@ -16,12 +16,14 @@ Also provides the Hair Modification toolkit:
 """
 from __future__ import annotations
 
+import json
 import math
 import time
 from typing import Dict, Generator, List, Optional, Sequence, Tuple
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
+from mathutils.bvhtree import BVHTree
 
 from .hair_rig import HAIR_BONE_PREFIX, get_assigned_hair_objects
 from .markers import ensure_object_in_view_layer, safe_deselect_all, safe_object_mode
@@ -201,26 +203,107 @@ def _extract_body_capsules(
             pb = _tail(b_start)
         capsules.append((tag, pa, pb, max(0.015, rad + margin)))
 
-    # Skull ellipsoid approximated by 2-point head capsule
+    # Skull ellipsoid approximated by 2-point head capsule + lower Face/Jaw guard
     if "Head" in src:
         hh = _head("Head")
         ht = _tail("Head")
         capsules.append(("Skull", hh.lerp(ht, 0.34), hh.lerp(ht, 0.72), max(0.05, 0.40 * head_len + margin)))
+    if "Jaw" in src:
+        jh = _head("Jaw")
+        jt = _tail("Jaw")
+        capsules.append(("FaceJaw", jh.lerp(jt, 0.25), jt, max(0.032, 0.24 * head_len + margin * 0.5)))
 
-    # Neck, Chest/Upper Back, and Shoulders/Upper Arms
+    # Neck, Chest/Upper Back, Abdomen, Shoulders, Arms, ForeArms, Hands & Fingers!
     _add_cap("Neck", "Neck", None, 0.24 * head_len)
     if "Spine2" in src and "Spine3" in src:
         _add_cap("Chest", "Spine2", "Spine3", 0.62 * sh_half_w, use_tail=True)
     elif "Spine3" in src:
         _add_cap("Chest", "Spine3", None, 0.62 * sh_half_w)
+    if "Spine" in src and "Spine1" in src:
+        _add_cap("Abdomen", "Spine", "Spine1", 0.54 * sh_half_w, use_tail=True)
 
     for side in ("Left", "Right"):
         if f"{side}Shoulder" in src and f"{side}Arm" in src:
             capsules.append((f"{side}Shoulder", _head(f"{side}Shoulder"), _head(f"{side}Arm"), 0.27 * head_len + margin))
         if f"{side}Arm" in src:
             capsules.append((f"{side}UpperArm", _head(f"{side}Arm"), _tail(f"{side}Arm"), 0.22 * head_len + margin))
+        if f"{side}ForeArm" in src:
+            capsules.append((f"{side}ForeArm", _head(f"{side}ForeArm"), _tail(f"{side}ForeArm"), 0.17 * head_len + margin))
+        if f"{side}Hand" in src:
+            h_p0 = _head(f"{side}Hand")
+            h_p1 = _tail(f"{side}Hand")
+            capsules.append((f"{side}Hand", h_p0, h_p1, max(0.022, 0.15 * head_len + margin * 0.7)))
+            # Aggregate finger-blade capsule (palm -> average finger tips) so fast hand sweeps push hair cleanly!
+            ftips = [
+                _tail(f"{side}Hand{fn}3")
+                for fn in ("Index", "Middle", "Ring", "Pinky")
+                if f"{side}Hand{fn}3" in src
+            ]
+            if ftips:
+                f_avg = sum(ftips, Vector((0.0, 0.0, 0.0))) / float(len(ftips))
+                capsules.append((f"{side}Fingers", h_p1, f_avg, max(0.018, 0.12 * head_len + margin * 0.5)))
 
     return capsules
+
+
+def _build_body_surface_bvh(
+    body_obj: Optional[bpy.types.Object],
+    depsgraph,
+    scene: bpy.types.Scene,
+) -> Optional[Tuple[BVHTree, Matrix, Matrix, Matrix]]:
+    """Build native C++ evaluated world-queryable BVHTree for the character's animated Face/Body/Hands."""
+    if (
+        body_obj is None
+        or body_obj.type != "MESH"
+        or body_obj.name not in scene.objects
+        or body_obj.hide_viewport
+    ):
+        return None
+    try:
+        obj_eval = body_obj.evaluated_get(depsgraph)
+        bvh = BVHTree.FromObject(obj_eval, depsgraph)
+        mw = obj_eval.matrix_world.copy()
+        mw_inv = mw.inverted()
+        norm_m = mw.to_3x3().inverted().transposed()
+        return (bvh, mw, mw_inv, norm_m)
+    except Exception:
+        return None
+
+
+def _bvh_push_outside(
+    p_w: Vector,
+    bvh_pack: Tuple[BVHTree, Matrix, Matrix, Matrix],
+    eff_margin: float,
+    strict_inside_out: float = 0.0025,
+) -> Tuple[Optional[Vector], Optional[Vector]]:
+    """Test world point p_w against evaluated Body/Face/Hands BVH.
+
+    Returns (projected_world_pos, unit_outward_normal) if penetrating or within eff_margin,
+    else (None, None). Uses signed normal distance so points inside the face/body/hand
+    are ALWAYS ejected cleanly outside!
+    """
+    bvh, mw, mw_inv, norm_m = bvh_pack
+    p_l = mw_inv @ p_w
+    loc_l, no_l, _idx, dist_l = bvh.find_nearest(p_l)
+    if loc_l is None or no_l is None:
+        return None, None
+    # Quick coarse skip: only points within 6cm of the body mesh need world normal transform
+    if dist_l is not None and dist_l > max(0.06, eff_margin * 2.5):
+        return None, None
+    loc_w = mw @ loc_l
+    no_w = norm_m @ no_l
+    if no_w.length < 1e-7:
+        return None, None
+    no_w.normalize()
+    sd = (p_w - loc_w).dot(no_w)
+    # If inside the skin (sd < 0), ALWAYS enforce at least strict_inside_out outside the surface!
+    req_m = max(eff_margin, strict_inside_out) if sd < 0.0 else eff_margin
+    if sd < req_m:
+        # Guard against far-interior false hits (> 9cm deep -> likely opposite side of torso)
+        if sd < -0.095:
+            return None, None
+        return p_w + no_w * (req_m - sd), no_w
+    return None, None
 
 
 def _point_to_capsule_dist(p: Vector, a: Vector, b: Vector) -> Tuple[float, Vector]:
@@ -279,7 +362,8 @@ def _reset_hair_bones_rest(arm_obj: bpy.types.Object, bone_names: Sequence[str])
 
 
 # ---------------------------------------------------------------------------
-# Primary Engine: Incremental Spring-Verlet Hair Physics Simulator + Baker
+# Primary Engine: Film-Grade Coupled XPBD Hair Physics Simulator + Baker
+#   (Pre-Roll + Anisotropic Air Drag + Face/Body/Hands BVH + Hair Self-Collision + Cohesion)
 # ---------------------------------------------------------------------------
 def iter_simulate_and_bake_hair_physics(
     context,
@@ -309,11 +393,20 @@ def iter_simulate_and_bake_hair_physics(
     if not chains:
         return False, "All hair chains are disabled in Hair Modification. Enable at least one chain."
 
+    # Read optional per-chain metadata (clump radius, painted mobility, is_bang) from Studio Hair Wizard
+    chain_meta_raw: Dict[str, dict] = {}
+    try:
+        ms = str(arm_obj.get("novacap_hair_meta_json", "") or "")
+        if ms:
+            chain_meta_raw = json.loads(ms)
+    except Exception:
+        chain_meta_raw = {}
+
     f0, f1 = _resolve_sim_frame_range(scene, props, frame_start, frame_end)
     n_frames = max(1, f1 - f0 + 1)
     fps = float(scene.render.fps) / max(1e-4, float(scene.render.fps_base))
     dt_frame = 1.0 / max(1.0, fps)
-    substeps = max(1, min(10, int(props.hair_substeps)))
+    substeps = max(1, min(12, int(props.hair_substeps)))
     dt_sub = dt_frame / substeps
 
     gravity_scale = float(props.hair_gravity)
@@ -325,13 +418,23 @@ def iter_simulate_and_bake_hair_physics(
     max_bend_main_deg = float(getattr(props, "hair_max_bend_deg", 74.0))
     max_bend_bangs_deg = float(getattr(props, "hair_bangs_bend_deg", 40.0))
 
+    preroll = max(0, min(60, int(getattr(props, "hair_preroll_frames", 18))))
+    use_coll = bool(props.hair_body_collision)
+    coll_margin = float(props.hair_collision_margin)
+    use_bvh = use_coll and bool(getattr(props, "hair_mesh_surface_collision", True))
+    use_self_coll = bool(getattr(props, "hair_self_collision", True)) and len(chains) >= 2
+    base_strand_r = max(0.002, float(getattr(props, "hair_self_collision_radius", 0.012)))
+    cohesion_str = max(0.0, min(1.0, float(getattr(props, "hair_cohesion", 0.32)))) if len(chains) >= 2 else 0.0
+    air_drag_aniso = max(0.0, min(1.0, float(getattr(props, "hair_air_drag_aniso", 0.45))))
+    twist_coupling = max(0.0, min(1.0, float(getattr(props, "hair_twist_coupling", 0.35))))
+
     wind_dir = Vector(props.hair_wind_dir)
     if wind_dir.length > 1e-4:
         wind_dir.normalize()
     else:
         wind_dir = Vector((1.0, 0.0, 0.0))
-    use_coll = bool(props.hair_body_collision)
-    coll_margin = float(props.hair_collision_margin)
+
+    body_obj = props.body_mesh if (use_bvh and props.body_mesh and props.body_mesh.name in scene.objects) else None
 
     all_hair_bones = [bn for blist in chains.values() for bn in blist]
     _clear_hair_fcurves(arm_obj, all_hair_bones)
@@ -342,131 +445,337 @@ def iter_simulate_and_bake_hair_physics(
     amw = arm_obj.matrix_world
     rest_caps = _extract_body_capsules(arm_obj, coll_margin, use_rest=True) if use_coll else []
 
-    chain_data: Dict[str, dict] = {}
-    for c_idx, (cname, blist) in enumerate(chains.items()):
-        is_bang = "bang" in cname.lower() or "fringe" in cname.lower()
-        _, c_stiff_m, c_grav_m = overrides.get(cname, (True, 1.0, 1.0))
-        rest_nodes_h: List[Vector] = []
-        seg_lens: List[float] = []
-        rest_rel_mats: List[Matrix] = []
-        node_cap_clearances: List[Dict[str, float]] = []
-
-        for bi, bn in enumerate(blist):
-            b = arm_obj.data.bones[bn]
-            if bi == 0:
-                rest_nodes_h.append(head_rest_inv @ b.head_local)
-            rest_nodes_h.append(head_rest_inv @ b.tail_local)
-            seg_lens.append(max(0.005, (b.tail_local - b.head_local).length))
-            p_mat = b.parent.matrix_local if b.parent else Matrix.Identity(4)
-            rest_rel_mats.append(p_mat.inverted() @ b.matrix_local)
-
-        for ni in range(len(rest_nodes_h)):
-            rest_w = amw @ (head_rest_m @ rest_nodes_h[ni])
-            clr: Dict[str, float] = {}
-            for tag, ca, cb, crad in rest_caps:
-                d_rest, _ = _point_to_capsule_dist(rest_w, ca, cb)
-                clr[tag] = min(crad, max(0.0, d_rest - 0.003))
-            node_cap_clearances.append(clr)
-
-        chain_data[cname] = {
-            "bones": blist,
-            "is_bang": is_bang,
-            "stiff_mult": c_stiff_m,
-            "grav_mult": c_grav_m,
-            "phase": c_idx * 1.37,
-            "rest_h": rest_nodes_h,
-            "seg_lens": seg_lens,
-            "rest_rel": rest_rel_mats,
-            "cap_clr": node_cap_clearances,
-            "sim_pos": [],
-        }
-
+    # Temporarily disable high-level SUBSURF on body_obj during BVH sampling for blazing C++ speed!
+    saved_subsurf: List[Tuple[bpy.types.Modifier, bool]] = []
     orig_frame = scene.frame_current
+    prev_pose_pos = arm_obj.data.pose_position
     completed = False
 
     try:
-        # --- Pass 1 (0% -> 40%): Sample animated Head world matrix & body collision capsules ---
+        if body_obj is not None:
+            for m in body_obj.modifiers:
+                if m.type == "SUBSURF" and m.show_viewport:
+                    saved_subsurf.append((m, True))
+                    m.show_viewport = False
+
+        # Compute exact rest-pose Body/Face/Hands BVH clearance (keeps bangs close to forehead without exploding!)
+        rest_bvh_pack = None
+        if body_obj is not None:
+            arm_obj.data.pose_position = "REST"
+            context.view_layer.update()
+            rest_bvh_pack = _build_body_surface_bvh(body_obj, context.evaluated_depsgraph_get(), scene)
+            arm_obj.data.pose_position = prev_pose_pos
+            context.view_layer.update()
+
+        chain_list: List[dict] = []
+        for c_idx, (cname, blist) in enumerate(chains.items()):
+            cm = chain_meta_raw.get(cname, {})
+            is_bang = bool(cm.get("is_bang", "bang" in cname.lower() or "fringe" in cname.lower()))
+            _, c_stiff_m, c_grav_m = overrides.get(cname, (True, 1.0, 1.0))
+            strand_r = max(0.004, min(0.045, 0.5 * base_strand_r + 0.5 * float(cm.get("radius", base_strand_r))))
+            mob_avg = max(0.25, min(1.0, float(cm.get("mobility", 0.85))))
+
+            rest_nodes_h: List[Vector] = []
+            rest_nodes_w: List[Vector] = []
+            seg_lens: List[float] = []
+            rest_rel_mats: List[Matrix] = []
+            node_cap_clearances: List[Dict[str, float]] = []
+            node_bvh_clearances: List[float] = []
+
+            for bi, bn in enumerate(blist):
+                b = arm_obj.data.bones[bn]
+                if bi == 0:
+                    rest_nodes_h.append(head_rest_inv @ b.head_local)
+                rest_nodes_h.append(head_rest_inv @ b.tail_local)
+                seg_lens.append(max(0.005, (b.tail_local - b.head_local).length))
+                p_mat = b.parent.matrix_local if b.parent else Matrix.Identity(4)
+                rest_rel_mats.append(p_mat.inverted() @ b.matrix_local)
+
+            for ni in range(len(rest_nodes_h)):
+                rest_w = amw @ (head_rest_m @ rest_nodes_h[ni])
+                rest_nodes_w.append(rest_w)
+                clr: Dict[str, float] = {}
+                for tag, ca, cb, crad in rest_caps:
+                    d_rest, _ = _point_to_capsule_dist(rest_w, ca, cb)
+                    # Arms/Hands/Fingers always keep full collision radius (hair doesn't rest inside hands!)
+                    if "Hand" in tag or "Finger" in tag or "ForeArm" in tag:
+                        clr[tag] = crad
+                    else:
+                        clr[tag] = min(crad, max(0.0, d_rest - 0.003))
+                node_cap_clearances.append(clr)
+
+                bvh_clr = coll_margin
+                if rest_bvh_pack is not None:
+                    bvh_r, mw_r, mw_inv_r, nm_r = rest_bvh_pack
+                    loc_l, no_l, _idx, _dl = bvh_r.find_nearest(mw_inv_r @ rest_w)
+                    if loc_l is not None and no_l is not None:
+                        loc_w = mw_r @ loc_l
+                        no_w = (nm_r @ no_l).normalized()
+                        sd_rest = (rest_w - loc_w).dot(no_w)
+                        bvh_clr = min(coll_margin, max(0.0025, sd_rest - 0.0015))
+                node_bvh_clearances.append(bvh_clr)
+
+            # Subtle natural layered-mass variation across chains so adjacent strands stagger organically
+            mass_factor = 0.85 + 0.30 * ((c_idx % 5) / 4.0)
+            max_bend_rad = math.radians(max_bend_bangs_deg if is_bang else max_bend_main_deg)
+
+            chain_list.append({
+                "name": cname,
+                "bones": blist,
+                "is_bang": is_bang,
+                "stiff_mult": c_stiff_m * (1.25 - 0.35 * mob_avg),
+                "grav_mult": c_grav_m,
+                "radius": strand_r,
+                "mass_factor": mass_factor,
+                "phase": c_idx * 1.37,
+                "rest_h": rest_nodes_h,
+                "rest_w": rest_nodes_w,
+                "seg_lens": seg_lens,
+                "rest_rel": rest_rel_mats,
+                "cap_clr": node_cap_clearances,
+                "bvh_clr": node_bvh_clearances,
+                "max_bend_rad": max_bend_rad,
+                "cos_max_bend": math.cos(max_bend_rad),
+                "sim_pos": [],
+            })
+
+        # Precompute Vellum-style neighbor cohesion links between nearby sibling chains at rest!
+        cohesion_links: List[Tuple[int, int, int, int, float, float]] = []
+        if cohesion_str > 1e-3 and len(chain_list) >= 2:
+            for ci in range(len(chain_list)):
+                cd_i = chain_list[ci]
+                n_i = len(cd_i["rest_w"])
+                for ni in range(1, n_i):
+                    pi = cd_i["rest_w"][ni]
+                    tip_f = ni / max(1, n_i - 1)
+                    # Find up to 2 nearest sibling chains at matching normalized depth
+                    nbrs: List[Tuple[float, int, int]] = []
+                    for cj in range(ci + 1, len(chain_list)):
+                        cd_j = chain_list[cj]
+                        if cd_i["is_bang"] != cd_j["is_bang"]:
+                            continue
+                        n_j = len(cd_j["rest_w"])
+                        nj = max(1, min(n_j - 1, int(round(tip_f * (n_j - 1)))))
+                        d0 = (pi - cd_j["rest_w"][nj]).length
+                        if 0.004 <= d0 <= 0.060:
+                            nbrs.append((d0, cj, nj))
+                    nbrs.sort(key=lambda x: x[0])
+                    for d0, cj, nj in nbrs[:2]:
+                        # Stronger cohesion near roots/mids, looser at tips so tips separate organically!
+                        w_coh = cohesion_str * (0.28 * (1.0 - 0.65 * tip_f))
+                        if w_coh > 1e-4:
+                            cohesion_links.append((ci, ni, cj, nj, d0, w_coh))
+
+        # --- Pass 1 (0% -> 38%): Sample Head, Full Body/Hands Capsules & Animated Body BVH ---
         head_mws: List[Matrix] = []
         frame_caps: List[List[Tuple[str, Vector, Vector, float]]] = []
-        arm_mws: List[Matrix] = []
+        frame_bvhs: List[Optional[Tuple[BVHTree, Matrix, Matrix, Matrix]]] = []
 
         for fi, f in enumerate(range(f0, f1 + 1)):
             scene.frame_set(f)
             context.view_layer.update()
             cur_amw = arm_obj.matrix_world.copy()
-            arm_mws.append(cur_amw)
             head_mws.append(cur_amw @ arm_obj.pose.bones["Head"].matrix.copy())
             if use_coll:
-                frame_caps.append(_extract_body_capsules(arm_obj, coll_margin))
+                frame_caps.append(_extract_body_capsules(arm_obj, coll_margin, use_rest=False))
+                if body_obj is not None:
+                    frame_bvhs.append(_build_body_surface_bvh(body_obj, context.evaluated_depsgraph_get(), scene))
+                else:
+                    frame_bvhs.append(None)
             else:
                 frame_caps.append([])
-            pct = 40.0 * ((fi + 1) / float(n_frames))
-            yield pct, f"Sampling Head ({fi + 1}/{n_frames})", fi + 1, n_frames
+                frame_bvhs.append(None)
+            pct = 38.0 * ((fi + 1) / float(n_frames))
+            stage_lbl = "Sampling Body/Hands BVH" if body_obj is not None else "Sampling Head & Body"
+            yield pct, f"{stage_lbl} ({fi + 1}/{n_frames})", fi + 1, n_frames
 
-        # --- Pass 2 (40% -> 75%): Substepped Verlet Spring Physics + Capsule Collision ---
+        # --- Pass 2 (38% -> 78%): Coupled Multi-Strand XPBD Simulation (With Pre-Roll!) ---
         drag_per_sub = 1.0 - math.exp(-damping * 14.0 * dt_sub)
         drag_per_sub = max(0.005, min(0.55, drag_per_sub))
-        total_sim_steps = max(1, len(chain_data) * n_frames)
-        sim_done = 0
+        max_r_cell = max((cd["radius"] for cd in chain_list), default=base_strand_r)
+        cell_size = max(0.015, max_r_cell * 2.4)
+        inv_cell = 1.0 / cell_size
 
-        for cname, cd in chain_data.items():
-            rest_h = cd["rest_h"]
-            seg_lens = cd["seg_lens"]
-            cap_clr = cd["cap_clr"]
-            is_bang = cd["is_bang"]
-            c_stiff = max(0.02, min(0.98, stiffness * cd["stiff_mult"]))
-            c_grav = gravity_scale * cd["grav_mult"]
-            phase = cd["phase"]
-            n_nodes = len(rest_h)
+        # Initialize all chain particles cleanly at frame 0 rest-in-head-frame
+        p_cur_all: List[List[Vector]] = []
+        p_prev_all: List[List[Vector]] = []
+        for cd in chain_list:
+            pts0 = [head_mws[0] @ rh for rh in cd["rest_h"]]
+            p_cur_all.append(pts0)
+            p_prev_all.append([p.copy() for p in pts0])
+            cd["sim_pos"] = []
 
-            p_cur = [head_mws[0] @ rh for rh in rest_h]
-            p_prev = [p.copy() for p in p_cur]
-            sim_frames: List[List[Vector]] = []
+        total_sim_frames = preroll + n_frames
+        for step_idx in range(total_sim_frames):
+            is_preroll = step_idx < preroll
+            fi = 0 if is_preroll else (step_idx - preroll)
+            fi_prev = max(0, fi - 1) if not is_preroll else 0
 
-            grav_vec = Vector((0.0, 0.0, -9.81 * c_grav * (0.35 if is_bang else 1.0)))
-            max_bend_rad = math.radians(max_bend_bangs_deg if is_bang else max_bend_main_deg)
-            cos_max_bend = math.cos(max_bend_rad)
+            h_prev = head_mws[fi_prev]
+            h_curr = head_mws[fi]
+            caps_prev = frame_caps[fi_prev]
+            caps_curr = frame_caps[fi]
+            bvh_pack = frame_bvhs[fi]
+            t_sec = fi * dt_frame
 
-            for fi in range(n_frames):
-                h_prev = head_mws[max(0, fi - 1)]
-                h_curr = head_mws[fi]
-                caps = frame_caps[fi]
-                t_sec = fi * dt_frame
+            # Smooth gravity ramp during pre-roll so hair settles gently with zero bounce pop
+            pre_grav_mult = min(1.0, 0.25 + 0.75 * ((step_idx + 1) / max(1, preroll * 0.6))) if is_preroll else 1.0
 
-                for sub in range(substeps):
-                    alpha = (sub + 1) / substeps
-                    loc_h = h_prev.translation.lerp(h_curr.translation, alpha)
-                    quat_h = h_prev.to_quaternion().slerp(h_curr.to_quaternion(), alpha)
-                    h_sub = Matrix.Translation(loc_h) @ quat_h.to_matrix().to_4x4()
+            # Pair prev & curr capsules by index for fast substep interpolation (catches fast hands!)
+            can_interp_caps = (len(caps_prev) == len(caps_curr) and len(caps_curr) > 0)
+
+            for sub in range(substeps):
+                alpha = (sub + 1) / float(substeps)
+                loc_h = h_prev.translation.lerp(h_curr.translation, alpha)
+                quat_h = h_prev.to_quaternion().slerp(h_curr.to_quaternion(), alpha)
+                h_sub = Matrix.Translation(loc_h) @ quat_h.to_matrix().to_4x4()
+
+                # Interpolated capsules at this substep (prevents fast hands/arms from tunneling!)
+                if can_interp_caps:
+                    caps_sub = [
+                        (
+                            caps_curr[k][0],
+                            caps_prev[k][1].lerp(caps_curr[k][1], alpha),
+                            caps_prev[k][2].lerp(caps_curr[k][2], alpha),
+                            caps_curr[k][3],
+                        )
+                        for k in range(len(caps_curr))
+                    ]
+                else:
+                    caps_sub = caps_curr
+
+                # 2a. Integrate Verlet + Anisotropic Air Drag + Wind + Goal Stiffness across ALL chains
+                targets_all: List[List[Vector]] = []
+                for ci, cd in enumerate(chain_list):
+                    rest_h = cd["rest_h"]
+                    p_cur = p_cur_all[ci]
+                    p_prev = p_prev_all[ci]
+                    is_bang = cd["is_bang"]
+                    c_stiff = max(0.02, min(0.98, stiffness * cd["stiff_mult"]))
+                    c_grav = gravity_scale * cd["grav_mult"] * pre_grav_mult
+                    phase = cd["phase"]
+                    mf = cd["mass_factor"]
+                    n_nodes = len(rest_h)
 
                     targets = [h_sub @ rh for rh in rest_h]
+                    targets_all.append(targets)
                     p_cur[0] = targets[0].copy()
                     p_prev[0] = targets[0].copy()
 
+                    grav_vec = Vector((0.0, 0.0, -9.81 * c_grav * (0.35 if is_bang else 1.0)))
+
                     for ni in range(1, n_nodes):
-                        vel = (p_cur[ni] - p_prev[ni]) * (1.0 - drag_per_sub)
+                        raw_vel = p_cur[ni] - p_prev[ni]
+                        # Anisotropic Air Drag: perpendicular motion gets silky drag; lengthwise flows freely!
+                        if air_drag_aniso > 1e-3 and raw_vel.length_squared > 1e-10:
+                            tang = p_cur[ni] - p_cur[ni - 1]
+                            if tang.length_squared > 1e-10:
+                                tang.normalize()
+                                v_par = tang * raw_vel.dot(tang)
+                                v_perp = raw_vel - v_par
+                                d_par = drag_per_sub * (1.0 - 0.45 * air_drag_aniso)
+                                d_perp = min(0.75, drag_per_sub * (1.0 + 1.85 * air_drag_aniso / mf))
+                                vel = v_par * (1.0 - d_par) + v_perp * (1.0 - d_perp)
+                            else:
+                                vel = raw_vel * (1.0 - drag_per_sub)
+                        else:
+                            vel = raw_vel * (1.0 - drag_per_sub)
+
                         if vel.length > 0.25:
                             vel = vel.normalized() * 0.25
                         p_prev[ni] = p_cur[ni].copy()
 
                         acc = grav_vec.copy()
-                        if wind_strength > 1e-4:
+                        if wind_strength > 1e-4 and not is_preroll:
                             osc = math.sin((t_sec + sub * dt_sub) * 2.9 + ni * 0.55 + phase) * math.cos(
                                 (t_sec + sub * dt_sub) * 1.4 + phase * 0.7
                             )
                             gust = max(0.0, 1.0 - 0.4 * wind_turb + wind_turb * osc)
-                            acc += wind_dir * (wind_strength * 4.5 * gust * (0.45 if is_bang else 1.0))
+                            acc += wind_dir * (wind_strength * 4.5 * gust * (0.45 if is_bang else (1.0 / mf)))
 
                         p_cur[ni] = p_cur[ni] + vel + acc * (dt_sub * dt_sub)
 
                         tip_frac = ni / max(1, n_nodes - 1)
-                        # Root pin strengthens spring near scalp while keeping hair tips supple
-                        root_boost = 1.0 + (root_pin - 1.0) * (1.0 - tip_frac)
-                        k_base = c_stiff * (0.34 if is_bang else 0.19) * (1.25 - 0.55 * tip_frac) * max(0.2, root_boost)
+                        # Root-to-tip goal stiffness curve (keeps scalp structured, tips fluid!)
+                        root_boost = 1.0 + (root_pin - 1.0) * ((1.0 - tip_frac) ** 1.4)
+                        k_base = c_stiff * (0.34 if is_bang else 0.19) * (1.28 - 0.62 * tip_frac) * max(0.2, root_boost)
                         k_sub = 1.0 - math.pow(max(0.01, 1.0 - min(0.95, k_base)), 1.0 / max(1.0, substeps * 0.5))
                         p_cur[ni] = p_cur[ni].lerp(targets[ni], min(0.88, k_sub))
 
-                    for _ in range(3):
+                # 2b. Coupled XPBD Constraint Projection (4 iterations: Length + Bend + Cohesion + Self-Coll + Face/Body/Hands!)
+                n_iters = 4 if (use_self_coll or bvh_pack is not None) else 3
+                for it in range(n_iters):
+                    # (i) Neighbor Strand Cohesion (Vellum-style soft clumping)
+                    if cohesion_links and it < n_iters - 1:
+                        for ci, ni, cj, nj, d0, w_coh in cohesion_links:
+                            pa = p_cur_all[ci][ni]
+                            pb = p_cur_all[cj][nj]
+                            diff = pb - pa
+                            dist = diff.length
+                            if dist > d0 + 1e-4 and dist < 0.25:
+                                corr = diff * (((dist - d0) / dist) * (0.5 * w_coh))
+                                p_cur_all[ci][ni] = pa + corr
+                                p_cur_all[cj][nj] = pb - corr
+
+                    # (ii) Hair-to-Hair Self-Collision via Spatial Hash Grid (Zero inter-strand collapse!)
+                    if use_self_coll:
+                        grid: Dict[Tuple[int, int, int], List[Tuple[int, int]]] = {}
+                        for ci, cd in enumerate(chain_list):
+                            p_cur = p_cur_all[ci]
+                            for ni in range(1, len(p_cur)):
+                                pt = p_cur[ni]
+                                gx = int(math.floor(pt.x * inv_cell))
+                                gy = int(math.floor(pt.y * inv_cell))
+                                gz = int(math.floor(pt.z * inv_cell))
+                                grid.setdefault((gx, gy, gz), []).append((ci, ni))
+
+                        for (gx, gy, gz), bucket in grid.items():
+                            # Check current cell + forward half-neighborhood to test every pair once
+                            for dx in (-1, 0, 1):
+                                for dy in (-1, 0, 1):
+                                    for dz in (-1, 0, 1):
+                                        if (dx, dy, dz) < (0, 0, 0):
+                                            continue
+                                        other_b = grid.get((gx + dx, gy + dy, gz + dz))
+                                        if not other_b:
+                                            continue
+                                        same_cell = (dx == 0 and dy == 0 and dz == 0)
+                                        for bi_i, (ci, ni) in enumerate(bucket):
+                                            start_j = (bi_i + 1) if same_cell else 0
+                                            ri = chain_list[ci]["radius"]
+                                            pi = p_cur_all[ci][ni]
+                                            for bj_i in range(start_j, len(other_b)):
+                                                cj, nj = other_b[bj_i]
+                                                if ci == cj:
+                                                    continue
+                                                min_d = ri + chain_list[cj]["radius"]
+                                                pj = p_cur_all[cj][nj]
+                                                dv = pi - pj
+                                                d2 = dv.length_squared
+                                                if d2 < min_d * min_d:
+                                                    d = math.sqrt(d2)
+                                                    if d < 1e-6:
+                                                        nrm = Vector((1.0, 0.0, 0.0))
+                                                    else:
+                                                        nrm = dv / d
+                                                    push = 0.42 * (min_d - d)
+                                                    pi = pi + nrm * push
+                                                    p_cur_all[ci][ni] = pi
+                                                    p_cur_all[cj][nj] = pj - nrm * push
+
+                    # (iii) Length Lock + Bend Cone + Dual-Shield Face/Body/Hands Collision!
+                    do_bvh_this_iter = (bvh_pack is not None) and (it == 0 or it == n_iters - 1)
+                    for ci, cd in enumerate(chain_list):
+                        p_cur = p_cur_all[ci]
+                        p_prev = p_prev_all[ci]
+                        targets = targets_all[ci]
+                        seg_lens = cd["seg_lens"]
+                        cap_clr = cd["cap_clr"]
+                        bvh_clr = cd["bvh_clr"]
+                        cos_mb = cd["cos_max_bend"]
+                        mb_rad = cd["max_bend_rad"]
+                        n_nodes = len(p_cur)
+
                         p_cur[0] = targets[0].copy()
                         for ni in range(1, n_nodes):
                             seg_v = p_cur[ni] - p_cur[ni - 1]
@@ -476,39 +785,104 @@ def iter_simulate_and_bake_hair_physics(
 
                             rest_u = (targets[ni] - targets[ni - 1]).normalized()
                             dot_v = max(-1.0, min(1.0, d_u.dot(rest_u)))
-                            if dot_v < cos_max_bend:
+                            if dot_v < cos_mb:
                                 axis = rest_u.cross(d_u)
                                 if axis.length > 1e-6:
-                                    q_clamp = Quaternion(axis.normalized(), max_bend_rad)
+                                    q_clamp = Quaternion(axis.normalized(), mb_rad)
                                     d_u = (q_clamp @ rest_u).normalized()
 
                             p_cur[ni] = p_cur[ni - 1] + d_u * seg_lens[ni - 1]
+                            collided_normal = None
 
-                            if caps:
-                                for tag, ca, cb, crad in caps:
+                            # Fast Interpolated Capsules (Head/Face/Neck/Chest/Shoulders/Arms/Hands/Fingers)
+                            if caps_sub:
+                                for tag, ca, cb, crad in caps_sub:
                                     eff_r = cap_clr[ni].get(tag, crad)
                                     if eff_r <= 0.002:
                                         continue
+                                    # Check endpoint AND segment midpoint so middle of bone can't slice through nose/hand!
                                     d_c, n_c = _point_to_capsule_dist(p_cur[ni], ca, cb)
                                     if d_c < eff_r:
                                         p_cur[ni] = p_cur[ni] + n_c * (eff_r - d_c)
-                                        sv2 = p_cur[ni] - p_cur[ni - 1]
-                                        if sv2.length > 1e-6:
-                                            p_cur[ni] = p_cur[ni - 1] + sv2.normalized() * seg_lens[ni - 1]
+                                        collided_normal = n_c
+                                    mid_p = 0.5 * (p_cur[ni - 1] + p_cur[ni])
+                                    d_m, n_m = _point_to_capsule_dist(mid_p, ca, cb)
+                                    if d_m < eff_r * 0.92:
+                                        p_cur[ni] = p_cur[ni] + n_m * ((eff_r * 0.92 - d_m) * 1.15)
+                                        collided_normal = n_m
 
-                sim_frames.append([p.copy() for p in p_cur])
-                sim_done += 1
-                pct = 40.0 + 35.0 * (sim_done / float(total_sim_steps))
-                yield pct, f"Simulating {cname} ({fi + 1}/{n_frames})", fi + 1, n_frames
+                            # Exact Evaluated Body/Face/Hands Mesh Surface BVH (Zero Face/Shoulder/Hand Clip!)
+                            if do_bvh_this_iter:
+                                eff_m = bvh_clr[ni]
+                                pushed, hit_n = _bvh_push_outside(p_cur[ni], bvh_pack, eff_m)
+                                if pushed is not None:
+                                    p_cur[ni] = pushed
+                                    collided_normal = hit_n
+                                # Mid-segment surface check
+                                mid_p = 0.5 * (p_cur[ni - 1] + p_cur[ni])
+                                pushed_m, hit_nm = _bvh_push_outside(mid_p, bvh_pack, eff_m * 0.85)
+                                if pushed_m is not None:
+                                    p_cur[ni] = p_cur[ni] + (pushed_m - mid_p) * 1.15
+                                    collided_normal = hit_nm
 
-            cd["sim_pos"] = sim_frames
+                            if collided_normal is not None:
+                                # Re-enforce bone length while keeping node cleanly outside the collision surface!
+                                seg_l = seg_lens[ni - 1]
+                                sv2 = p_cur[ni] - p_cur[ni - 1]
+                                if sv2.length > 1e-6:
+                                    cand = p_cur[ni - 1] + sv2.normalized() * seg_l
+                                    if do_bvh_this_iter and bvh_pack is not None:
+                                        p_chk, n_chk = _bvh_push_outside(cand, bvh_pack, bvh_clr[ni])
+                                        if p_chk is not None and n_chk is not None:
+                                            # Slide tangentially along skin surface at exact bone length seg_l!
+                                            rel_v = p_chk - p_cur[ni - 1]
+                                            h_n = rel_v.dot(n_chk)
+                                            t_vec = rel_v - n_chk * h_n
+                                            rem2 = seg_l * seg_l - h_n * h_n
+                                            if rem2 > 1e-6 and t_vec.length > 1e-6:
+                                                cand = p_cur[ni - 1] + n_chk * h_n + t_vec.normalized() * math.sqrt(rem2)
+                                            else:
+                                                cand = p_chk
+                                    p_cur[ni] = cand
+                                # Gentle tangential sliding friction on skin/shoulders/hands (prevents jitter!)
+                                dv_slide = p_cur[ni] - p_prev[ni]
+                                vn = collided_normal * dv_slide.dot(collided_normal)
+                                vt = dv_slide - vn
+                                p_prev[ni] = p_cur[ni] - (vn + vt * 0.72)
 
-        # --- Pass 3 (75% -> 100%): Convert Simulated Positions -> Pose Quaternions & Bake Keyframes ---
+            if not is_preroll:
+                # Final strict per-frame outside-skin check before recording frame positions
+                for ci, cd in enumerate(chain_list):
+                    p_cur = p_cur_all[ci]
+                    if bvh_pack is not None:
+                        seg_lens = cd["seg_lens"]
+                        bvh_clr = cd["bvh_clr"]
+                        for ni in range(1, len(p_cur)):
+                            pushed, hit_n = _bvh_push_outside(p_cur[ni], bvh_pack, bvh_clr[ni])
+                            if pushed is not None and hit_n is not None:
+                                seg_l = seg_lens[ni - 1]
+                                rel_v = pushed - p_cur[ni - 1]
+                                h_n = rel_v.dot(hit_n)
+                                t_vec = rel_v - hit_n * h_n
+                                rem2 = seg_l * seg_l - h_n * h_n
+                                if rem2 > 1e-6 and t_vec.length > 1e-6:
+                                    p_cur[ni] = p_cur[ni - 1] + hit_n * h_n + t_vec.normalized() * math.sqrt(rem2)
+                                else:
+                                    p_cur[ni] = pushed
+                    cd["sim_pos"].append([p.copy() for p in p_cur])
+
+            pct = 38.0 + 40.0 * ((step_idx + 1) / float(max(1, total_sim_frames)))
+            if is_preroll:
+                yield pct, f"Pre-Roll Settling ({step_idx + 1}/{preroll})", step_idx + 1, total_sim_frames
+            else:
+                yield pct, f"Simulating {len(chain_list)} Strand(s) ({fi + 1}/{n_frames})", fi + 1, n_frames
+
+        # --- Pass 3 (78% -> 100%): Convert Simulated Positions -> Pose Quaternions (+ Natural Twist) & Bake ---
         for fi in range(n_frames):
             f = f0 + fi
             head_w = head_mws[fi]
 
-            for cname, cd in chain_data.items():
+            for cd in chain_list:
                 blist = cd["bones"]
                 rest_rels = cd["rest_rel"]
                 nodes = cd["sim_pos"][fi]
@@ -527,6 +901,15 @@ def iter_simulate_and_bake_hair_physics(
                         base_q = base_rot.to_quaternion()
                         q_local = base_q.inverted() @ q_delta_w @ base_q
                         q_local.normalize()
+
+                        # Natural axial twist coupling: subtle roll around bone +Y when swinging laterally!
+                        if twist_coupling > 1e-3:
+                            local_sim_dir = (base_rot.inverted() @ sim_dir_w).normalized()
+                            lat_x = max(-1.0, min(1.0, float(local_sim_dir.x)))
+                            twist_rad = max(-0.32, min(0.32, lat_x * 0.34 * twist_coupling))
+                            if abs(twist_rad) > 1e-4:
+                                q_local = q_local @ Quaternion(Vector((0.0, 1.0, 0.0)), twist_rad)
+                                q_local.normalize()
                     else:
                         q_local = Quaternion((1.0, 0.0, 0.0, 0.0))
 
@@ -536,11 +919,20 @@ def iter_simulate_and_bake_hair_physics(
 
                     parent_w = base_w @ q_local.to_matrix().to_4x4()
 
-            pct = 75.0 + 25.0 * ((fi + 1) / float(n_frames))
+            pct = 78.0 + 22.0 * ((fi + 1) / float(n_frames))
             yield pct, f"Baking Keyframes ({fi + 1}/{n_frames})", fi + 1, n_frames
 
         completed = True
     finally:
+        for mod_s, prev_vis in saved_subsurf:
+            try:
+                mod_s.show_viewport = prev_vis
+            except Exception:
+                pass
+        try:
+            arm_obj.data.pose_position = prev_pose_pos
+        except Exception:
+            pass
         if not completed:
             # Cancelled mid-bake: purge partial half-baked F-Curves and restore clean rest pose!
             _clear_hair_fcurves(arm_obj, all_hair_bones)
@@ -548,7 +940,18 @@ def iter_simulate_and_bake_hair_physics(
         scene.frame_set(orig_frame)
         context.view_layer.update()
 
-    msg = f"Baked Spring-Verlet hair physics on {len(chains)} chain(s) ({len(all_hair_bones)} bones, frames {f0}-{f1})."
+    feats = []
+    if body_obj is not None:
+        feats.append("Face/Body/Hands BVH")
+    if use_self_coll:
+        feats.append("Self-Collision")
+    if preroll > 0:
+        feats.append(f"Pre-Roll {preroll}f")
+    feat_str = f" [{', '.join(feats)}]" if feats else ""
+    msg = (
+        f"Baked Film Hair Physics on {len(chains)} chain(s) ({len(all_hair_bones)} bones, "
+        f"frames {f0}-{f1}){feat_str}."
+    )
     props.status_message = msg
     return True, msg
 
@@ -920,7 +1323,9 @@ def apply_hair_mesh_modifiers(
     props,
     remove: bool = False,
 ) -> Tuple[int, str]:
-    """Apply or remove non-destructive Corrective Smooth & Volume Inflate modifiers on hair meshes."""
+    """Apply or remove non-destructive Corrective Smooth, Volume Inflate & 0%-Clip Safety Shield on hair meshes."""
+    from .hair_wizard import apply_hair_safety_shield
+
     objs = [o for o in get_assigned_hair_objects(props, context.scene) if o.type == "MESH"]
     if not objs:
         # Fallback: check selected mesh objects if none assigned in Step 1 list
@@ -933,16 +1338,24 @@ def apply_hair_mesh_modifiers(
 
     smooth_val = float(getattr(props, "hair_mesh_corrective_smooth", 0.50))
     vol_val = float(getattr(props, "hair_mesh_volume_offset", 0.0))
+    use_shield = bool(getattr(props, "hair_outside_surface_shield", True))
+    body_obj = getattr(props, "body_mesh", None)
     touched = 0
 
     for obj in objs:
         if remove:
-            for mname in ("NovaCap_HairSmooth", "NovaCap_HairVolume"):
+            for mname in ("NovaCap_HairShield", "NovaCap_HairSmooth", "NovaCap_HairVolume"):
                 m = obj.modifiers.get(mname)
                 if m is not None:
                     obj.modifiers.remove(m)
             touched += 1
             continue
+
+        # 0. Optional 0%-Clip Outside-Surface Safety Shield (before Corrective Smooth!)
+        if use_shield and body_obj is not None and body_obj != obj:
+            apply_hair_safety_shield(obj, body_obj, props, remove=False)
+        else:
+            apply_hair_safety_shield(obj, body_obj, props, remove=True)
 
         # 1. Corrective Smooth (prevents sharp polygon creases during deep hair bends)
         sm = obj.modifiers.get("NovaCap_HairSmooth")
