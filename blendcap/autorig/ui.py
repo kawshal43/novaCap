@@ -1,9 +1,13 @@
-"""Nova Cap Smart Auto-Rig UI Panel (Auto-Rig Pro style workflow inside the Nova Cap sidebar tab)."""
+"""Nova Cap Smart Auto-Rig & Hair Modification UI Panels (inside the Nova Cap sidebar tab)."""
 from __future__ import annotations
 
 import bpy
 
-from .hair_physics import discover_hair_chains
+from .hair_physics import (
+    _resolve_active_hair_rig,
+    discover_hair_chains,
+    hair_sim_progress_state,
+)
 from .hair_rig import count_hair_marker_chains, get_assigned_hair_objects, get_selected_hair_objects
 from .markers import count_markers, get_marker_pos
 
@@ -18,6 +22,37 @@ def _marker_btn(layout, key: str, label: str):
     )
     op.marker_key = key
     op.guided = False
+
+
+def _draw_hair_sim_controls(layout, props, show_secondary: bool = True):
+    """Draw either the live baking % progress bar + ESC Cancel button, or the Simulate buttons."""
+    if hair_sim_progress_state.get("running"):
+        pct = float(hair_sim_progress_state.get("progress", 0.0))
+        stage = str(hair_sim_progress_state.get("stage", "Simulating..."))
+        eta = float(hair_sim_progress_state.get("eta_sec", -1.0))
+        eta_txt = f" · ~{int(eta)}s" if eta >= 1.0 else ""
+        bar_txt = f"{pct:.0f}% · {stage}{eta_txt}"
+
+        row_p = layout.row()
+        row_p.scale_y = 1.45
+        try:
+            row_p.progress(factor=max(0.0, min(1.0, pct / 100.0)), type="BAR", text=bar_txt)
+        except (AttributeError, TypeError):
+            row_p.label(text=bar_txt, icon="SORTTIME")
+
+        row_c = layout.row()
+        row_c.scale_y = 1.2
+        row_c.alert = True
+        row_c.operator("novacap.autorig_cancel_hair_sim", text="Cancel Hair Sim (ESC)", icon="CANCEL")
+        return
+
+    col_sim = layout.column(align=True)
+    col_sim.scale_y = 1.2
+    col_sim.operator("novacap.autorig_bake_hair_physics", text="Simulate & Bake Hair Physics", icon="PLAY")
+    if show_secondary:
+        row_sim2 = layout.row(align=True)
+        row_sim2.operator("novacap.autorig_bake_hair_cloth", text="Cloth-Proxy Bake", icon="MOD_CLOTH")
+        row_sim2.operator("novacap.autorig_clear_hair_sim", text="Clear Sim", icon="X")
 
 
 class NOVACAP_UL_hair_meshes(bpy.types.UIList):
@@ -35,6 +70,22 @@ class NOVACAP_UL_hair_meshes(bpy.types.UIList):
                 row.label(text="Curves")
         else:
             layout.prop(item, "mesh", text="", icon="STRANDS")
+
+
+class NOVACAP_UL_hair_chains(bpy.types.UIList):
+    """UIList showing per-chain Hair_* bone chains with enable toggle and stiffness/gravity multipliers."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        sub_lbl = row.row(align=True)
+        sub_lbl.enabled = bool(item.enabled)
+        sub_lbl.label(text=f"{item.chain_name} ({item.bone_count}b)", icon="BONE_DATA")
+        sub_val = row.row(align=True)
+        sub_val.enabled = bool(item.enabled)
+        sub_val.scale_x = 0.55
+        sub_val.prop(item, "stiffness_mult", text="S")
+        sub_val.prop(item, "gravity_mult", text="G")
 
 
 class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
@@ -186,7 +237,7 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
 
         # --- STEP 4: WOMEN'S / LONG HAIR RIGGING & BUILT-IN PHYSICS ---
         box4 = layout.box()
-        active_rig = props.generated_rig if (props.generated_rig and props.generated_rig.name in context.scene.objects) else None
+        active_rig = _resolve_active_hair_rig(context)
         n_chains = len(discover_hair_chains(active_rig)) if active_rig else 0
         n_guides = count_hair_marker_chains(context.scene)
         n_sel_hair = len(get_selected_hair_objects(context, props))
@@ -238,15 +289,121 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
             row_col.prop(props, "hair_body_collision", text="Body Collision")
             row_col.prop(props, "hair_substeps", text="Steps")
 
-            col_sim = box4.column(align=True)
-            col_sim.scale_y = 1.2
-            col_sim.operator("novacap.autorig_bake_hair_physics", text="Simulate & Bake Hair Physics", icon="PLAY")
-            row_sim2 = box4.row(align=True)
-            row_sim2.operator("novacap.autorig_bake_hair_cloth", text="Cloth-Proxy Bake", icon="MOD_CLOTH")
-            row_sim2.operator("novacap.autorig_clear_hair_sim", text="Clear Sim", icon="X")
+            # Live % Progress Bar + ESC Cancel while simulating, or Simulate buttons when idle!
+            _draw_hair_sim_controls(box4, props, show_secondary=True)
 
         if props.status_message:
             st = layout.box()
             msg = props.status_message
             for part in msg.split(" | "):
                 st.label(text=part, icon="INFO")
+
+
+class VIEW3D_PT_novacap_hair_modify(bpy.types.Panel):
+    """Dedicated Hair Modification Panel: per-chain tuning, wind/limits, post-bake sculpting & mesh smooth."""
+
+    bl_label = "Hair Modification"
+    bl_idname = "VIEW3D_PT_novacap_hair_modify"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Nova Cap"
+    bl_order = 2
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.novacap_autorig
+        active_rig = _resolve_active_hair_rig(context)
+        chains = discover_hair_chains(active_rig) if active_rig else {}
+        n_chains = len(chains)
+
+        # --- 1. HAIR CHAINS & BONE SELECTION ---
+        box_c = layout.box()
+        hdr_c = box_c.row(align=True)
+        hdr_c.label(text=f"1. Hair Chains ({n_chains})", icon="STRANDS")
+        hdr_c.operator("novacap.hair_sync_chains", text="Refresh", icon="FILE_REFRESH")
+
+        if len(props.hair_chains) > 0:
+            box_c.template_list(
+                "NOVACAP_UL_hair_chains", "",
+                props, "hair_chains",
+                props, "hair_chains_index",
+                rows=2,
+                maxrows=5,
+            )
+        elif n_chains > 0:
+            box_c.label(text=f"{n_chains} chain(s) detected — click Refresh to customize per chain.", icon="INFO")
+        else:
+            box_c.label(text="No Hair_* chains on rig yet (build in Smart Auto-Rig).", icon="INFO")
+
+        row_sel = box_c.row(align=True)
+        op_s1 = row_sel.operator("novacap.hair_select_bones", text="Select Chain", icon="RESTRICT_SELECT_OFF")
+        op_s1.mode = "ACTIVE"
+        op_sa = row_sel.operator("novacap.hair_select_bones", text="Select All", icon="GROUP_BONE")
+        op_sa.mode = "ALL"
+        row_sel2 = box_c.row(align=True)
+        row_sel2.operator("novacap.hair_toggle_bones_vis", text="Show/Hide Bones", icon="HIDE_OFF")
+        row_sel2.operator("novacap.hair_reset_pose", text="Reset Pose", icon="LOOP_BACK")
+
+        # --- 2. SIMULATION RANGE, BEND LIMITS & WIND ---
+        box_t = layout.box()
+        box_t.label(text="2. Physics Limits, Range & Wind", icon="MOD_WIND")
+
+        box_t.prop(props, "hair_use_custom_range", text="Custom Simulation Frame Range")
+        if props.hair_use_custom_range:
+            row_fr = box_t.row(align=True)
+            row_fr.prop(props, "hair_frame_start")
+            row_fr.prop(props, "hair_frame_end")
+
+        grid_lim = box_t.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid_lim.prop(props, "hair_max_bend_deg")
+        grid_lim.prop(props, "hair_bangs_bend_deg")
+        grid_lim.prop(props, "hair_root_pin")
+        grid_lim.prop(props, "hair_collision_margin", text="Coll. Margin")
+
+        grid_w = box_t.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid_w.prop(props, "hair_wind_strength", text="Wind Power")
+        grid_w.prop(props, "hair_wind_turbulence", text="Gusts")
+        box_t.prop(props, "hair_wind_dir", text="Wind Dir")
+
+        row_wp = box_t.row(align=True)
+        for key, lbl in (("LEFT", "Left"), ("RIGHT", "Right"), ("BACK", "Back"), ("FRONT", "Front")):
+            op_w = row_wp.operator("novacap.hair_set_wind_preset", text=lbl)
+            op_w.direction = key
+
+        # --- 3. POST-BAKE ANIMATION SCULPTING (INSTANT, NO RE-SIM!) ---
+        box_a = layout.box()
+        box_a.label(text="3. Post-Bake Motion Sculpt (Instant)", icon="IPO_BEZIER")
+
+        row_amp = box_a.row(align=True)
+        row_amp.prop(props, "hair_mod_amplitude")
+        row_amp.operator("novacap.hair_modify_amplitude", text="Apply", icon="CHECKMARK")
+
+        row_whip = box_a.row(align=True)
+        row_whip.prop(props, "hair_mod_tip_whip")
+        row_whip.operator("novacap.hair_modify_tip_whip", text="Apply", icon="CHECKMARK")
+
+        row_sm = box_a.row(align=True)
+        row_sm.prop(props, "hair_mod_smooth_passes")
+        row_sm.operator("novacap.hair_modify_smooth", text="Smooth", icon="SMOOTHCURVE")
+
+        row_sh = box_a.row(align=True)
+        row_sh.prop(props, "hair_mod_time_shift")
+        row_sh.operator("novacap.hair_modify_time_shift", text="Shift", icon="TIME")
+
+        # --- 4. HAIR MESH DEFORMATION & VOLUME ---
+        box_m = layout.box()
+        box_m.label(text="4. Hair Mesh Smooth & Volume", icon="MOD_SMOOTH")
+        grid_m = box_m.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid_m.prop(props, "hair_mesh_corrective_smooth")
+        grid_m.prop(props, "hair_mesh_volume_offset")
+
+        row_mb = box_m.row(align=True)
+        op_ma = row_mb.operator("novacap.hair_apply_mesh_modifiers", text="Apply to Hair Mesh", icon="MODIFIER")
+        op_ma.remove = False
+        op_mr = row_mb.operator("novacap.hair_apply_mesh_modifiers", text="Remove", icon="X")
+        op_mr.remove = True
+
+        # --- LIVE SIMULATE & PROGRESS BAR ---
+        box_run = layout.box()
+        _draw_hair_sim_controls(box_run, props, show_secondary=True)

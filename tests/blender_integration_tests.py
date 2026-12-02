@@ -60,13 +60,27 @@ def run_all():
         "novacap.autorig_auto_mark_hair",
         "novacap.autorig_quick_rig_selected_hair",
         "novacap.autorig_bake_hair_physics",
+        "novacap.autorig_bake_hair_cloth",
+        "novacap.autorig_cancel_hair_sim",
         "novacap.autorig_clear_hair_sim",
+        "novacap.hair_sync_chains",
+        "novacap.hair_select_bones",
+        "novacap.hair_toggle_bones_vis",
+        "novacap.hair_set_wind_preset",
+        "novacap.hair_modify_amplitude",
+        "novacap.hair_modify_tip_whip",
+        "novacap.hair_modify_smooth",
+        "novacap.hair_modify_time_shift",
+        "novacap.hair_apply_mesh_modifiers",
+        "novacap.hair_reset_pose",
         "blendcap.retarget_apply",
         "blendcap.import_bvh",
     ):
         cat, name = op_path.split(".")
         exists = hasattr(getattr(bpy.ops, cat, None), name)
         check(exists, f"Operator bpy.ops.{op_path} registered")
+    check(hasattr(bpy.types, "VIEW3D_PT_novacap_hair_modify"), "Panel VIEW3D_PT_novacap_hair_modify registered")
+    check(hasattr(bpy.types, "NOVACAP_UL_hair_chains"), "UIList NOVACAP_UL_hair_chains registered")
 
     # ── TEST 2: Clean Character Setup + Smart Auto-Rig + Studio Facial Skinning ──
     print("\n=== [2] Smart Auto-Rig & Studio 2-Pass Facial Skinning ===")
@@ -85,6 +99,7 @@ def run_all():
                 if m.type == "ARMATURE":
                     o.modifiers.remove(m)
             o.vertex_groups.clear()
+    bpy.context.view_layer.update()
 
     det = markers.auto_detect_character_meshes(bpy.context)
     props = scene.novacap_autorig
@@ -150,23 +165,173 @@ def run_all():
     ok_g, msg_g, hb_names = hair_rig.generate_hair_bones_on_armature(bpy.context, arm_obj)
     check(ok_g and len(hb_names) >= 3, f"generate_hair_bones_on_armature: {msg_g} ({len(hb_names)} bones)")
 
-    # Bake short 20-frame hair spring physics simulation & then clear cleanly
+    # Bake short 20-frame hair spring physics simulation, test live % progress, ESC cancel & Hair Modification panel!
     scene.frame_start = 1
     scene.frame_end = 20
+    scene.frame_set(7)
     # Add mild head nod on frames 1..20 so spring physics has real inertia to simulate
     head_pb = arm_obj.pose.bones["Head"]
     head_pb.rotation_mode = "XYZ"
-    for f, ang in ((1, 0.0), (10, 0.35), (20, -0.25)):
+    for f, ang in ((1, 0.0), (10, 0.45), (20, -0.35)):
         head_pb.rotation_euler = (ang, 0.0, 0.0)
         head_pb.keyframe_insert(data_path="rotation_euler", frame=f)
-
-    ok_p, msg_p = hair_physics.simulate_and_bake_hair_physics(bpy.context, arm_obj, frame_start=1, frame_end=20)
-    check(ok_p, f"simulate_and_bake_hair_physics: {msg_p}")
 
     chains_disc = hair_physics.discover_hair_chains(arm_obj)
     check(len(chains_disc) >= 1, f"discover_hair_chains found {len(chains_disc)} chain(s)")
     all_h_bones = [b for ch in chains_disc.values() for b in ch]
-    hair_physics._clear_hair_fcurves(arm_obj, all_h_bones)
+
+    # 3a. Sync Hair Chains list for Hair Modification panel
+    res_sync = bpy.ops.novacap.hair_sync_chains()
+    check(res_sync == {"FINISHED"} and len(props.hair_chains) == len(chains_disc),
+          f"novacap.hair_sync_chains synced {len(props.hair_chains)} chain(s) into UIList")
+
+    # 3b. Spring-Verlet live % progress + ESC cancel cleanup (close generator mid-bake!)
+    verlet_pcts = []
+    gen_v = hair_physics.iter_simulate_and_bake_hair_physics(bpy.context, arm_obj, frame_start=1, frame_end=20)
+    try:
+        for pct, _stage, _done, _tot in gen_v:
+            verlet_pcts.append(float(pct))
+            if pct >= 45.0:
+                break
+    finally:
+        gen_v.close()
+    check(
+        len(verlet_pcts) >= 3 and verlet_pcts[0] >= 0.0 and verlet_pcts[-1] >= 45.0 and verlet_pcts[-1] < 100.0
+        and all(verlet_pcts[i] <= verlet_pcts[i + 1] + 1e-6 for i in range(len(verlet_pcts) - 1)),
+        f"Spring-Verlet incremental progress monotonic before ESC cancel ({verlet_pcts[0] if verlet_pcts else -1:.1f}% -> {verlet_pcts[-1] if verlet_pcts else -1:.1f}%)",
+    )
+    check(scene.frame_current == 7, f"Spring-Verlet ESC cancel restored scene.frame_current ({scene.frame_current} == 7)")
+    leftover_v_fcs = [
+        fc for fcs in hair_physics._get_action_fcurve_collections(arm_obj)
+        for fc in fcs if any(f'pose.bones["{bn}"].' in fc.data_path for bn in all_h_bones)
+    ]
+    check(len(leftover_v_fcs) == 0, f"Spring-Verlet ESC cancel purged partial Hair F-Curves (leftover={len(leftover_v_fcs)})")
+
+    # 3c. Cloth-Proxy live % progress + ESC cancel cleanup (close generator after frame 3!)
+    cloth_pcts = []
+    gen_c = hair_physics.iter_simulate_and_bake_hair_cloth_proxy(bpy.context, arm_obj, frame_start=1, frame_end=20)
+    try:
+        for pct, _stage, _done, _tot in gen_c:
+            cloth_pcts.append(float(pct))
+            if len(cloth_pcts) >= 5 and pct > 10.0:
+                break
+    finally:
+        gen_c.close()
+    check(
+        len(cloth_pcts) >= 3 and cloth_pcts[-1] > 5.0 and cloth_pcts[-1] < 100.0,
+        f"Cloth-Proxy incremental progress advanced before ESC cancel ({cloth_pcts[0] if cloth_pcts else -1:.1f}% -> {cloth_pcts[-1] if cloth_pcts else -1:.1f}%)",
+    )
+    check(scene.frame_current == 7, f"Cloth-Proxy ESC cancel restored scene.frame_current ({scene.frame_current} == 7)")
+    leftover_cloth_objs = [o.name for o in bpy.data.objects if o.name.startswith(("NC_HairCloth_", "NC_HairTgt_"))]
+    leftover_cloth_cons = [
+        c.name for bn in all_h_bones if bn in arm_obj.pose.bones
+        for c in arm_obj.pose.bones[bn].constraints if c.name == "NC_HairClothTrack"
+    ]
+    leftover_coll_mods = [
+        o.name for o in bpy.data.objects
+        if o.type == "MESH" and o.modifiers.get("NovaCap_TempHairCollision") is not None
+    ]
+    check(
+        len(leftover_cloth_objs) == 0 and len(leftover_cloth_cons) == 0 and len(leftover_coll_mods) == 0,
+        f"Cloth-Proxy ESC cancel purged all temp proxies/constraints/collision "
+        f"(objs={leftover_cloth_objs}, cons={leftover_cloth_cons}, coll={leftover_coll_mods})",
+    )
+
+    # 3d. Full Spring-Verlet bake with Hair Modification overrides (custom range, bend limit, wind preset & turbulence)
+    props.hair_use_custom_range = True
+    props.hair_frame_start = 1
+    props.hair_frame_end = 20
+    props.hair_max_bend_deg = 65.0
+    props.hair_wind_turbulence = 0.6
+    props.hair_root_pin = 1.2
+    check(bpy.ops.novacap.hair_set_wind_preset(direction="BACK") == {"FINISHED"}, "novacap.hair_set_wind_preset(BACK) succeeded")
+    full_pcts = []
+    ok_p, msg_p = False, ""
+    gen_full = hair_physics.iter_simulate_and_bake_hair_physics(bpy.context, arm_obj)
+    try:
+        while True:
+            pct, _stage, _done, _tot = next(gen_full)
+            full_pcts.append(float(pct))
+    except StopIteration as stop:
+        if isinstance(stop.value, tuple) and len(stop.value) == 2:
+            ok_p, msg_p = bool(stop.value[0]), str(stop.value[1])
+    check(ok_p and full_pcts and full_pcts[-1] >= 99.9, f"Full Spring-Verlet bake reached 100%: {msg_p}")
+
+    def _max_hair_rot_angle():
+        from mathutils import Quaternion as _Q
+        mx = 0.0
+        for bn in all_h_bones:
+            fc_map = hair_physics._get_bone_quat_fcurves(arm_obj, bn)
+            if not fc_map:
+                continue
+            for kp_idx in range(len(fc_map[0].keyframe_points)):
+                q = _Q((fc_map[0].keyframe_points[kp_idx].co.y,
+                        fc_map[1].keyframe_points[kp_idx].co.y,
+                        fc_map[2].keyframe_points[kp_idx].co.y,
+                        fc_map[3].keyframe_points[kp_idx].co.y))
+                check_finite = all(math.isfinite(c) for c in q)
+                if not check_finite:
+                    return float("nan")
+                ang = abs(q.normalized().angle)
+                if ang > mx:
+                    mx = ang
+        return mx
+
+    ang_orig = _max_hair_rot_angle()
+    check(math.isfinite(ang_orig) and ang_orig > 0.01, f"Baked Hair_* max deflection angle = {math.degrees(ang_orig):.2f}° (>0.5°)")
+
+    # 3e. Hair Modification Panel Post-Bake Operators (Amplitude, Tip Whip, Smooth, Time Shift, Mesh Modifiers, Bone Controls)
+    props.hair_mod_amplitude = 0.50
+    check(bpy.ops.novacap.hair_modify_amplitude() == {"FINISHED"}, "novacap.hair_modify_amplitude (0.5x) finished")
+    ang_half = _max_hair_rot_angle()
+    check(
+        math.isfinite(ang_half) and abs(ang_half - 0.5 * ang_orig) < max(0.05, 0.12 * ang_orig),
+        f"Amplitude 0.5x scaled hair deflection cleanly ({math.degrees(ang_orig):.2f}° -> {math.degrees(ang_half):.2f}°)",
+    )
+
+    props.hair_mod_tip_whip = 1.60
+    check(bpy.ops.novacap.hair_modify_tip_whip() == {"FINISHED"}, "novacap.hair_modify_tip_whip (1.6x) finished")
+    check(math.isfinite(_max_hair_rot_angle()), "Tip Whip produced finite quaternions")
+
+    props.hair_mod_smooth_passes = 3
+    check(bpy.ops.novacap.hair_modify_smooth() == {"FINISHED"}, "novacap.hair_modify_smooth (3 passes) finished")
+    check(math.isfinite(_max_hair_rot_angle()), "Smooth Curves produced finite quaternions")
+
+    props.hair_mod_time_shift = 4
+    check(bpy.ops.novacap.hair_modify_time_shift() == {"FINISHED"}, "novacap.hair_modify_time_shift (+4f) finished")
+    first_fc = hair_physics._get_bone_quat_fcurves(arm_obj, all_h_bones[0])
+    shifted_f0 = float(first_fc[0].keyframe_points[0].co.x) if first_fc else -999.0
+    check(abs(shifted_f0 - 5.0) < 1e-3, f"Time Shift +4 moved first Hair keyframe 1.0 -> {shifted_f0:.1f}")
+
+    # Hair Mesh Smooth & Volume modifiers (assign Double_high if not yet in hair list)
+    markers.safe_deselect_all(bpy.context)
+    hair_obj.select_set(True)
+    bpy.context.view_layer.objects.active = hair_obj
+    props.hair_mesh_corrective_smooth = 0.60
+    props.hair_mesh_volume_offset = 0.005
+    check(bpy.ops.novacap.hair_apply_mesh_modifiers(remove=False) == {"FINISHED"}, "novacap.hair_apply_mesh_modifiers(apply) finished")
+    check(
+        hair_obj.modifiers.get("NovaCap_HairSmooth") is not None and hair_obj.modifiers.get("NovaCap_HairVolume") is not None,
+        "Added NovaCap_HairSmooth & NovaCap_HairVolume modifiers on Double_high",
+    )
+    check(bpy.ops.novacap.hair_apply_mesh_modifiers(remove=True) == {"FINISHED"}, "novacap.hair_apply_mesh_modifiers(remove) finished")
+    check(
+        hair_obj.modifiers.get("NovaCap_HairSmooth") is None and hair_obj.modifiers.get("NovaCap_HairVolume") is None,
+        "Cleanly removed Hair mesh modifiers on Double_high",
+    )
+
+    # Bone select, visibility toggle, pose reset, and Clear Sim operator
+    check(bpy.ops.novacap.hair_select_bones(mode="ALL") == {"FINISHED"}, "novacap.hair_select_bones(ALL) finished")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    check(bpy.ops.novacap.hair_toggle_bones_vis() == {"FINISHED"}, "novacap.hair_toggle_bones_vis (hide) finished")
+    check(bpy.ops.novacap.hair_toggle_bones_vis() == {"FINISHED"}, "novacap.hair_toggle_bones_vis (show) finished")
+    check(bpy.ops.novacap.hair_reset_pose() == {"FINISHED"}, "novacap.hair_reset_pose finished")
+    check(bpy.ops.novacap.autorig_clear_hair_sim() == {"FINISHED"}, "novacap.autorig_clear_hair_sim finished")
+
+    props.hair_use_custom_range = False
+    props.hair_mod_amplitude = 1.0
+    props.hair_mod_tip_whip = 1.0
+    props.hair_mod_time_shift = 0
     # Also clear test head nod action cleanly
     arm_obj.animation_data_clear()
     for pb in arm_obj.pose.bones:

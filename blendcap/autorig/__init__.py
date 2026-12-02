@@ -1,9 +1,9 @@
-"""Nova Cap Smart Auto-Rigger package (Body, 30 Fingers, Face/Mouth & Dynamic Hair Rig + Physics)."""
+"""Nova Cap Smart Auto-Rigger package (Body, 30 Fingers, Face/Mouth & Dynamic Hair Rig + Physics + Modification)."""
 from __future__ import annotations
 
 import bpy
 
-from .props import NovaCapHairMeshItem, NovaCapAutoRigProperties
+from .props import NovaCapHairMeshItem, NovaCapHairChainItem, NovaCapAutoRigProperties
 from .markers import (
     NOVACAP_OT_autorig_detect_meshes,
     NOVACAP_OT_autorig_auto_markers,
@@ -28,14 +28,32 @@ from .hair_rig import (
 from .hair_physics import (
     NOVACAP_OT_autorig_bake_hair_physics,
     NOVACAP_OT_autorig_bake_hair_cloth,
+    NOVACAP_OT_autorig_cancel_hair_sim,
     NOVACAP_OT_autorig_clear_hair_sim,
+    NOVACAP_OT_hair_sync_chains,
+    NOVACAP_OT_hair_select_bones,
+    NOVACAP_OT_hair_toggle_bones_vis,
+    NOVACAP_OT_hair_set_wind_preset,
+    NOVACAP_OT_hair_modify_amplitude,
+    NOVACAP_OT_hair_modify_tip_whip,
+    NOVACAP_OT_hair_modify_smooth,
+    NOVACAP_OT_hair_modify_time_shift,
+    NOVACAP_OT_hair_apply_mesh_modifiers,
+    NOVACAP_OT_hair_reset_pose,
 )
-from .ui import NOVACAP_UL_hair_meshes, VIEW3D_PT_novacap_autorig
+from .ui import (
+    NOVACAP_UL_hair_meshes,
+    NOVACAP_UL_hair_chains,
+    VIEW3D_PT_novacap_autorig,
+    VIEW3D_PT_novacap_hair_modify,
+)
 
 CLASSES = (
     NovaCapHairMeshItem,
+    NovaCapHairChainItem,
     NovaCapAutoRigProperties,
     NOVACAP_UL_hair_meshes,
+    NOVACAP_UL_hair_chains,
     NOVACAP_OT_autorig_detect_meshes,
     NOVACAP_OT_autorig_auto_markers,
     NOVACAP_OT_autorig_clear_markers,
@@ -53,8 +71,20 @@ CLASSES = (
     NOVACAP_OT_autorig_draw_hair_chain,
     NOVACAP_OT_autorig_bake_hair_physics,
     NOVACAP_OT_autorig_bake_hair_cloth,
+    NOVACAP_OT_autorig_cancel_hair_sim,
     NOVACAP_OT_autorig_clear_hair_sim,
+    NOVACAP_OT_hair_sync_chains,
+    NOVACAP_OT_hair_select_bones,
+    NOVACAP_OT_hair_toggle_bones_vis,
+    NOVACAP_OT_hair_set_wind_preset,
+    NOVACAP_OT_hair_modify_amplitude,
+    NOVACAP_OT_hair_modify_tip_whip,
+    NOVACAP_OT_hair_modify_smooth,
+    NOVACAP_OT_hair_modify_time_shift,
+    NOVACAP_OT_hair_apply_mesh_modifiers,
+    NOVACAP_OT_hair_reset_pose,
     VIEW3D_PT_novacap_autorig,
+    VIEW3D_PT_novacap_hair_modify,
 )
 
 

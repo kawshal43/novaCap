@@ -966,16 +966,21 @@ def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
             continue
 
         all_finger_vg_idxs = set(vg_to_finger.keys())
+        max_finger_len = max(
+            ((ch[-1][3] - ch[0][2]).length for ch in finger_chains.values()),
+            default=0.075,
+        )
+        max_finger_dist = max(0.032, 0.55 * max_finger_len)
 
         for v in mesh.vertices:
             cur_w: Dict[int, float] = {}
-            has_finger = False
+            finger_w_sum = 0.0
             for g in v.groups:
                 if g.weight > 1e-4:
                     cur_w[g.group] = g.weight
                     if g.group in all_finger_vg_idxs:
-                        has_finger = True
-            if not has_finger:
+                        finger_w_sum += g.weight
+            if finger_w_sum <= 1e-4:
                 continue
 
             p = mw_mesh @ v.co
@@ -995,6 +1000,22 @@ def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
                     _, best_t_chain = _point_seg_dist_and_t(p, chain[0][2], chain[-1][3])
 
             if best_fn is None:
+                continue
+
+            # Guard: vertices far outside the hand must NEVER be hijacked by stray finger heat bleed!
+            if best_d > max_finger_dist:
+                if finger_w_sum < 0.20:
+                    stripped = False
+                    for gi in list(cur_w.keys()):
+                        if gi in all_finger_vg_idxs:
+                            vgroups[gi].remove([v.index])
+                            cur_w.pop(gi, None)
+                            stripped = True
+                    if stripped and cur_w:
+                        tot = sum(cur_w.values())
+                        if tot > 1e-6:
+                            for gi, wt in cur_w.items():
+                                vgroups[gi].add([v.index], wt / tot, "REPLACE")
                 continue
 
             best_chain = finger_chains[best_fn]
@@ -1031,7 +1052,7 @@ def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
                 cur_w.pop(hand_vg.index, None)
                 changed = True
 
-            if best_t_chain >= 0.14:
+            if best_t_chain >= 0.14 and best_d <= 0.40 * max_finger_len:
                 best_sum = sum(cur_w.get(gi, 0.0) for gi in best_vgs)
                 if best_sum < 0.25:
                     # Vertex was misassigned by heat diffusion -> assign clean smooth phalanx weights!
@@ -1070,14 +1091,12 @@ def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
         v_own_finger: Dict[int, str] = {}
         v_is_shaft: Dict[int, bool] = {}
         for v in mesh.vertices:
-            has_f = False
+            f_sum = 0.0
             for g in v.groups:
                 if g.weight > 1e-4 and g.group in all_finger_vg_idxs:
-                    has_f = True
-                    break
-            if not has_f:
+                    f_sum += g.weight
+            if f_sum < 0.08:
                 continue
-            hand_verts_set.add(v.index)
             p = mw_mesh @ v.co
             b_fn, b_d, b_t = None, 1e9, 0.0
             for fn, chain in finger_chains.items():
@@ -1086,7 +1105,8 @@ def _isolate_finger_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Objec
                     b_d = d_min
                     b_fn = fn
                     _, b_t = _point_seg_dist_and_t(p, chain[0][2], chain[-1][3])
-            if b_fn is not None:
+            if b_fn is not None and b_d <= max_finger_dist:
+                hand_verts_set.add(v.index)
                 v_own_finger[v.index] = b_fn
                 v_is_shaft[v.index] = (b_t >= 0.20)
 

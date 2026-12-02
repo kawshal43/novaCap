@@ -560,6 +560,10 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     """Analyze the character mesh cross-sections + eye/teeth/tongue geometry and place all Smart Markers."""
     scene = context.scene
     props = scene.novacap_autorig
+    try:
+        context.view_layer.update()
+    except Exception:
+        pass
     body = props.body_mesh
     if body is None or body.type != "MESH":
         auto_detect_character_meshes(context)

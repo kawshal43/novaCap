@@ -674,6 +674,8 @@ def build_novacap_rig(context) -> Tuple[bool, str, Optional[bpy.types.Object]]:
             ok_h, _, h_bones = generate_hair_bones_on_armature(context, arm_obj)
             if ok_h and h_bones:
                 hair_note = f" incl. {len(h_bones)} Hair bones"
+                from .hair_physics import sync_hair_chains_list
+                sync_hair_chains_list(arm_obj, props)
 
     n_bones = len(arm_data.bones)
     msg = f"Generated '{arm_obj.name}' ({n_bones} native Nova Cap bones{hair_note}). Tweak in Edit Mode or click Bind & Auto-Weight."

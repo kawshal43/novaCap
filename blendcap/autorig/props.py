@@ -43,6 +43,39 @@ class NovaCapHairMeshItem(bpy.types.PropertyGroup):
     )
 
 
+class NovaCapHairChainItem(bpy.types.PropertyGroup):
+    """Per-chain hair simulation & modification settings (discovered from Hair_* bones)."""
+
+    chain_name: bpy.props.StringProperty(  # type: ignore
+        name="Chain",
+        default="",
+        description="Discovered Hair_* bone chain identifier",
+    )
+    bone_count: bpy.props.IntProperty(  # type: ignore
+        name="Bones",
+        default=0,
+    )
+    enabled: bpy.props.BoolProperty(  # type: ignore
+        name="Simulate",
+        default=True,
+        description="Include this hair chain when simulating & modifying hair physics",
+    )
+    stiffness_mult: bpy.props.FloatProperty(  # type: ignore
+        name="Stiffness ×",
+        default=1.0,
+        min=0.1,
+        max=3.0,
+        description="Per-chain stiffness multiplier relative to global Stiffness",
+    )
+    gravity_mult: bpy.props.FloatProperty(  # type: ignore
+        name="Gravity ×",
+        default=1.0,
+        min=0.0,
+        max=3.0,
+        description="Per-chain gravity multiplier relative to global Gravity",
+    )
+
+
 class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
     """Per-scene settings for Nova Cap Smart Marker Auto-Rigging."""
 
@@ -292,6 +325,109 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
         min=1,
         max=10,
         description="Physics substeps per frame (higher = smoother stability during fast head turns)",
+    )
+
+    # --- Hair Modification Panel Properties ---
+    hair_chains: bpy.props.CollectionProperty(  # type: ignore
+        type=NovaCapHairChainItem,
+        name="Hair Chains",
+        description="Per-chain physics & modification overrides for Hair_* chains",
+    )
+    hair_chains_index: bpy.props.IntProperty(  # type: ignore
+        name="Active Chain Index",
+        default=0,
+    )
+    hair_use_custom_range: bpy.props.BoolProperty(  # type: ignore
+        name="Custom Frame Range",
+        default=False,
+        description="Simulate & bake hair only across a custom Start/End frame range instead of the full scene timeline",
+    )
+    hair_frame_start: bpy.props.IntProperty(  # type: ignore
+        name="Start",
+        default=1,
+        min=0,
+        description="Custom simulation start frame",
+    )
+    hair_frame_end: bpy.props.IntProperty(  # type: ignore
+        name="End",
+        default=250,
+        min=1,
+        description="Custom simulation end frame",
+    )
+    hair_max_bend_deg: bpy.props.FloatProperty(  # type: ignore
+        name="Max Bend (°)",
+        default=74.0,
+        min=10.0,
+        max=120.0,
+        precision=1,
+        description="Maximum bend cone angle in degrees for main hair chains relative to sculpted rest pose",
+    )
+    hair_bangs_bend_deg: bpy.props.FloatProperty(  # type: ignore
+        name="Bangs Bend (°)",
+        default=40.0,
+        min=5.0,
+        max=90.0,
+        precision=1,
+        description="Maximum bend cone angle in degrees for bangs/fringe chains",
+    )
+    hair_wind_turbulence: bpy.props.FloatProperty(  # type: ignore
+        name="Wind Gusts",
+        default=0.40,
+        min=0.0,
+        max=2.0,
+        description="Organic gust turbulence modulation on wind force",
+    )
+    hair_root_pin: bpy.props.FloatProperty(  # type: ignore
+        name="Root Pin",
+        default=1.0,
+        min=0.2,
+        max=2.5,
+        description="Extra spring stiffness near the scalp root (higher = tighter hairline, looser tips)",
+    )
+    # Post-bake animation curve modifiers (instant tweaks without re-simulating!)
+    hair_mod_amplitude: bpy.props.FloatProperty(  # type: ignore
+        name="Motion Scale",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        description="Scale baked hair rotation amplitude (0.5 = subtler motion, 1.5 = bigger bounce)",
+    )
+    hair_mod_smooth_passes: bpy.props.IntProperty(  # type: ignore
+        name="Smooth Passes",
+        default=2,
+        min=1,
+        max=12,
+        description="Number of quaternion smoothing passes on baked hair keyframes",
+    )
+    hair_mod_time_shift: bpy.props.IntProperty(  # type: ignore
+        name="Time Shift (f)",
+        default=0,
+        min=-30,
+        max=30,
+        description="Shift baked hair keyframes forward (+) or backward (-) in frames to tune drag/follow-through",
+    )
+    hair_mod_tip_whip: bpy.props.FloatProperty(  # type: ignore
+        name="Tip Whip",
+        default=1.25,
+        min=0.4,
+        max=2.5,
+        description="Progressive root-to-tip rotation taper multiplier (higher = livelier hair tips)",
+    )
+    # Live non-destructive hair mesh deformation smoothing & volume
+    hair_mesh_corrective_smooth: bpy.props.FloatProperty(  # type: ignore
+        name="Bend Smooth",
+        default=0.50,
+        min=0.0,
+        max=1.0,
+        description="Corrective Smooth strength on assigned hair meshes to eliminate sharp kinks on deep bends",
+    )
+    hair_mesh_volume_offset: bpy.props.FloatProperty(  # type: ignore
+        name="Volume Inflate",
+        default=0.0,
+        min=-0.02,
+        max=0.03,
+        subtype="DISTANCE",
+        description="Subtle outward/inward Displace volume adjustment on assigned hair meshes (0 = unchanged)",
     )
 
     status_message: bpy.props.StringProperty(  # type: ignore

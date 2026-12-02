@@ -1403,6 +1403,11 @@ class NOVACAP_OT_autorig_quick_rig_selected_hair(bpy.types.Operator):
 
         skin_info = skin_all_hair_objects(context, arm)
         arm.show_in_front = True
+        try:
+            from .hair_physics import sync_hair_chains_list
+            sync_hair_chains_list(arm, props)
+        except Exception:
+            pass
 
         rig_note = f"Built '{arm.name}' + " if built_new_rig else ""
         full = (
@@ -1431,6 +1436,11 @@ class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
             self.report({"ERROR"}, msg)
             return {"CANCELLED"}
         skin_info = skin_all_hair_objects(context, arm)
+        try:
+            from .hair_physics import sync_hair_chains_list
+            sync_hair_chains_list(arm, props)
+        except Exception:
+            pass
         full = f"{msg} | Bound: {skin_info}"
         props.status_message = full
         self.report({"INFO"}, full)
@@ -1448,6 +1458,7 @@ class NOVACAP_OT_autorig_clear_hair(bpy.types.Operator):
         clear_custom_hair_guides()
         arm = _resolve_active_rig(context, props)
         n = clear_hair_bones_on_armature(context, arm) if arm else 0
+        props.hair_chains.clear()
         msg = f"Cleared Smart Hair Markers and {n} Hair_* bones."
         props.status_message = msg
         self.report({"INFO"}, msg)
