@@ -1469,6 +1469,8 @@
   async function loadTakeSkeleton(clipName) {
     try {
       const data = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/skeleton`);
+      // Discard stale async response if user switched to another take while fetching
+      if (!state.take || state.take.clip_name !== clipName) return;
       state.skel3d = data.skeleton_3d || null;
       state.kp2d = data.keypoints_2d || null;
       state.heatmap = data.heatmap || [];

@@ -1341,15 +1341,20 @@ def link_rig_to_novacap_retarget(context, arm_obj: bpy.types.Object) -> bool:
         scene.blendcap_retarget_namespace_strip = ""
     if hasattr(scene, "blendcap_retarget_face_head_target") and "Head" in arm_obj.data.bones:
         scene.blendcap_retarget_face_head_target = "Head"
-    # Select bundled 1:1 Nova Cap preset (dynamic EnumProperty -> query get_combined_preset_items!)
+    # Select bundled 1:1 Nova Cap preset (query registered RNA enum_items first so
+    # hybrid dev/extension environments never mismatch preset paths!)
     if hasattr(scene, "blendcap_retarget_preset"):
         try:
-            from .. import retarget as _retarget
-            items = _retarget.get_combined_preset_items(scene, context)
-            for it in items:
-                if not it or not isinstance(it, tuple):
-                    continue
-                ident, label = it[0], it[1]
+            candidates = []
+            prop = scene.bl_rna.properties.get("blendcap_retarget_preset")
+            if prop is not None and getattr(prop, "enum_items", None):
+                candidates = [(it.identifier, it.name) for it in prop.enum_items]
+            if not candidates:
+                from .. import retarget as _retarget
+                for it in _retarget.get_combined_preset_items(scene, context):
+                    if it and isinstance(it, tuple):
+                        candidates.append((it[0], it[1]))
+            for ident, label in candidates:
                 if "blendcap_to_novacap" in ident.lower() or "nova cap auto-rig" in label.lower():
                     scene.blendcap_retarget_preset = ident
                     break

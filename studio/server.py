@@ -1,4 +1,5 @@
 """FastAPI + SSE backend powering Nova Cap v3.0 (Single-Cam, 2-6 Multi-Cam, Android HMC Hybrid Face, Batch Queue)."""
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 import json
 import os
@@ -128,6 +129,8 @@ class _VideoFrameCache:
                 cap = cv2.VideoCapture(path)
                 if not cap.isOpened():
                     self._handles.pop(norm, None)
+                    if norm in self._order:
+                        self._order.remove(norm)
                     return None
                 cap.set(cv2.CAP_PROP_POS_FRAMES, target)
                 ok, bgr = cap.read()
@@ -359,31 +362,32 @@ def _open_native_dialog(kind: str) -> Any:
 # FastAPI App & Pydantic Schemas
 # ---------------------------------------------------------------------------
 STATE = _StudioState()
-app = FastAPI(title=APP_NAME, version=STUDIO_VERSION)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    TAKES_DIR.mkdir(parents=True, exist_ok=True)
+    STATE.gpu_monitor.start()
+    for t in list_takes():
+        STATE.takes_by_clip[t.clip_name] = t
+    try:
+        yield
+    finally:
+        STATE.gpu_monitor.stop()
+        STATE.frame_cache.close_all()
+        if STATE.batch_queue.is_running:
+            STATE.batch_queue.stop()
+        elif STATE.runner.is_running:
+            STATE.runner.cancel()
+
+
+app = FastAPI(title=APP_NAME, version=STUDIO_VERSION, lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def _startup():
-    TAKES_DIR.mkdir(parents=True, exist_ok=True)
-    STATE.gpu_monitor.start()
-    for t in list_takes():
-        STATE.takes_by_clip[t.clip_name] = t
-
-
-@app.on_event("shutdown")
-def _shutdown():
-    STATE.gpu_monitor.stop()
-    STATE.frame_cache.close_all()
-    if STATE.batch_queue.is_running:
-        STATE.batch_queue.stop()
-    elif STATE.runner.is_running:
-        STATE.runner.cancel()
 
 
 class OpenVideoReq(BaseModel):

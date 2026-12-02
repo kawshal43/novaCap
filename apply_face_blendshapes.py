@@ -96,7 +96,10 @@ def main():
         return
 
     # -- Pre-process values with numpy (vectorized) --------------------
-    vals = blendshapes[:, list(matched.keys())] * BLENDSHAPE_SCALE
+    vals = np.nan_to_num(
+        blendshapes[:, list(matched.keys())].astype(np.float64),
+        nan=0.0, posinf=1.0, neginf=0.0,
+    ) * BLENDSHAPE_SCALE
     np.clip(vals, 0.0, BLENDSHAPE_CLAMP, out=vals)
 
     # Build frame mask
@@ -114,7 +117,7 @@ def main():
     scene.frame_end = n_frames
     print(f"\n  Scene: {n_frames} frames at {int(round(fps))} FPS")
 
-    # -- Ensure animation data exists ----------------------------------
+    # -- Ensure animation data & F-Curves exist (Blender 4.x & 5.x Slotted Actions!) --
     sk_data = obj.data.shape_keys
     if sk_data.animation_data is None:
         sk_data.animation_data_create()
@@ -122,37 +125,60 @@ def main():
         sk_data.animation_data.action = bpy.data.actions.new(
             name=f"{obj.name}_ShapeKeyAction"
         )
-    action = sk_data.animation_data.action
+
+    # Seed frame 1 via keyframe_insert so Blender 5.0+ Slotted Actions automatically
+    # allocate action layers, strips, slots, and channelbag F-Curves cleanly!
+    for _bs_idx, sk in matched.items():
+        sk.keyframe_insert(data_path="value", frame=1)
+
+    adt = sk_data.animation_data
+    action = adt.action
+    fcurves = []
+    if action:
+        slot = getattr(adt, "action_slot", None)
+        if slot is not None and hasattr(action, "layers"):
+            for layer in action.layers:
+                for strip in layer.strips:
+                    if hasattr(strip, "channelbag"):
+                        try:
+                            cb = strip.channelbag(slot)
+                            if cb and hasattr(cb, "fcurves"):
+                                fcurves.extend(cb.fcurves)
+                        except Exception:
+                            pass
+        elif hasattr(action, "fcurves"):
+            fcurves.extend(action.fcurves)
+    fc_by_path = {fc.data_path: fc for fc in fcurves}
 
     # -- Batch-insert keyframes via F-Curves ---------------------------
     print(f"  Keyframing {len(matched)} Shape Keys across {n_active} frames...")
 
     # Pre-compute frame numbers (1-indexed) as floats for Blender
-    frame_nums = (frame_mask + 1).astype(np.float32)
+    frame_nums = (frame_mask + 1).astype(np.float64)
+    co = np.empty(n_active * 2, dtype=np.float64)
+    co[0::2] = frame_nums
 
     for col, (bs_idx, sk) in enumerate(matched.items()):
         data_path = f'key_blocks["{sk.name}"].value'
-        fc = action.fcurves.find(data_path)
-        if fc is None:
-            fc = action.fcurves.new(data_path)
+        fc = fc_by_path.get(data_path)
+        if fc is None and hasattr(action, "fcurves"):
+            fc = action.fcurves.find(data_path) or action.fcurves.new(data_path)
 
-        # Build flat co array: [frame, value, frame, value, ...]
-        channel_vals = vals[frame_mask, col].astype(np.float32)
-        co = np.empty(n_active * 2, dtype=np.float32)
-        co[0::2] = frame_nums
-        co[1::2] = channel_vals
-
-        # Batch add and set all keyframe points at once
-        fc.keyframe_points.add(n_active)
-        fc.keyframe_points.foreach_set("co", co)
-
-        # Set all interpolation to LINEAR (prevents bezier overshoot)
-        fc.keyframe_points.foreach_set(
-            "interpolation",
-            [1] * n_active  # 1 = LINEAR in Blender's enum
-        )
-
-        fc.update()
+        if fc is not None:
+            kps = fc.keyframe_points
+            if len(kps) > 0:
+                kps.clear()
+            co[1::2] = vals[frame_mask, col]
+            kps.add(n_active)
+            kps.foreach_set("co", co)
+            # Set all interpolation to LINEAR (prevents bezier overshoot)
+            kps.foreach_set("interpolation", [1] * n_active)
+            fc.update()
+        else:
+            # Safe fallback if action slot structure differs
+            for f_i in frame_mask:
+                sk.value = float(vals[f_i, col])
+                sk.keyframe_insert(data_path="value", frame=int(f_i) + 1)
 
     print(f"\nDone! {len(matched)} Shape Keys keyframed across {n_active} frames.")
     print("Press Space to play animation.")

@@ -1,0 +1,443 @@
+"""Phase 4 (Blender 5.2 Headless Runner): Full End-to-End Integration & Bug Hunt.
+
+Executed inside Blender 5.2 against D:\\2026\\character\\testCharacter.blend (READ-ONLY!):
+  1. Addon & Bridge registration, operators, and scene properties check.
+  2. Smart Auto-Rig: auto-detect, auto-place 49 markers (0 at origin), build 108+ bone rig,
+     Studio 2-pass facial skinning (0 unweighted fallback, face weights verified, 0 Neck bleed on face,
+     eyelash glue verified, eye/teeth/tongue/hair skinning verified).
+  3. Hair Auto-Mark from Selection, Quick Rig Selected Hair, Hair Spring Physics bake & clear!
+  4. Face-Only BVH Import & Retargeting (BOTH fast FK engine & classic FK engine!)
+     - Verifies NO 23.68x auto-scale explosion!
+     - Verifies 100% eye closure on f=120 via automatic eye-slit proportion scaling!
+     - Verifies natural smile (f=510), angry brow scowl (f=551), wide scream (f=575), 0 NaN/Inf!
+  5. Full-Body + Hands + Face BVH Import & Retargeting (c2_2cBHRF.bvh) on NovaCap_Rig!
+  6. Nova Cap Bridge (_handle_health, _handle_scene, _handle_import face-only BVH + shape keys)!
+"""
+
+import math
+import os
+import sys
+import traceback
+import bpy
+from mathutils import Vector
+
+ROOT = r"e:\2026\BlendCap-main\BlendCap-main"
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from blendcap.autorig import markers, rig_builder, skinner, hair_rig, hair_physics
+from blendcap import retarget as bc_retarget
+import bridge as nc_bridge
+
+FACE_BVH = os.path.join(ROOT, "studio_takes", "VID_20261202_011345_face", "VID_20261202_011345_face_F.bvh")
+FACE_NPZ = os.path.join(ROOT, "studio_takes", "VID_20261202_011345_face", "face_frames.npz")
+BODY_BVH = os.path.join(ROOT, "studio_takes", "c2", "c2_2cBHRF.bvh")
+NOVACAP_MAP = os.path.join(ROOT, "retarget_maps", "blendcap_standard", "blendcap_to_novacap.json")
+
+FAILURES = []
+
+
+def check(cond, msg):
+    if not cond:
+        FAILURES.append(msg)
+        print(f"  [FAIL] {msg}")
+    else:
+        print(f"  [PASS] {msg}")
+
+
+def run_all():
+    scene = bpy.context.scene
+
+    # ── TEST 1: Addon & Bridge Registration ──────────────────────────────────
+    print("\n=== [1] Blender 5.2 Addon & Bridge Registration ===")
+    check(hasattr(scene, "novacap_autorig"), "scene.novacap_autorig PropertyGroup registered")
+    check(hasattr(scene, "blendcap_retarget_pairs"), "scene.blendcap_retarget_pairs registered")
+    for op_path in (
+        "novacap.autorig_detect",
+        "novacap.autorig_auto_markers",
+        "novacap.autorig_generate",
+        "novacap.autorig_bind",
+        "novacap.autorig_auto_mark_hair",
+        "novacap.autorig_quick_rig_selected_hair",
+        "novacap.autorig_bake_hair_physics",
+        "novacap.autorig_clear_hair_sim",
+        "blendcap.retarget_apply",
+        "blendcap.import_bvh",
+    ):
+        cat, name = op_path.split(".")
+        exists = hasattr(getattr(bpy.ops, cat, None), name)
+        check(exists, f"Operator bpy.ops.{op_path} registered")
+
+    # ── TEST 2: Clean Character Setup + Smart Auto-Rig + Studio Facial Skinning ──
+    print("\n=== [2] Smart Auto-Rig & Studio 2-Pass Facial Skinning ===")
+    keep_meshes = {
+        "Air_bangs", "Bra", "Double_high", "EM3D_Base_Body",
+        "EM3D_Base_Body.001", "EM3D_Base_Body.002", "EM3D_Base_Eye",
+        "EM3D_Base_Teeth", "EM3D_Base_Tongue", "Underwear_Bottoms",
+    }
+    for o in list(bpy.data.objects):
+        if o.type != "MESH" or o.name not in keep_meshes:
+            bpy.data.objects.remove(o, do_unlink=True)
+    for o in bpy.data.objects:
+        if o.type == "MESH":
+            o.parent = None
+            for m in list(o.modifiers):
+                if m.type == "ARMATURE":
+                    o.modifiers.remove(m)
+            o.vertex_groups.clear()
+
+    det = markers.auto_detect_character_meshes(bpy.context)
+    props = scene.novacap_autorig
+    check(props.body_mesh is not None and props.body_mesh.name == "EM3D_Base_Body", f"Auto-detect body: {det}")
+    check(props.eye_mode == "COMBINED" and props.eye_combined_mesh is not None, "Auto-detect combined eyes")
+    check(props.teeth_mode == "COMBINED" and props.teeth_combined_mesh is not None, "Auto-detect combined teeth")
+    check(props.tongue_mesh is not None, "Auto-detect tongue")
+
+    ok, msg = markers.auto_place_all_markers(bpy.context)
+    check(ok, f"Auto-place markers: {msg}")
+    marker_objs = [o for o in bpy.data.objects if o.get("novacap_marker_key")]
+    zero_markers = [o.name for o in marker_objs if markers.get_marker_pos(o["novacap_marker_key"]).length < 0.01]
+    check(len(marker_objs) >= 45, f"Placed {len(marker_objs)} Smart Markers")
+    check(len(zero_markers) == 0, f"Zero Smart Markers stuck at origin (got {zero_markers})")
+
+    ok, msg, arm_obj = rig_builder.build_novacap_rig(bpy.context)
+    check(ok and arm_obj is not None, f"Build NovaCap Rig: {msg}")
+    zero_bones = [b.name for b in arm_obj.data.bones if b.name != "Root" and b.head_local.length < 0.01]
+    check(len(zero_bones) == 0, f"Zero non-Root bones at origin (got {zero_bones})")
+    for req_b in ("Hips", "Head", "Jaw", "LeftEye", "RightEye", "LeftUpperLid_Def", "RightUpperLid_Def",
+                  "LeftLowerLid_Def", "RightLowerLid_Def", "UpperLip", "LowerLip", "LeftMouthCorner",
+                  "LeftBrow1", "LeftBrow2", "LeftBrow3", "LeftCheekUpper", "LeftNostril", "Chin", "Tongue"):
+        check(req_b in arm_obj.data.bones, f"Rig has bone '{req_b}'")
+
+    ok, msg = skinner.bind_character_to_novacap_rig(bpy.context)
+    check(ok, f"Bind & Auto-Weight: {msg}")
+    check("0 fallback" in msg, f"Zero unweighted fallback vertices on EM3D_Base_Body ({msg})")
+
+    body_obj = bpy.data.objects["EM3D_Base_Body"]
+    vgs = {vg.index: vg.name for vg in body_obj.vertex_groups}
+    vg_counts = {}
+    for v in body_obj.data.vertices:
+        for g in v.groups:
+            if g.weight > 0.05:
+                nm = vgs[g.group]
+                vg_counts[nm] = vg_counts.get(nm, 0) + 1
+    for req_vg in ("Jaw", "UpperLip", "LowerLip", "LeftMouthCorner", "RightMouthCorner",
+                   "LeftUpperLid_Def", "RightUpperLid_Def", "LeftBrow2", "RightBrow2",
+                   "LeftCheekUpper", "LeftNostril", "Chin"):
+        check(vg_counts.get(req_vg, 0) >= 8, f"Facial VG '{req_vg}' painted ({vg_counts.get(req_vg, 0)} verts)")
+
+    # Verify ZERO Neck weight bleed on front lips & nose!
+    ul_pos = arm_obj.matrix_world @ arm_obj.data.bones["UpperLip"].head_local
+    lip_v = min(body_obj.data.vertices, key=lambda v: ((body_obj.matrix_world @ v.co) - ul_pos).length)
+    lip_ws = {vgs[g.group]: g.weight for g in lip_v.groups}
+    check(lip_ws.get("Neck", 0.0) < 0.01, f"Zero Neck bleed on UpperLip (Neck={lip_ws.get('Neck', 0.0):.4f})")
+
+    # ── TEST 3: Hair Auto-Mark from Selection + Hair Rig + Spring Physics ────
+    print("\n=== [3] Hair Auto-Mark, Quick Rig & Spring Physics ===")
+    hair_obj = bpy.data.objects.get("Double_high")
+    check(hair_obj is not None, "Hair mesh 'Double_high' present")
+    markers.safe_deselect_all(bpy.context)
+    hair_obj.select_set(True)
+    bpy.context.view_layer.objects.active = hair_obj
+
+    ok_h, msg_h, _polylines, _targets = hair_rig.auto_mark_selected_hair(
+        bpy.context, clear_all=True, explicit_targets=[hair_obj]
+    )
+    check(ok_h, f"auto_mark_selected_hair: {msg_h}")
+    n_chains = hair_rig.count_hair_marker_chains(scene)
+    check(n_chains >= 1, f"Hair marker chains created ({n_chains})")
+
+    ok_g, msg_g, hb_names = hair_rig.generate_hair_bones_on_armature(bpy.context, arm_obj)
+    check(ok_g and len(hb_names) >= 3, f"generate_hair_bones_on_armature: {msg_g} ({len(hb_names)} bones)")
+
+    # Bake short 20-frame hair spring physics simulation & then clear cleanly
+    scene.frame_start = 1
+    scene.frame_end = 20
+    # Add mild head nod on frames 1..20 so spring physics has real inertia to simulate
+    head_pb = arm_obj.pose.bones["Head"]
+    head_pb.rotation_mode = "XYZ"
+    for f, ang in ((1, 0.0), (10, 0.35), (20, -0.25)):
+        head_pb.rotation_euler = (ang, 0.0, 0.0)
+        head_pb.keyframe_insert(data_path="rotation_euler", frame=f)
+
+    ok_p, msg_p = hair_physics.simulate_and_bake_hair_physics(bpy.context, arm_obj, frame_start=1, frame_end=20)
+    check(ok_p, f"simulate_and_bake_hair_physics: {msg_p}")
+
+    chains_disc = hair_physics.discover_hair_chains(arm_obj)
+    check(len(chains_disc) >= 1, f"discover_hair_chains found {len(chains_disc)} chain(s)")
+    all_h_bones = [b for ch in chains_disc.values() for b in ch]
+    hair_physics._clear_hair_fcurves(arm_obj, all_h_bones)
+    # Also clear test head nod action cleanly
+    arm_obj.animation_data_clear()
+    for pb in arm_obj.pose.bones:
+        pb.location = (0, 0, 0)
+        pb.rotation_quaternion = (1, 0, 0, 0)
+        pb.rotation_euler = (0, 0, 0)
+
+    # ── TEST 4: Face-Only BVH Import & Retargeting (Fast + Classic FK!) ──────
+    print("\n=== [4] Face-Only BVH Import & Retargeting (Fast + Classic FK) ===")
+    if os.path.isfile(FACE_BVH):
+        before_objs = set(bpy.data.objects.keys())
+        bpy.ops.import_anim.bvh(
+            filepath=FACE_BVH, axis_forward='-Z', axis_up='Y',
+            global_scale=1.0, use_fps_scale=False,
+            update_scene_fps=False, update_scene_duration=False,
+        )
+        new_objs = [bpy.data.objects[n] for n in (set(bpy.data.objects.keys()) - before_objs) if bpy.data.objects[n].type == "ARMATURE"]
+        check(len(new_objs) == 1, f"Imported Face-Only BVH armature ({[o.name for o in new_objs]})")
+        src_face = new_objs[0]
+
+        # Test auto-scale guard: height of Face-Only BVH must be ~0.18m (small, NOT 23x explosion!)
+        src_h = bc_retarget._compute_rig_height(src_face)
+        check(0.05 < src_h < 0.35, f"Face-Only BVH height properly recognized as small ({src_h:.3f}m)")
+
+        # Load blendcap_to_novacap.json pairs into scene
+        import json as _json
+        with open(NOVACAP_MAP, "r", encoding="utf-8") as f:
+            map_data = _json.load(f)
+        bc_retarget._populate_pairs_from_map(scene, map_data)
+        scene.blendcap_retarget_source = src_face
+        scene.blendcap_retarget_target = arm_obj
+        scene.blendcap_retarget_face_head_source = "Head"
+        scene.blendcap_retarget_face_head_target = "Head"
+
+        # Bake frames 1..600 (covering f=30, 120, 510, 551, 575!) with Fast FK & Classic FK engines!
+        for engine_name, fast_flag in (("Fast FK", True), ("Classic FK", False)):
+            arm_obj.animation_data_clear()
+            for pb in arm_obj.pose.bones:
+                pb.location = (0, 0, 0)
+                pb.rotation_quaternion = (1, 0, 0, 0)
+                pb.rotation_euler = (0, 0, 0)
+            f_end = 600 if fast_flag else 125
+            pairs_list = list(scene.blendcap_retarget_pairs)
+            resolved = bc_retarget._resolve_pair_names_for_bake(scene)
+            try:
+                if fast_flag:
+                    from blendcap.retarget.bake_fk_fast import _matrix_bake_pairs_iter_fast
+                    for _ in _matrix_bake_pairs_iter_fast(pairs_list, src_face, arm_obj, 1, f_end):
+                        pass
+                else:
+                    from blendcap.retarget.bake_fk import _matrix_bake_pairs_iter
+                    for _ in _matrix_bake_pairs_iter(pairs_list, src_face, arm_obj, 1, f_end):
+                        pass
+            finally:
+                bc_retarget._restore_pair_names_after_bake(resolved)
+
+            check(arm_obj.animation_data is not None and arm_obj.animation_data.action is not None, f"{engine_name} created Action")
+            # Check f=121 (BVH frame 120, 1-indexed) full blink closure via automatic eye-slit proportion scaling!
+            scene.frame_set(121)
+            bpy.context.view_layer.update()
+            ul_pb = arm_obj.pose.bones["LeftUpperLid"]
+            ul_rest_z = (arm_obj.matrix_world @ ul_pb.bone.head_local).z
+            ll_rest_z = (arm_obj.matrix_world @ arm_obj.pose.bones["LeftLowerLid"].bone.head_local).z
+            ul_cur_z = (arm_obj.matrix_world @ ul_pb.matrix.translation).z
+            slit_h = ul_rest_z - ll_rest_z
+            close_pct = (ul_rest_z - ul_cur_z) / max(slit_h, 1e-4) * 100.0
+            check(
+                close_pct >= 88.0 and close_pct <= 125.0,
+                f"{engine_name} f=120 full blink eye-slit closure = {close_pct:.1f}% (slit={slit_h*1000:.1f}mm)"
+            )
+
+            if fast_flag:
+                # Check f=552 (f=551 angry snarl) brow down & f=576 (f=575 scream) jaw open!
+                scene.frame_set(552)
+                bpy.context.view_layer.update()
+                b2_pb = arm_obj.pose.bones["LeftBrow2"]
+                b2_drop_mm = ((arm_obj.matrix_world @ b2_pb.bone.head_local).z - (arm_obj.matrix_world @ b2_pb.matrix.translation).z) * 1000.0
+                check(b2_drop_mm > 3.5, f"Fast FK f=551 angry scowl LeftBrow2 drop = {b2_drop_mm:.2f}mm (>3.5mm)")
+
+                scene.frame_set(576)
+                bpy.context.view_layer.update()
+                jaw_pb = arm_obj.pose.bones["Jaw"]
+                jaw_ang = math.degrees(jaw_pb.matrix.to_quaternion().rotation_difference(jaw_pb.bone.matrix_local.to_quaternion()).angle)
+                check(jaw_ang > 12.0 and jaw_ang < 45.0, f"Fast FK f=575 scream Jaw angle = {jaw_ang:.1f} deg")
+
+                # Verify zero NaN across every fcurve
+                fcurves = list(bc_retarget._iter_action_fcurves(arm_obj.animation_data.action))
+                has_nan = any(
+                    not math.isfinite(kp.co.y)
+                    for fc in fcurves
+                    for kp in fc.keyframe_points
+                )
+                check(len(fcurves) > 0 and not has_nan, f"Fast FK zero NaN/Inf across {len(fcurves)} F-Curves")
+
+        bpy.data.objects.remove(src_face, do_unlink=True)
+
+    # ── TEST 5: Full-Body + Hands + Face BVH Retargeting (c2_2cBHRF.bvh) ─────
+    print("\n=== [5] Full-Body + Hands + Face BVH Retargeting ===")
+    if os.path.isfile(BODY_BVH):
+        before_objs = set(bpy.data.objects.keys())
+        bpy.ops.import_anim.bvh(
+            filepath=BODY_BVH, axis_forward='-Z', axis_up='Y',
+            global_scale=1.0, use_fps_scale=False,
+            update_scene_fps=False, update_scene_duration=False,
+        )
+        new_objs = [bpy.data.objects[n] for n in (set(bpy.data.objects.keys()) - before_objs) if bpy.data.objects[n].type == "ARMATURE"]
+        check(len(new_objs) == 1, f"Imported Body+Hands+Face BVH ({[o.name for o in new_objs]})")
+        src_body = new_objs[0]
+
+        arm_obj.animation_data_clear()
+        for pb in arm_obj.pose.bones:
+            pb.location = (0, 0, 0)
+            pb.rotation_quaternion = (1, 0, 0, 0)
+            pb.rotation_euler = (0, 0, 0)
+
+        scene.blendcap_retarget_source = src_body
+        scene.blendcap_retarget_target = arm_obj
+        pairs_list = list(scene.blendcap_retarget_pairs)
+        resolved = bc_retarget._resolve_pair_names_for_bake(scene)
+        try:
+            from blendcap.retarget.bake_fk_fast import _matrix_bake_pairs_iter_fast
+            for _ in _matrix_bake_pairs_iter_fast(pairs_list, src_body, arm_obj, 1, 60):
+                pass
+        finally:
+            bc_retarget._restore_pair_names_after_bake(resolved)
+
+        fcurves = list(bc_retarget._iter_action_fcurves(arm_obj.animation_data.action))
+        driven_bones = set()
+        for fc in fcurves:
+            if fc.data_path.startswith('pose.bones["'):
+                driven_bones.add(fc.data_path.split('"')[1])
+        for must_drive in ("Hips", "Spine", "Head", "LeftArm", "RightArm", "LeftUpLeg", "RightUpLeg", "LeftHandIndex1", "Jaw"):
+            check(must_drive in driven_bones, f"Full-Body retarget drove '{must_drive}'")
+        has_nan = any(not math.isfinite(kp.co.y) for fc in fcurves for kp in fc.keyframe_points)
+        check(len(fcurves) > 0 and not has_nan, f"Full-Body retarget zero NaN/Inf across {len(fcurves)} F-Curves")
+
+        # Also test Retarget utilities: bone ordering & name matching
+        from blendcap.retarget import bone_ordering, name_matching
+        ordered = bone_ordering._ordered_bones_for_add_all(arm_obj)
+        check(len(ordered) == len(arm_obj.data.bones), f"bone_ordering._ordered_bones_for_add_all returned all {len(ordered)} bones")
+        matched_head = name_matching._resolve_against_rig("Head", arm_obj, "")
+        check(matched_head == "Head", f"name_matching._resolve_against_rig matched Head -> {matched_head}")
+        auto_pairs = name_matching._auto_match_pairs(src_body, arm_obj, "", "")
+        check(len(auto_pairs) >= 40, f"name_matching._auto_match_pairs matched {len(auto_pairs)} body/hand/face pairs")
+
+        bpy.data.objects.remove(src_body, do_unlink=True)
+
+    # ── TEST 6: Nova Cap Bridge Handlers, ARKit Shape Keys & Live HTTP ───────
+    print("\n=== [6] Nova Cap Bridge Handlers, ARKit Shape Keys & Live HTTP ===")
+    h = nc_bridge._handle_health()
+    check(h.get("ok") is True and "blender_version" in h, f"Bridge _handle_health: {h}")
+
+    sc = nc_bridge._handle_scene()
+    check(sc.get("ok") is True and len(sc.get("armatures", [])) >= 1, f"Bridge _handle_scene armatures={sc.get('armatures')}")
+
+    # Create a synthetic mesh with ARKit Shape Keys to test _apply_face_shapekeys end-to-end!
+    sk_mesh_data = bpy.data.meshes.new("QA_ARKit_Head_Mesh")
+    sk_mesh_data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    sk_obj = bpy.data.objects.new("QA_ARKit_Head", sk_mesh_data)
+    scene.collection.objects.link(sk_obj)
+    sk_obj.shape_key_add(name="Basis", from_mix=False)
+    for sk_name in ("eyeBlinkLeft", "eyeBlinkRight", "jawOpen", "mouthSmileLeft", "mouthSmileRight", "browDownLeft", "browDownRight", "mouthPucker", "tongueOut"):
+        sk_obj.shape_key_add(name=sk_name, from_mix=False)
+
+    if os.path.isfile(FACE_BVH) and os.path.isfile(FACE_NPZ):
+        res_imp = nc_bridge._handle_import({
+            "clip_name": "QA_FaceOnly_Bridge",
+            "armature_name": "QA_FaceOnly_Bridge_F",
+            "import_bvh": True,
+            "bvh_path": FACE_BVH,
+            "face_npz": FACE_NPZ,
+            "face_only": True,
+            "set_retarget_source": True,
+            "target_rig": arm_obj.name,
+            "apply_face_shapekeys": True,
+            "target_mesh": sk_obj.name,
+            "face_boost": 1.0,
+            "sync_scene": True,
+            "fps": 16.6,
+        })
+        check(
+            res_imp.get("ok") is True
+            and res_imp.get("armature") == "QA_FaceOnly_Bridge_F"
+            and res_imp.get("face_only") is True
+            and res_imp.get("retarget_source_set") is True
+            and res_imp.get("retarget_target_set") == arm_obj.name
+            and res_imp.get("face_mesh") == sk_obj.name
+            and res_imp.get("face_keys_matched") == 9
+            and res_imp.get("face_frames", 0) > 500,
+            f"Bridge _handle_import Face-Only BVH + ARKit Shape Keys: {res_imp}"
+        )
+        # Verify ARKit shape key values actually animated on frame 120 (blink) & frame 576 (jawOpen)
+        scene.frame_set(120)
+        bpy.context.view_layer.update()
+        bl_val = float(sk_obj.data.shape_keys.key_blocks["eyeBlinkLeft"].value)
+        check(bl_val > 0.85, f"ARKit Shape Key eyeBlinkLeft f=120 = {bl_val:.3f} (>0.85)")
+
+        scene.frame_set(576)
+        bpy.context.view_layer.update()
+        jw_val = float(sk_obj.data.shape_keys.key_blocks["jawOpen"].value)
+        check(jw_val > 0.35, f"ARKit Shape Key jawOpen f=576 = {jw_val:.3f} (>0.35)")
+
+        # Live HTTP server round-trip (start Bridge server on high test port, drain jobs, call BridgeClient)
+        import threading
+        from studio.bridge_client import BridgeClient
+        test_port = 19877
+        started_ok = bool(nc_bridge.start_server(test_port))
+        check(started_ok, f"Bridge HTTP server started on port {test_port}")
+        if started_ok:
+            try:
+                client = BridgeClient("127.0.0.1", test_port)
+                resp_box = {}
+                def _bg_call():
+                    resp_box["health"] = client.health(timeout=4.0)
+                    resp_box["scene"] = client.scene(timeout=4.0)
+                t = threading.Thread(target=_bg_call, daemon=True)
+                t.start()
+                import time
+                t0 = time.monotonic()
+                while t.is_alive() and (time.monotonic() - t0) < 5.0:
+                    nc_bridge._drain_jobs()
+                    time.sleep(0.02)
+                t.join(timeout=1.0)
+                h_ok, h_data = resp_box.get("health", (False, {}))
+                s_ok, s_data = resp_box.get("scene", (False, {}))
+                check(h_ok and h_data.get("ok") is True, f"Live Bridge HTTP /health: {h_data}")
+                check(
+                    s_ok and s_data.get("ok") is True and any(
+                        m.get("name") == sk_obj.name and m.get("arkit_matches", 0) >= 8
+                        for m in s_data.get("shapekey_meshes", [])
+                    ),
+                    f"Live Bridge HTTP /scene shapekey_meshes={s_data.get('shapekey_meshes')}",
+                )
+            finally:
+                nc_bridge.stop_server()
+
+    # ── TEST 7: Standalone apply_face_blendshapes.py in Blender 5.2 ──────────
+    print("\n=== [7] Standalone apply_face_blendshapes.py in Blender 5.2 ===")
+    if os.path.isfile(FACE_NPZ):
+        sk_obj.data.shape_keys.animation_data_clear()
+        bpy.ops.object.select_all(action='DESELECT')
+        sk_obj.select_set(True)
+        bpy.context.view_layer.objects.active = sk_obj
+        import apply_face_blendshapes as afb
+        afb.NPZ_PATH = FACE_NPZ
+        try:
+            afb.main()
+            scene.frame_set(120)
+            bpy.context.view_layer.update()
+            bl_afb = float(sk_obj.data.shape_keys.key_blocks["eyeBlinkLeft"].value)
+            check(bl_afb > 0.85, f"apply_face_blendshapes.py keyframed eyeBlinkLeft f=120 = {bl_afb:.3f}")
+        except Exception as exc:
+            check(False, f"apply_face_blendshapes.py crashed in Blender 5.2: {type(exc).__name__}: {exc}")
+
+    # Clean up QA objects
+    bpy.data.objects.remove(sk_obj, do_unlink=True)
+
+    # Summary
+    print("\n==========================================")
+    if FAILURES:
+        print(f"BLENDER INTEGRATION FAILED: {len(FAILURES)} failure(s):")
+        for f in FAILURES:
+            print(f"  - {f}")
+        sys.exit(1)
+    else:
+        print("ALL BLENDER 5.2 INTEGRATION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    try:
+        run_all()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

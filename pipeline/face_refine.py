@@ -648,9 +648,12 @@ def compute_tongue_out(mouth_stats, inner_gap, detected,
 
     det = np.asarray(detected, dtype=bool)
     io_px = stats[:, _IDX_IO]
-    valid = det & (io_px > 1.0)
+    # Pixel-based tongue detection requires resolved mouth-interior pixels (>=70px interocular);
+    # on tiny/distant full-body faces (<70px), blurry lip/skin pixels inside a ~5px mouth box
+    # trigger false tongueOut activations.
+    valid = det & (io_px >= 70.0)
     if valid.sum() < 5:
-        return None, {"reason": "too few frames with pixel stats"}
+        return None, {"reason": "too few frames with resolved mouth pixel stats (io_px >= 70)"}
 
     skin_v = stats[valid, _IDX_SKIN_V]
     skin_v_med = float(np.median(skin_v[skin_v > 1.0])) \
@@ -756,6 +759,8 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
 
     landmarks = face_data["landmarks"]
     blendshapes = face_data["blendshapes"]
+    np.nan_to_num(blendshapes, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+    np.clip(blendshapes, 0.0, 1.0, out=blendshapes)
     detected = face_data["detected"].astype(bool)
     bs_idx = face_data["bs_name_to_idx"]
 
@@ -1218,8 +1223,8 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
         if col is None:
             continue
         col = int(col)
-        old = blendshapes[:, col].copy()
-        refined = np.clip(np.nan_to_num(vals), 0.0, 1.0)
+        old = np.clip(np.nan_to_num(blendshapes[:, col].copy(), nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        refined = np.clip(np.nan_to_num(vals, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
         blended = reliability * refined + (1.0 - reliability) * old
         new = np.where(detected, blended, old)
         blendshapes[:, col] = new
