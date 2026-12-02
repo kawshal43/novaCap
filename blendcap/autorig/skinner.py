@@ -551,10 +551,10 @@ def _paint_smooth_facial_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.
                 continue
             g_up = eye_geo[skey][vi]
 
-            # Upper Eyelid Visor: full spherical orbit across rim + upper lid hood, smooth fade under brow
+            # Upper Eyelid Visor: full spherical orbit across rim + upper lid hood, fading cleanly BELOW brow ridge
             if ul_name in rig_bone_set and g_up > 1e-3:
-                up_taper_top = eg["up_z"] + 0.78 * max(0.015, eg["brow_z"] - eg["up_z"])
-                env_up = 1.0 - _smoothstep(eg["up_z"] + 0.003, up_taper_top, p.z)
+                up_taper_top = eg["up_z"] + 0.52 * max(0.014, eg["brow_z"] - eg["up_z"])
+                env_up = 1.0 - _smoothstep(eg["up_z"] + 0.002, up_taper_top, p.z)
                 env_up *= _smoothstep(eg["lo_z"] - 0.006, eg["mid_z"], p.z)
                 w_ul = 0.98 * g_up * arch_x * env_up * lid_depth
                 if w_ul > 1e-4:

@@ -221,6 +221,12 @@ def load_face_data(face_npz_path):
             if "blendshape_names_raw_mp" in face
             else data["blendshape_names"][: data["blendshapes_raw_mp"].shape[1]]
         )
+    if "emotion_probs" in face:
+        data["emotion_probs"] = face["emotion_probs"].astype(np.float32)
+    if "emotion_va" in face:
+        data["emotion_va"] = face["emotion_va"].astype(np.float32)
+    if "emotion_labels" in face:
+        data["emotion_labels"] = [str(x) for x in face["emotion_labels"]]
 
     n = len(data["landmarks"])
     print(f"       {n} frames, {data['detected'].sum()} with face detected, "
@@ -377,7 +383,7 @@ def _matrix_to_euler_zyx_deg(R):
 # =====================================================================
 
 def compute_face_bone_data(face_data, head_local_landmarks, rest_face=None,
-                           face_boost=2.0, face_calibration=None,
+                           face_boost=1.0, face_calibration=None,
                            face_ipd_target=None):
     """Build the face bone data dict consumed by bvh_writer.write_bvh.
 
@@ -578,16 +584,68 @@ def compute_face_bone_data(face_data, head_local_landmarks, rest_face=None,
     bone_r_drivers = {}   # name -> [(shape, np.array([rv_x, rv_y, rv_z]))]
     n_t = n_r = 0
 
+    # Anatomical smile trajectory shaping (source Z-up space: X=out, Y=back, Z=up).
+    # FaceitRig's raw mouthSmile calibration shoots MouthCorner +18.25mm straight up
+    # and lifts LowerLip (+8.57mm / +3.08mm) HIGHER than UpperLip (+6.24mm / +1.20mm),
+    # causing closed smiles to fold the lower lip over the upper lip in a Joker grin.
+    # Shaping these vectors produces a warm, natural curved smile with crisp lip seal!
+    _SMILE_AXIS_SCALE = {
+        "LeftMouthCorner":  (0.76, 0.76, 0.50),
+        "RightMouthCorner": (0.76, 0.76, 0.50),
+        "LeftCheekLower":   (0.74, 0.74, 0.52),
+        "RightCheekLower":  (0.74, 0.74, 0.52),
+        "LeftCheekUpper":   (0.72, 0.72, 0.56),
+        "RightCheekUpper":  (0.72, 0.72, 0.56),
+        "LeftUpperLip":     (0.72, 0.72, 0.72),
+        "RightUpperLip":    (0.72, 0.72, 0.72),
+        "LeftLowerLip":     (0.68, 0.68, 0.46),
+        "RightLowerLip":    (0.68, 0.68, 0.46),
+        "UpperLip":         (0.75, 0.75, 0.85),
+        "LowerLip":         (0.60, 0.60, 0.30),
+    }
+
+    _PUCKER_AXIS_SCALE = {
+        "UpperLip":         (1.0,  1.85, 1.0),
+        "LowerLip":         (1.0,  1.85, 0.85),
+        "LeftUpperLip":     (1.55, 1.75, 1.0),
+        "RightUpperLip":    (1.55, 1.75, 1.0),
+        "LeftLowerLip":     (1.55, 1.75, 0.85),
+        "RightLowerLip":    (1.55, 1.75, 0.85),
+        "LeftMouthCorner":  (1.65, 1.65, 1.0),
+        "RightMouthCorner": (1.65, 1.65, 1.0),
+    }
+
+    # Per-shape anatomical boost caps: full blinks, jaw drops, and smiles already
+    # reach 100% anatomical limit at 1.0x — boosting them 1.8x drives lids through
+    # cheeks and twists smiles unnatural, while brows/sneers/cheeks scale cleanly.
+    _SHAPE_BOOST_CAP = {
+        "eyeBlinkLeft": 1.05,
+        "eyeBlinkRight": 1.05,
+        "eyeWideLeft": 1.15,
+        "eyeWideRight": 1.15,
+        "jawOpen": 1.12,
+        "mouthSmileLeft": 1.12,
+        "mouthSmileRight": 1.12,
+        "mouthPucker": 1.20,
+        "mouthFunnel": 1.20,
+    }
+
     for shape_name, bone_data in cal.items():
         if shape_name.startswith("_"):
             continue
         if shape_name not in bs_idx:
             continue
+        is_smile = shape_name in ("mouthSmileLeft", "mouthSmileRight")
+        is_pucker = shape_name == "mouthPucker"
         for bone_name, entry in bone_data.items():
             if bone_name not in offsets:
                 continue
             if "t" in entry:
                 t_src = np.array(entry["t"], dtype=np.float64)
+                if is_smile and bone_name in _SMILE_AXIS_SCALE:
+                    t_src = t_src * np.array(_SMILE_AXIS_SCALE[bone_name], dtype=np.float64)
+                elif is_pucker and bone_name in _PUCKER_AXIS_SCALE:
+                    t_src = t_src * np.array(_PUCKER_AXIS_SCALE[bone_name], dtype=np.float64)
                 t_bvh = (R_AXIS @ t_src) * scale
                 bone_t_drivers.setdefault(bone_name, []).append((shape_name, t_bvh))
                 n_t += 1
@@ -596,6 +654,8 @@ def compute_face_bone_data(face_data, head_local_landmarks, rest_face=None,
                 # axis into BVH world; the magnitude (rotation angle) is
                 # preserved because R_AXIS is orthogonal.
                 r_src = np.array(entry["r"], dtype=np.float64)
+                if is_smile and bone_name in ("LeftMouthCorner", "RightMouthCorner"):
+                    r_src = r_src * 0.65
                 r_bvh = R_AXIS @ r_src
                 bone_r_drivers.setdefault(bone_name, []).append((shape_name, r_bvh))
                 n_r += 1
@@ -612,7 +672,8 @@ def compute_face_bone_data(face_data, head_local_landmarks, rest_face=None,
             if idx < 0:
                 continue
             vals = np.where(mask, blendshapes[:, idx], 0.0)
-            total_t += vals[:, None] * dt[None, :] * face_boost
+            eff_boost = min(float(face_boost), _SHAPE_BOOST_CAP.get(shape_name, float(face_boost)))
+            total_t += vals[:, None] * dt[None, :] * eff_boost
 
         # Rotation: sum weighted axis-angle vectors. For the small angles
         # typical of face motion (<30 deg) the linear tangent-space sum
@@ -623,7 +684,8 @@ def compute_face_bone_data(face_data, head_local_landmarks, rest_face=None,
             if idx < 0:
                 continue
             vals = np.where(mask, blendshapes[:, idx], 0.0)
-            total_aa += vals[:, None] * rv[None, :] * face_boost
+            eff_boost = min(float(face_boost), _SHAPE_BOOST_CAP.get(shape_name, float(face_boost)))
+            total_aa += vals[:, None] * rv[None, :] * eff_boost
 
         # Convert per-frame totals to BVH channel values.
         fr[:, :3] = offsets[name] + total_t

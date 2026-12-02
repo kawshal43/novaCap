@@ -1447,6 +1447,16 @@
       if (bar) bar.style.width = `${Math.round(v * 100)}%`;
       if (val) val.textContent = v.toFixed(2);
     }
+    const statusEl = $("faceHudStatus");
+    if (statusEl) {
+      if (state.faceHud.emotion_top && state.faceHud.emotion_top[idx] && state.faceHud.emotion_labels) {
+        const [eIdx, ePct] = state.faceHud.emotion_top[idx];
+        const eName = state.faceHud.emotion_labels[eIdx] || "Neutral";
+        statusEl.textContent = `${eName} ${ePct}%`;
+      } else {
+        statusEl.textContent = `${state.faceHud.detected_frames}/${state.faceHud.total_frames}f`;
+      }
+    }
   }
 
   $("btnFaceHudToggle").addEventListener("click", () => {

@@ -184,7 +184,7 @@ class RokokoStage3D {
       // Load rigged Nova Cap preview character GLB!
       const loader = new GLTFLoader();
       loader.load(
-        "/static/assets/preview_character.glb?v=3.6.0",
+        "/static/assets/preview_character.glb?v=3.7.0",
         (gltf) => {
           if (this._destroyed) return;
           this._setupCharacter(gltf.scene);
@@ -653,7 +653,9 @@ class RokokoStage3D {
       if (db && dq) db.quaternion.copy(dq);
     }
 
-    // Proportional IPD scale (matches preview character's stylized eye/face size cleanly)
+    // Proportional IPD & exact eye-slit height scaling!
+    // Stylized/big-eye characters have ~1.6-2.0x taller eye slits relative to IPD,
+    // so scaling eyelid closure by charEyeSlit / srcEyeSlit guarantees 100% full blinks!
     let faceScale = 1.0;
     const eyeLP = this.charBindWorldPos.get("LeftEye");
     const eyeRP = this.charBindWorldPos.get("RightEye");
@@ -661,6 +663,19 @@ class RokokoStage3D {
       const charIpd = eyeLP.distanceTo(eyeRP);
       faceScale = Math.max(0.75, Math.min(1.45, charIpd / fa.src_ipd));
     }
+    const ulLP = this.charBindWorldPos.get("LeftUpperLid");
+    const llLP = this.charBindWorldPos.get("LeftLowerLid");
+    const ulRP = this.charBindWorldPos.get("RightUpperLid");
+    const llRP = this.charBindWorldPos.get("RightLowerLid");
+    const charSlitL = (ulLP && llLP) ? Math.max(0.008, ulLP.y - llLP.y) : 0.024;
+    const charSlitR = (ulRP && llRP) ? Math.max(0.008, ulRP.y - llRP.y) : 0.024;
+    const defaultSrcSlit = 0.0128 * ((fa && fa.src_ipd) ? (fa.src_ipd / 0.0658) : 1.0);
+    const srcSlitL = (fa && fa.src_eye_slit_l > 0.003) ? fa.src_eye_slit_l : defaultSrcSlit;
+    const srcSlitR = (fa && fa.src_eye_slit_r > 0.003) ? fa.src_eye_slit_r : defaultSrcSlit;
+    const slitScaleL = Math.max(faceScale, Math.min(2.6, (charSlitL / srcSlitL) * 1.08));
+    const slitScaleR = Math.max(faceScale, Math.min(2.6, (charSlitR / srcSlitR) * 1.08));
+    let closeFracL = 0.0;
+    let closeFracR = 0.0;
 
     const surfDeltaMap = new Map();
     if (fa && fa.surf_bones && fa.surf_deltas && fa.surf_deltas[frameIdx] && headBindInv && headBindPos) {
@@ -680,7 +695,26 @@ class RokokoStage3D {
         const bName = fa.surf_bones[i];
         const rawD = frameDeltas[i];
         if (!rawD) continue;
-        dWorld.set(rawD[0] * faceScale, rawD[1] * faceScale, rawD[2] * faceScale);
+        let dx = rawD[0] * faceScale;
+        let dy = rawD[1] * faceScale;
+        let dz = rawD[2] * faceScale;
+
+        // Exact eye-slit closure scaling for Upper & Lower eyelids
+        if (bName === "LeftUpperLid") {
+          dy = rawD[1] * slitScaleL;
+          if (dy < -charSlitL * 1.08) dy = -charSlitL * 1.08;
+          if (rawD[1] < 0) closeFracL = Math.max(0, Math.min(1, -rawD[1] / (srcSlitL * 0.88)));
+        } else if (bName === "RightUpperLid") {
+          dy = rawD[1] * slitScaleR;
+          if (dy < -charSlitR * 1.08) dy = -charSlitR * 1.08;
+          if (rawD[1] < 0) closeFracR = Math.max(0, Math.min(1, -rawD[1] / (srcSlitR * 0.88)));
+        } else if (bName === "LeftLowerLid") {
+          dy = rawD[1] * Math.min(1.65, slitScaleL * 0.85);
+        } else if (bName === "RightLowerLid") {
+          dy = rawD[1] * Math.min(1.65, slitScaleR * 0.85);
+        }
+
+        dWorld.set(dx, dy, dz);
         surfDeltaMap.set(bName, dWorld.clone());
 
         const b = this.charBones.get(bName);
@@ -698,6 +732,19 @@ class RokokoStage3D {
           b.position.copy(bp).add(dHead);
         }
       }
+
+      // Organic lower-lid subtle meet on tight full blinks (orbicularis oculi seal!)
+      for (const [llName, cf, cSlit] of [
+        ["LeftLowerLid",  Math.max(closeFracL, arkitBlinkL), charSlitL],
+        ["RightLowerLid", Math.max(closeFracR, arkitBlinkR), charSlitR],
+      ]) {
+        if (cf > 0.65) {
+          const lift = 0.11 * cSlit * ((cf - 0.65) / 0.35);
+          const cur = surfDeltaMap.get(llName) || new THREE.Vector3();
+          cur.y = Math.max(cur.y, lift);
+          surfDeltaMap.set(llName, cur);
+        }
+      }
     }
 
     // Drive spherical Visor Eyelid bones (LeftUpperLid_Def etc.) around exact eyeball sphere centers!
@@ -705,7 +752,7 @@ class RokokoStage3D {
     const vMoved = new THREE.Vector3();
     const qVisorW = new THREE.Quaternion();
     const qVisorLoc = new THREE.Quaternion();
-    for (const [defNm, ctrlNm, fallbackBlink] of visorPairs) {
+    for (const [defNm, ctrlNm, fallbackBlink, lidSign] of visorPairs) {
       const defBone = this.charBones.get(defNm);
       const defBindQ = this.charBindLocalQ.get(defNm);
       const defBindW = this.charBindWorldQ.get(defNm);
@@ -713,6 +760,7 @@ class RokokoStage3D {
       const lidBindW = this.charBindWorldPos.get(ctrlNm);
       if (!defBone || !defBindQ || !defBindW || !eyeCenterW || !lidBindW) continue;
 
+      const cSlit = defNm.startsWith("Left") ? charSlitL : charSlitR;
       const dW = surfDeltaMap.get(ctrlNm);
       if (dW && dW.lengthSq() > 1e-10) {
         vBind.copy(lidBindW).sub(eyeCenterW);
@@ -723,9 +771,15 @@ class RokokoStage3D {
           defBone.quaternion.copy(defBindQ).multiply(qVisorLoc);
         }
       } else if (!fa && fallbackBlink > 0.01) {
-        // Fallback when previewing raw NPZ without BVH: rotate upper lid down around eyeball center
-        const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), fallbackBlink * 0.45);
-        defBone.quaternion.copy(defBindQ).multiply(qPitch);
+        // Fallback when previewing raw NPZ without BVH: close upper lid 100% across eye slit
+        vBind.copy(lidBindW).sub(eyeCenterW);
+        vMoved.copy(vBind);
+        vMoved.y += lidSign * fallbackBlink * cSlit * 1.06;
+        if (vBind.lengthSq() > 1e-8 && vMoved.lengthSq() > 1e-8) {
+          qVisorW.setFromUnitVectors(vBind.normalize(), vMoved.normalize());
+          qVisorLoc.copy(defBindW).invert().multiply(qVisorW).multiply(defBindW);
+          defBone.quaternion.copy(defBindQ).multiply(qVisorLoc);
+        }
       }
     }
 

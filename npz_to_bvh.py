@@ -572,8 +572,8 @@ def main():
                 face_data["blendshape_names"] = list(raw_names)
                 face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
                 print("       Face refine: off (restored raw MediaPipe channels)")
-        elif face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 2 and args.face_neutral_frame < 0 and not args.face_refine_report:
-            print("       Face refine: already applied in NPZ (v2) — using refined channels")
+        elif face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 3 and args.face_neutral_frame < 0 and not args.face_refine_report:
+            print(f"       Face refine: already applied in NPZ (v{face_data.get('face_refine_version')}) — using refined channels")
         else:
             if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
                 raw_names = face_data["blendshape_names_raw_mp"]

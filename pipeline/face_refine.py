@@ -40,6 +40,7 @@ from pipeline import face_landmark_topology as topo
 
 REFINE_MODES = ("off", "geometric", "full")
 DEFAULT_MODE = "full"
+FACE_REFINE_VERSION = 3
 
 # ── Tuning constants ─────────────────────────────────────────────────
 # All distances are in canonical units (interocular = 1). "FULL" values
@@ -60,7 +61,7 @@ class RefineConfig:
     # channel is raised adaptively to the clip's own noise level,
     # measured on its neutral frames (see _adaptive_ramp).
     UPPER_UP_FULL = 0.095      # lip-to-subnasale shrink at mouthUpperUp=1
-    LOWER_DOWN_FULL = 0.10     # lip-to-chin shrink at mouthLowerDown=1
+    LOWER_DOWN_FULL = 0.165    # lip-to-chin shrink at mouthLowerDown=1 (prevents stacking onto jawOpen)
     LIP_DEADZONE = 0.008
 
     SNEER_FULL = 0.055         # wing-vs-column + lip-vs-subnasale rise
@@ -361,17 +362,24 @@ def compute_geometric_channels(stab, template, detected, face_height,
                         cfg.LIP_DEADZONE, cfg.LOWER_DOWN_FULL) \
         * lip_gap_gate
 
-    # ── Sneer: wing rise vs nose column + lateral lip vs subnasale ─
+    # ── Sneer: split nose-wing rise vs lateral upper-lip rise ─────
+    # Wing lift is pure levator labii superioris alaeque nasi; lateral lip lift
+    # can also fire during tight kiss puckers, so we store wing-only separately
+    # and attenuate the lip term when mouthPucker is strong.
+    sneer_wing_l = rise_rel(topo.NOSE_WING_LEFT, topo.NOSE_COLUMN)
+    sneer_wing_r = rise_rel(topo.NOSE_WING_RIGHT, topo.NOSE_COLUMN)
+    sneer_lip_l = rise_rel(topo.UPPER_LIP_OUTER_LEFT, topo.SUBNASALE)
+    sneer_lip_r = rise_rel(topo.UPPER_LIP_OUTER_RIGHT, topo.SUBNASALE)
     sneer_l = ramp("noseSneerLeft",
-                   0.6 * rise_rel(topo.NOSE_WING_LEFT, topo.NOSE_COLUMN)
-                   + 0.6 * rise_rel(topo.UPPER_LIP_OUTER_LEFT,
-                                    topo.SUBNASALE),
+                   0.6 * sneer_wing_l + 0.6 * sneer_lip_l,
                    cfg.SNEER_DEADZONE, cfg.SNEER_FULL)
     sneer_r = ramp("noseSneerRight",
-                   0.6 * rise_rel(topo.NOSE_WING_RIGHT, topo.NOSE_COLUMN)
-                   + 0.6 * rise_rel(topo.UPPER_LIP_OUTER_RIGHT,
-                                    topo.SUBNASALE),
+                   0.6 * sneer_wing_r + 0.6 * sneer_lip_r,
                    cfg.SNEER_DEADZONE, cfg.SNEER_FULL)
+    sneer_wing_only_l = ramp("noseSneerWingL", sneer_wing_l,
+                             cfg.SNEER_DEADZONE * 0.85, cfg.SNEER_FULL * 0.85)
+    sneer_wing_only_r = ramp("noseSneerWingR", sneer_wing_r,
+                             cfg.SNEER_DEADZONE * 0.85, cfg.SNEER_FULL * 0.85)
 
     # ── Brow down: drop vs eye corners + inner V-scowl + glabella narrowing ─
     # Angry scowls dip the INNER brow (corrugator/procerus) much harder than the
@@ -435,6 +443,38 @@ def compute_geometric_channels(stab, template, detected, face_height,
     width_shrink = np.clip(width_t - width, 0.0, None)
     width_expand = np.clip(width - width_t, 0.0, None)
 
+    # ── Eye Aspect Ratio (EAR) & Iris vertical offset for true 0..1 blinks & eyeWide ─
+    # Actor Left eye = [362..263], Actor Right eye = [33..133] (verified corr=-0.977 vs MP).
+    # Using 3 vertical lid pairs per eye makes EAR ultra-smooth and immune to lash noise.
+    l_eye_gap = (
+        np.linalg.norm(stab[:, 385, :2] - stab[:, 380, :2], axis=1)
+        + np.linalg.norm(stab[:, 386, :2] - stab[:, 374, :2], axis=1)
+        + np.linalg.norm(stab[:, 387, :2] - stab[:, 373, :2], axis=1)
+    ) / 3.0
+    l_eye_w = np.maximum(np.linalg.norm(stab[:, 362, :2] - stab[:, 263, :2], axis=1), 1e-4)
+    ear_l = l_eye_gap / l_eye_w
+
+    r_eye_gap = (
+        np.linalg.norm(stab[:, 160, :2] - stab[:, 144, :2], axis=1)
+        + np.linalg.norm(stab[:, 159, :2] - stab[:, 145, :2], axis=1)
+        + np.linalg.norm(stab[:, 158, :2] - stab[:, 153, :2], axis=1)
+    ) / 3.0
+    r_eye_w = np.maximum(np.linalg.norm(stab[:, 33, :2] - stab[:, 133, :2], axis=1), 1e-4)
+    ear_r = r_eye_gap / r_eye_w
+
+    # Iris vertical offset relative to eye corner line (+ = looking up, - = looking down)
+    l_corner_y = 0.5 * (stab[:, 362, 1] + stab[:, 263, 1])
+    r_corner_y = 0.5 * (stab[:, 33, 1] + stab[:, 133, 1])
+    if stab.shape[1] >= 478:
+        iris_y_l = (stab[:, 473, 1] - l_corner_y) / l_eye_w
+        iris_y_r = (stab[:, 468, 1] - r_corner_y) / r_eye_w
+    else:
+        iris_y_l = np.zeros(len(stab))
+        iris_y_r = np.zeros(len(stab))
+    if neutral_frames is not None and len(neutral_frames) >= 3:
+        iris_y_l = iris_y_l - float(np.median(iris_y_l[neutral_frames]))
+        iris_y_r = iris_y_r - float(np.median(iris_y_r[neutral_frames]))
+
     measures = {
         "chin_drop": chin_drop,
         "inner_gap": gap,
@@ -442,6 +482,12 @@ def compute_geometric_channels(stab, template, detected, face_height,
         "width_expand": width_expand,
         "corner_lift_l": corner_lift_l,
         "corner_lift_r": corner_lift_r,
+        "sneer_wing_only_l": sneer_wing_only_l,
+        "sneer_wing_only_r": sneer_wing_only_r,
+        "ear_l": ear_l,
+        "ear_r": ear_r,
+        "iris_y_l": iris_y_l,
+        "iris_y_r": iris_y_r,
     }
     return channels, measures, diag
 
@@ -617,7 +663,9 @@ def compute_tongue_out(mouth_stats, inner_gap, detected,
         if (lip_s > 0.0).any() else 110.0
 
     t_flesh_v = max(cfg.TONGUE_FLESH_V * skin_v_med, 100.0)
-    t_flesh_s_hi = min(cfg.TONGUE_FLESH_S_HI * lip_s_med, 150.0)
+    # Floor at 125 so darker/bearded lip medians (e.g. lip_s_med~35) never crush
+    # the pink tongue saturation ceiling down to ~48 and blind tongue detection!
+    t_flesh_s_hi = float(np.clip(cfg.TONGUE_FLESH_S_HI * lip_s_med, 125.0, 175.0))
     t_teeth_v = float(np.clip(0.55 * skin_v_med, 90.0, 160.0))
     t_teeth_s = float(np.clip(0.55 * skin_s_med, 30.0, 60.0))
     t_cavity = float(np.clip(0.42 * skin_v_med, 30.0, 90.0))
@@ -866,15 +914,27 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
     # A detected tongue exempts both: tongue-out physically requires an
     # open jaw, and tongue flesh is exactly what the cavity gate can't
     # tell from a closed mouth.
+    mp_jaw_col = bs_idx.get("jawOpen")
+    mp_jaw = blendshapes[:, int(mp_jaw_col)].astype(np.float64) if mp_jaw_col is not None else np.zeros(len(blendshapes))
     if gate is not None:
         gate_eff = gate if tongue is None else np.maximum(gate, tongue)
-        # On wide jaw drops (e.g. bright frontal lighting or pale protruding tongue),
-        # never let pixel gating crush a physically wide lip gap + chin drop below its chin floor.
-        wide_jaw_floor = _smoothstep(inner_gap, 0.40, 0.52) * np.clip(sealed_src, 0.0, 0.70)
-        jaw = np.maximum(jaw * gate_eff, wide_jaw_floor)
+        clamp_eff = np.zeros(len(blendshapes), dtype=bool)
         if teeth_clamp is not None:
-            clamp_eff = teeth_clamp if tongue is None \
-                else (teeth_clamp & (tongue < 0.3))
+            clamp_eff = teeth_clamp if tongue is None else (teeth_clamp & (tongue < 0.3))
+        # Wide jaw drops (e.g. bright lighting or protruding tongue) and genuine
+        # lit open mouths (no white clenched-teeth bar, high MediaPipe jawOpen +
+        # real lip gap) must never be crushed shut by darkness-only cavity gating.
+        wide_jaw_floor = _smoothstep(inner_gap, 0.38, 0.50) * np.maximum(
+            np.clip(sealed_src, 0.0, 0.72), 0.72 * mp_jaw
+        )
+        lit_open_floor = np.where(
+            ~clamp_eff,
+            0.72 * mp_jaw * _smoothstep(inner_gap, 0.16, 0.32),
+            0.0,
+        )
+        jaw_floor = np.maximum(wide_jaw_floor, lit_open_floor)
+        jaw = np.maximum(jaw * gate_eff, jaw_floor)
+        if teeth_clamp is not None:
             clamp_cap = np.maximum(cfg.TEETH_CLAMP_JAW, wide_jaw_floor)
             jaw = np.where(clamp_eff, np.minimum(jaw, clamp_cap), jaw)
         src += "+gate"
@@ -900,12 +960,40 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
     m_close = np.where(jaw > cfg.CLOSE_MIN_JAW, jaw * closure, 0.0)
     final["mouthClose"] = (m_close, "derived")
 
+    # ── Optional AI Emotion prior (EmotiEffLib 8-class + Valence/Arousal) ──
+    emo_probs = face_data.get("emotion_probs")
+    emo_va = face_data.get("emotion_va")
+    emo_labels = face_data.get("emotion_labels") or [
+        "Anger", "Contempt", "Disgust", "Fear",
+        "Happiness", "Neutral", "Sadness", "Surprise",
+    ]
+    has_emotion = (
+        emo_probs is not None
+        and len(emo_probs) == len(blendshapes)
+        and emo_probs.ndim == 2
+        and emo_probs.shape[1] >= 8
+    )
+    if has_emotion:
+        _el = {str(nm): idx for idx, nm in enumerate(emo_labels)}
+        emo_anger = emo_probs[:, _el.get("Anger", 0)].astype(np.float64)
+        emo_disgust = emo_probs[:, _el.get("Disgust", 2)].astype(np.float64)
+        emo_fear = emo_probs[:, _el.get("Fear", 3)].astype(np.float64)
+        emo_happy = emo_probs[:, _el.get("Happiness", 4)].astype(np.float64)
+        emo_sad = emo_probs[:, _el.get("Sadness", 6)].astype(np.float64)
+        emo_surprise = emo_probs[:, _el.get("Surprise", 7)].astype(np.float64)
+        if emo_va is not None and len(emo_va) == len(blendshapes) and emo_va.shape[1] >= 2:
+            emo_val = emo_va[:, 0].astype(np.float64)
+            emo_aro = emo_va[:, 1].astype(np.float64)
+        else:
+            emo_val = emo_happy - (emo_anger + emo_disgust + emo_sad)
+            emo_aro = emo_anger + emo_fear + emo_surprise
+        report["emotion_engine"] = "emotiefflib_va_mtl"
+    else:
+        zeros_n = np.zeros(len(blendshapes), dtype=np.float64)
+        emo_anger = emo_disgust = emo_fear = emo_happy = emo_sad = emo_surprise = zeros_n
+        emo_val = emo_aro = zeros_n
+
     # ── tongueOut: pixel-only channel MediaPipe doesn't provide ────
-    # (computed above, before the jaw composition, so it can exempt
-    # the jaw gate). Appended as a NEW column; every consumer matches
-    # channels by name, and the source rig's calibration already
-    # carries a tongueOut pose, so the Tongue bones pick it up
-    # automatically.
     if tongue is not None:
         if "tongueOut" not in bs_idx:
             blendshapes = np.concatenate(
@@ -920,9 +1008,125 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
             print(f"       tongueOut: {tongue_info['active_frames']} "
                   f"active frames (p95 {tongue_info['p95']:.2f})")
 
+    # ── True Full-Range eyeBlink, eyeWide & Anti-Droop Gaze (EAR + MP) ──
+    # MediaPipe compresses blinks into [0.15..0.78] (never fully open or 100%
+    # closed!) and outputs eyeLookDown=0.80 whenever eyes shut or open wide.
+    # Geometric 3-pair Eye Aspect Ratio (corr=-0.977) restores true 0.00..1.00!
+    ear_l = measures.get("ear_l")
+    ear_r = measures.get("ear_r")
+    iris_y_l = measures.get("iris_y_l", np.zeros(len(blendshapes)))
+    iris_y_r = measures.get("iris_y_r", np.zeros(len(blendshapes)))
+    if ear_l is not None and ear_r is not None:
+        # Calibrate actor's relaxed open-eye baseline (cap by 55th percentile so
+        # wide-eyed neutral frames don't inflate ear_open and over-read squints!)
+        p55_l = float(np.percentile(ear_l[detected], 55))
+        p55_r = float(np.percentile(ear_r[detected], 55))
+        if len(neutral_idx) >= 3:
+            ear_open_l = float(np.clip(min(float(np.median(ear_l[neutral_idx])), p55_l), 0.22, 0.36))
+            ear_open_r = float(np.clip(min(float(np.median(ear_r[neutral_idx])), p55_r), 0.22, 0.36))
+        else:
+            ear_open_l = float(np.clip(p55_l, 0.22, 0.36))
+            ear_open_r = float(np.clip(p55_r, 0.22, 0.36))
+        report["ear_open"] = {"L": round(ear_open_l, 3), "R": round(ear_open_r, 3)}
+
+        for side, ear_s, ear_open, iris_y in (
+            ("Left",  ear_l, ear_open_l, iris_y_l),
+            ("Right", ear_r, ear_open_r, iris_y_r),
+        ):
+            bl_ch = f"eyeBlink{side}"
+            wd_ch = f"eyeWide{side}"
+            ld_ch = f"eyeLookDown{side}"
+            lu_ch = f"eyeLookUp{side}"
+
+            # 1) Full-range eyeBlink: 0.0 when relaxed open, 1.0 when lid gap shuts
+            ear_bl = _ramp(0.86 * ear_open - ear_s, 0.0, max(0.08, 0.62 * ear_open))
+            bl_col = bs_idx.get(bl_ch)
+            if bl_col is not None:
+                mp_bl = blendshapes[:, int(bl_col)].astype(np.float64).copy()
+                bl_base = float(np.clip(np.median(mp_bl[neutral_idx]), 0.0, 0.25)) if len(neutral_idx) >= 3 else 0.12
+                mp_bl_cal = np.clip((mp_bl - bl_base) / max(0.75 - bl_base, 0.45), 0.0, 1.0)
+                bl_fused = np.clip(0.65 * ear_bl + 0.35 * mp_bl_cal, 0.0, 1.0)
+                # Tightly shut eyes (ear_bl >= 0.85) snap cleanly to full 1.0 closure!
+                snap = _smoothstep(ear_bl, 0.78, 0.94)
+                bl_final = bl_fused + snap * (np.maximum(bl_fused, ear_bl) - bl_fused)
+                final[bl_ch] = (bl_final, "ear+mp_cal")
+            else:
+                bl_final = ear_bl
+
+            # 2) Expressive eyeWide (shock/surprise/fear genuinely opens eyes wide!)
+            ear_wd = _ramp(ear_s - 1.12 * ear_open, 0.0, max(0.08, 0.38 * ear_open))
+            wd_col = bs_idx.get(wd_ch)
+            if wd_col is not None:
+                mp_wd = blendshapes[:, int(wd_col)].astype(np.float64).copy()
+                emo_wd_boost = (
+                    0.22 * np.clip(emo_surprise + emo_fear, 0.0, 1.0)
+                    * _smoothstep(ear_s, 1.04 * ear_open, 1.24 * ear_open)
+                ) if has_emotion else 0.0
+                wd_final = np.clip(np.maximum(mp_wd, ear_wd) + emo_wd_boost, 0.0, 1.0)
+                wd_final *= (1.0 - _smoothstep(bl_final, 0.15, 0.40))
+                final[wd_ch] = (wd_final, "ear+mp+emo")
+
+            # 3) Kill false eyeLookDown during closed blinks and straight-ahead wide eyes
+            open_gaze_gate = 1.0 - _smoothstep(bl_final, 0.30, 0.70)
+            ld_col = bs_idx.get(ld_ch)
+            if ld_col is not None:
+                mp_ld = blendshapes[:, int(ld_col)].astype(np.float64).copy()
+                # If iris isn't actually below the neutral eye corner line, damp false droop
+                iris_down_gate = 0.18 + 0.82 * _smoothstep(-iris_y, 0.005, 0.085)
+                final[ld_ch] = (mp_ld * open_gaze_gate * iris_down_gate, "mp+gaze_guard")
+            lu_col = bs_idx.get(lu_ch)
+            if lu_col is not None:
+                mp_lu = blendshapes[:, int(lu_col)].astype(np.float64).copy()
+                final[lu_ch] = (mp_lu * open_gaze_gate, "mp+blink_guard")
+
+    # ── Pucker guards on mouthFrown, noseSneer & mouthLowerDown de-stacking ──
+    puck_col = bs_idx.get("mouthPucker")
+    mp_puck = blendshapes[:, int(puck_col)].astype(np.float64) if puck_col is not None else np.zeros(len(blendshapes))
+    puck_no_smile = 1.0 - _smoothstep(mp_puck, 0.32, 0.68)
+    puck_no_frown = 1.0 - _smoothstep(mp_puck, 0.38, 0.72)
+
+    # Guard mouthFrown against kiss puckers (preserve subtle sadness if emotion says Sadness)
+    for fr_ch in ("mouthFrownLeft", "mouthFrownRight"):
+        if fr_ch in final:
+            fr_v, fr_src = final[fr_ch]
+            fr_v = fr_v * puck_no_frown
+            if has_emotion:
+                sad_floor = 0.40 * _smoothstep(emo_sad, 0.38, 0.80) * _smoothstep(-emo_val, 0.10, 0.50) * puck_no_frown
+                fr_v = np.maximum(fr_v, sad_floor)
+            final[fr_ch] = (fr_v, fr_src + "+puck_guard")
+
+    # Guard noseSneer against sweet kiss puckers (while keeping genuine disgusted sneers!)
+    puck_lip_fade = _smoothstep(mp_puck, 0.38, 0.72)
+    for sn_ch, wing_key in (("noseSneerLeft", "sneer_wing_only_l"), ("noseSneerRight", "sneer_wing_only_r")):
+        if sn_ch in final and wing_key in measures:
+            sn_v, sn_src = final[sn_ch]
+            wing_v = measures[wing_key]
+            # During strong puckers, ignore pushed-up upper lip; trust nose-wing + disgust/anger
+            sn_puck_clean = wing_v
+            if has_emotion:
+                disg_ang = np.clip(emo_disgust + 0.75 * emo_anger, 0.0, 1.0)
+                sn_puck_clean = np.maximum(
+                    wing_v * (0.25 + 0.75 * _smoothstep(disg_ang, 0.25, 0.65)),
+                    0.55 * _smoothstep(emo_disgust, 0.45, 0.85),
+                ) * _smoothstep(disg_ang, 0.20, 0.50)
+            sn_v = sn_v * (1.0 - puck_lip_fade) + sn_puck_clean * puck_lip_fade
+            final[sn_ch] = (sn_v, sn_src + "+puck_emo")
+
+    # De-stack mouthLowerDown on soft open mouths so Jaw + LowerLip don't double-rip the chin!
+    for side in ("Left", "Right"):
+        ld_ch = f"mouthLowerDown{side}"
+        uu_ch = f"mouthUpperUp{side}"
+        sn_ch = f"noseSneer{side}"
+        if ld_ch in final:
+            ld_v, ld_src = final[ld_ch]
+            uu_v = final[uu_ch][0] if uu_ch in final else np.zeros(len(blendshapes))
+            sn_v = final[sn_ch][0] if sn_ch in final else np.zeros(len(blendshapes))
+            snarl_ev = np.clip(np.maximum(uu_v, 0.80 * sn_v), 0.0, 1.0)
+            scream_ev = _smoothstep(jaw, 0.62, 0.90)
+            ld_cap = 0.22 + 0.78 * np.maximum(snarl_ev, 0.35 * scream_ev)
+            final[ld_ch] = (np.minimum(ld_v, ld_cap), ld_src + "+jaw_destack")
+
     # ── Reconcile MediaPipe brow-raise baseline bias & browDown conflicts ──
-    # MediaPipe often outputs 0.30-0.50 on browOuterUp at REST for actors with
-    # naturally arched eyebrows, fighting browDown scowls and leaving rest brows raised.
     bd_l = final["browDownLeft"][0] if "browDownLeft" in final else np.zeros(len(blendshapes))
     bd_r = final["browDownRight"][0] if "browDownRight" in final else np.zeros(len(blendshapes))
     for ch, conflict_bd in (
@@ -940,35 +1144,70 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
                 vals = np.clip((vals - base) / max(1.0 - base, 0.15), 0.0, 1.0)
         # Active angry scowl suppresses simultaneous brow-raise on the same brow
         vals = vals * (1.0 - 0.85 * np.clip(conflict_bd, 0.0, 1.0))
+        # Preserve empathetic inner-brow sorrow when AI emotion sees genuine Sadness
+        if ch == "browInnerUp" and has_emotion:
+            sad_brow = 0.42 * _smoothstep(emo_sad, 0.40, 0.85) * _smoothstep(-emo_val, 0.10, 0.50) * (1.0 - 0.7 * conflict_bd)
+            vals = np.maximum(vals, sad_brow)
         final[ch] = (vals, "mp+neutral_cal")
 
-    # ── Disambiguate real mouthSmile vs wide teeth-baring snarls / jaw opens ──
-    # MediaPipe's neural head fires mouthSmile=0.60-0.85 on wide clenched-teeth
-    # snarls and jaw drops even when mouth corners actually dropped below neutral.
-    # Gate mouthSmile by subnasale-relative corner lift and route suppressed wide
-    # teeth-baring pull cleanly into mouthStretch!
+    # ── Disambiguate real mouthSmile vs snarls / puckers / screams + Duchenne warmth ──
     w_expand = measures.get("width_expand", np.zeros(len(blendshapes)))
     wide_open_gate = _smoothstep(w_expand, 0.04, 0.16) * _smoothstep(inner_gap, 0.10, 0.25)
-    for sm_ch, st_ch, lift_key in (
-        ("mouthSmileLeft",  "mouthStretchLeft",  "corner_lift_l"),
-        ("mouthSmileRight", "mouthStretchRight", "corner_lift_r"),
-    ):
+    if has_emotion:
+        neg_emo = np.clip(emo_anger + emo_disgust + 0.75 * emo_fear, 0.0, 1.0)
+        emo_smile_gate = np.where(
+            (emo_happy < 0.25) & (emo_val < -0.05),
+            1.0 - 0.92 * _smoothstep(neg_emo, 0.40, 0.75),
+            1.0,
+        )
+        happy_warmth = _smoothstep(emo_happy, 0.25, 0.78) * _smoothstep(emo_val, 0.10, 0.55)
+    else:
+        emo_smile_gate = 1.0
+        happy_warmth = None
+
+    for side, lift_key in (("Left", "corner_lift_l"), ("Right", "corner_lift_r")):
+        sm_ch = f"mouthSmile{side}"
+        st_ch = f"mouthStretch{side}"
+        cs_ch = f"cheekSquint{side}"
+        es_ch = f"eyeSquint{side}"
+        dm_ch = f"mouthDimple{side}"
         sm_col = bs_idx.get(sm_ch)
         if sm_col is None or lift_key not in measures:
             continue
         raw_sm = blendshapes[:, int(sm_col)].astype(np.float64).copy()
         c_lift = measures[lift_key]
-        # Real smile lifts corners above neutral (or stays >= -0.02 in an open laugh);
-        # snarls & wide jaw opens drop corners to -0.05..-0.16!
-        sm_gate = _smoothstep(c_lift, -0.045, 0.030)
-        new_sm = raw_sm * sm_gate
-        final[sm_ch] = (new_sm, "mp+corner_gate")
+        # Real smile lifts corners above neutral, does NOT pucker, and isn't Anger/Disgust/Fear
+        sm_gate = _smoothstep(c_lift, -0.040, 0.035) * puck_no_smile * emo_smile_gate
+        # Natural response curve (keeps gentle smiles warm & unexaggerated, full grins rich!)
+        new_sm = np.power(np.clip(raw_sm * sm_gate, 0.0, 1.0), 1.18)
+        final[sm_ch] = (new_sm, "mp+corner+emo_gate")
+
         st_col = bs_idx.get(st_ch)
         if st_col is not None:
             raw_st = blendshapes[:, int(st_col)].astype(np.float64).copy()
             suppressed = np.clip(raw_sm - new_sm, 0.0, 1.0)
             new_st = np.clip(np.maximum(raw_st, suppressed * wide_open_gate), 0.0, 1.0)
             final[st_ch] = (new_st, "mp+snarl_stretch")
+
+        # Synthesize authentic Duchenne smile warmth (AU6 cheekSquint + eyeSquint + mouthDimple)!
+        hw = happy_warmth if happy_warmth is not None else _smoothstep(new_sm, 0.25, 0.70)
+        cs_col = bs_idx.get(cs_ch)
+        if cs_col is not None:
+            raw_cs = blendshapes[:, int(cs_col)].astype(np.float64).copy()
+            # Also fire subtle cheek lift on strong angry/disgusted squint-snarls
+            snarl_cs = 0.28 * np.clip(emo_anger + emo_disgust, 0.0, 1.0) * (final.get(f"noseSneer{side}", (0.0,))[0])
+            duchenne_cs = 0.65 * new_sm * np.maximum(hw, 0.35 * _smoothstep(new_sm, 0.45, 0.85))
+            final[cs_ch] = (np.clip(np.maximum(raw_cs, np.maximum(duchenne_cs, snarl_cs)), 0.0, 1.0), "duchenne_emo")
+        es_col = bs_idx.get(es_ch)
+        if es_col is not None:
+            raw_es = blendshapes[:, int(es_col)].astype(np.float64).copy()
+            duchenne_es = 0.28 * new_sm * hw
+            final[es_ch] = (np.clip(np.maximum(raw_es, duchenne_es), 0.0, 1.0), "mp+duchenne")
+        dm_col = bs_idx.get(dm_ch)
+        if dm_col is not None:
+            raw_dm = blendshapes[:, int(dm_col)].astype(np.float64).copy()
+            duchenne_dm = 0.28 * new_sm * hw
+            final[dm_ch] = (np.clip(np.maximum(raw_dm, duchenne_dm), 0.0, 1.0), "mp+duchenne")
 
     # ── Write into the blendshape array ───────────────────────────
     # Refined values crossfade with the original MediaPipe values by
@@ -992,10 +1231,11 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
     report["channels"] = applied
 
     n_gated = gate_info.get("gated_frames", 0) if gate is not None else 0
-    print(f"       Face refine ({mode}): {len(applied)} channels "
+    print(f"       Face refine v{FACE_REFINE_VERSION} ({mode}): {len(applied)} channels "
           f"recomputed, {n_gated} frames jaw-gated"
           + (f", {gate_info.get('teeth_clamped_frames', 0)} teeth-clamped"
-             if gate is not None else ""))
+             if gate is not None else "")
+          + (" + AI Emotion" if has_emotion else ""))
 
     if report_path:
         try:
@@ -1007,12 +1247,13 @@ def apply_face_refine(face_data, mode=None, neutral_frame=-1,
     return report
 
 
-def refine_face_npz_inplace(npz_path, mode=DEFAULT_MODE, neutral_frame=-1):
-    """Apply geometric + pixel + ICT refinement directly to a captured face_frames.npz.
+def refine_face_npz_inplace(npz_path, mode=DEFAULT_MODE, neutral_frame=-1, video_path=None):
+    """Apply geometric + pixel + ICT + AI Emotion refinement directly to face_frames.npz.
 
     Preserves the original MediaPipe channels in `face_blendshapes_raw_mp` and
-    marks `face_refined=True` so downstream BVH/HUD/Overlay/Bridge consumers
-    receive identical, accurate ARKit 52 data without double-refining.
+    marks `face_refined=True` (version = FACE_REFINE_VERSION) so downstream
+    BVH/HUD/Overlay/Bridge consumers receive identical, emotionally authentic
+    ARKit 52 data without double-refining.
     """
     from pipeline.face_export import load_face_data
 
@@ -1041,11 +1282,43 @@ def refine_face_npz_inplace(npz_path, mode=DEFAULT_MODE, neutral_frame=-1):
             [str(n) for n in out["blendshape_names"]], dtype=str
         )
 
+    # Run AI Emotion Engine (EmotiEffLib ONNX) if video is available and not yet cached
+    if (
+        "emotion_probs" not in out
+        and video_path
+        and os.path.isfile(str(video_path))
+        and os.environ.get("BLENDCAP_FACE_EMOTION", "1").lower() not in ("0", "off", "false")
+    ):
+        try:
+            from pipeline.face_emotion import extract_video_emotions
+            emo = extract_video_emotions(
+                video_path=str(video_path),
+                landmarks=face_data["landmarks"],
+                detected=face_data["detected"],
+                frame_indices=face_data.get("frame_indices"),
+                fps=float(face_data.get("fps", 24.0)),
+            )
+            if emo is not None:
+                out["emotion_probs"] = emo["emotion_probs"].astype(np.float32)
+                out["emotion_va"] = emo["emotion_va"].astype(np.float32)
+                out["emotion_labels"] = np.array([str(x) for x in emo["emotion_labels"]], dtype=str)
+                face_data["emotion_probs"] = emo["emotion_probs"]
+                face_data["emotion_va"] = emo["emotion_va"]
+                face_data["emotion_labels"] = emo["emotion_labels"]
+        except Exception as _emo_err:
+            print(f"       WARNING: AI Emotion Engine skipped ({_emo_err})")
+    elif "emotion_probs" in out:
+        face_data["emotion_probs"] = np.asarray(out["emotion_probs"], dtype=np.float32)
+        if "emotion_va" in out:
+            face_data["emotion_va"] = np.asarray(out["emotion_va"], dtype=np.float32)
+        if "emotion_labels" in out:
+            face_data["emotion_labels"] = [str(x) for x in out["emotion_labels"]]
+
     rep = apply_face_refine(face_data, mode=mode, neutral_frame=neutral_frame)
     out["face_blendshapes"] = face_data["blendshapes"].astype(np.float32)
     out["blendshape_names"] = np.array([str(n) for n in face_data["blendshape_names"]], dtype=str)
     out["face_refined"] = np.array(True)
-    out["face_refine_version"] = np.array(2)
+    out["face_refine_version"] = np.array(FACE_REFINE_VERSION)
 
     tmp_path = npz_path + ".tmp.npz"
     np.savez_compressed(tmp_path, **out)

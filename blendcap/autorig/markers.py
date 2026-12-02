@@ -389,6 +389,8 @@ def get_marker_pos(key: str) -> Optional[Vector]:
     obj = bpy.data.objects.get(marker_obj_name(key))
     if obj is None:
         return None
+    if obj.parent is None:
+        return obj.location.copy()
     return obj.matrix_world.translation.copy()
 
 
@@ -416,6 +418,7 @@ def set_marker(
         col.objects.link(obj)
 
     obj.location = location.copy()
+    obj.matrix_world.translation = location.copy()
     obj.empty_display_size = max(0.004, rad_frac * max(0.3, char_height))
     obj.show_in_front = True
     obj.show_name = False
