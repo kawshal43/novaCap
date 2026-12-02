@@ -584,6 +584,11 @@ def clear_all_markers():
             bpy.data.objects.remove(obj, do_unlink=True)
     if col is not None and len(col.objects) == 0:
         bpy.data.collections.remove(col)
+    try:
+        from .marker_overlay import tag_view3d_redraw
+        tag_view3d_redraw()
+    except Exception:
+        pass
 
 
 def count_markers() -> int:

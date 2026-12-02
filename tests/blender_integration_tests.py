@@ -180,6 +180,15 @@ def run_all():
     ok, msg = skinner.bind_character_to_novacap_rig(bpy.context)
     check(ok, f"Bind & Auto-Weight: {msg}")
     check("0 fallback" in msg, f"Zero unweighted fallback vertices on EM3D_Base_Body ({msg})")
+    check(
+        markers.count_markers() == 0 and bpy.data.collections.get(markers.MARKER_COLLECTION) is None,
+        f"Smart Markers & 3D overlay collection auto-removed after bind (left={markers.count_markers()})",
+    )
+    check(
+        hair_rig.count_hair_marker_chains(scene) == 0
+        and bpy.data.collections.get(hair_rig.HAIR_GUIDE_COLLECTION) is None,
+        "Hair Guide Markers auto-removed after bind",
+    )
 
     body_obj = bpy.data.objects["EM3D_Base_Body"]
     vgs = {vg.index: vg.name for vg in body_obj.vertex_groups}

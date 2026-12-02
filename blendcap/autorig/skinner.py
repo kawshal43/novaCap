@@ -1656,6 +1656,28 @@ def bind_character_to_novacap_rig(context) -> Tuple[bool, str]:
     if props.auto_link_retarget:
         link_rig_to_novacap_retarget(context, arm_obj)
 
+    # 8. Clean up all temporary Smart Markers, Hair Guide Markers & 3D Overlay Lines after successful bind!
+    try:
+        from .markers import clear_all_markers
+        clear_all_markers()
+    except Exception:
+        pass
+    try:
+        from .hair_rig import clear_custom_hair_guides
+        clear_custom_hair_guides()
+    except Exception:
+        pass
+    try:
+        from .hair_wizard import clear_hair_guide_curves
+        clear_hair_guide_curves()
+    except Exception:
+        pass
+    try:
+        from .marker_overlay import tag_view3d_redraw
+        tag_view3d_redraw(context)
+    except Exception:
+        pass
+
     # Select the rigged armature cleanly in Object Mode
     safe_object_mode(context)
     safe_deselect_all(context)

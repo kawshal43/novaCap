@@ -1584,6 +1584,7 @@ class NOVACAP_OT_autorig_quick_rig_selected_hair(bpy.types.Operator):
             return {"CANCELLED"}
 
         skin_info = skin_all_hair_objects(context, arm)
+        clear_custom_hair_guides()
         arm.show_in_front = True
         try:
             from .hair_physics import sync_hair_chains_list
@@ -1592,10 +1593,7 @@ class NOVACAP_OT_autorig_quick_rig_selected_hair(bpy.types.Operator):
             pass
 
         rig_note = f"Built '{arm.name}' + " if built_new_rig else ""
-        full = (
-            f"{rig_note}{msg_h} | Bound: {skin_info} | "
-            "Drag any NC_HMKR_* sphere (G) & click 'Generate & Skin Hair Chains' to fine-tune."
-        )
+        full = f"{rig_note}{msg_h} | Bound: {skin_info}"
         props.status_message = full
         self.report({"INFO"}, full)
         return {"FINISHED"}
@@ -1618,6 +1616,7 @@ class NOVACAP_OT_autorig_generate_hair(bpy.types.Operator):
             self.report({"ERROR"}, msg)
             return {"CANCELLED"}
         skin_info = skin_all_hair_objects(context, arm)
+        clear_custom_hair_guides()
         try:
             from .hair_physics import sync_hair_chains_list
             sync_hair_chains_list(arm, props)
