@@ -72,6 +72,10 @@ class CaptureConfig:
     # 8 GB GPU Resource Management
     low_memory: bool = False
     resource_safety: bool = True
+    # Phase 3: Temporal Body Engine & Moving-Camera Solver
+    body_engine: str = "sam3d_fast"       # sam3d_fast | sam3d_temporal | flowhmr
+    camera_motion: str = "static"         # static | visual_odometry | vggt_omega_opt | auto
+    temporal_strength: float = 0.65
     # Flexible user-selectable Face routing (overrides capture_face when set)
     face_mode: str = ""           # "" (derive from take/capture_face) | off | body_cams | body_cam_pick | hmc_video | hmc_hybrid | audio_only | arkit_csv
 
@@ -1150,31 +1154,84 @@ class PipelineRunner:
         overlay_mp4 = d / "overlay.mp4"
 
         if cap_cfg.capture_body:
-            cmd = [
-                str(VENV_PYTHON),
-                str(ROOT_DIR / "save_mhr_data.py"),
-                "--video", take.video_path,
-                "--output", str(body_npz),
-            ] + trim_args
-            if not cap_cfg.refine_hands:
-                cmd.append("--no-hands")
-            if cap_cfg.capture_skip > 0:
-                cmd += ["--capture-skip", str(cap_cfg.capture_skip)]
-            if cap_cfg.fov_mode == "EVERY":
-                cmd.append("--no-fov-cache")
-            elif cap_cfg.fov_mode == "MANUAL" and cap_cfg.focal_mm > 0:
-                cmd += ["--focal-mm", f"{cap_cfg.focal_mm:.2f}"]
-            if cap_cfg.multi_person:
-                cmd.append("--people")
-            if cap_cfg.batch_size > 0:
-                cmd += ["--batch-size", str(cap_cfg.batch_size)]
+            engine = (cap_cfg.body_engine or "sam3d_fast").strip().lower()
+            cam_mode = (cap_cfg.camera_motion or "static").strip().lower()
+            cam_npz = d / "camera_trajectory.npz"
 
-            rc, _ = self._run_step(f"Body Capture ({cap_cfg.speed_preset.upper()} · CUDA)", cmd, env, cursor, spans["body"])
-            cursor += spans["body"]
-            if self._cancelled:
-                return False, "Capture cancelled."
-            if rc != 0 or not body_npz.is_file():
-                return False, f"Body capture failed (exit {rc})."
+            if engine == "flowhmr":
+                from pipeline.flowhmr_engine import run_flowhmr_pipeline
+                self._on_log(f"\n=== Body Capture (FlowHMR 0.46B Temporal ODE · Camera: {cam_mode}) ===")
+                self._on_progress(ProgressEvent(cursor + 2.0, "FlowHMR Body ODE", "Running 20-step temporal flow-matching..."))
+                res_fh = run_flowhmr_pipeline(
+                    video_path=take.video_path,
+                    out_mhr_npz=body_npz,
+                    camera_mode=cam_mode if cam_mode != "static" else "static",
+                    start_frame=take.start_frame,
+                    max_frames=take.max_frames,
+                    allow_fallback_to_temporal_refine=False,
+                    progress_cb=lambda cur, tot, m: self._on_progress(
+                        ProgressEvent(cursor + (cur / float(max(1, tot))) * spans["body"], "FlowHMR", m)
+                    ),
+                )
+                cursor += spans["body"]
+                self._on_log(f"[FlowHMR] Complete: {res_fh}")
+            else:
+                cmd = [
+                    str(VENV_PYTHON),
+                    str(ROOT_DIR / "save_mhr_data.py"),
+                    "--video", take.video_path,
+                    "--output", str(body_npz),
+                ] + trim_args
+                if not cap_cfg.refine_hands:
+                    cmd.append("--no-hands")
+                if cap_cfg.capture_skip > 0:
+                    cmd += ["--capture-skip", str(cap_cfg.capture_skip)]
+                if cap_cfg.fov_mode == "EVERY":
+                    cmd.append("--no-fov-cache")
+                elif cap_cfg.fov_mode == "MANUAL" and cap_cfg.focal_mm > 0:
+                    cmd += ["--focal-mm", f"{cap_cfg.focal_mm:.2f}"]
+                if cap_cfg.multi_person:
+                    cmd.append("--people")
+                if cap_cfg.batch_size > 0:
+                    cmd += ["--batch-size", str(cap_cfg.batch_size)]
+
+                rc, _ = self._run_step(f"Body Capture ({cap_cfg.speed_preset.upper()} · CUDA)", cmd, env, cursor, spans["body"] * 0.85)
+                if self._cancelled:
+                    return False, "Capture cancelled."
+                if rc != 0 or not body_npz.is_file():
+                    return False, f"Body capture failed (exit {rc})."
+
+                # Optional Moving-Camera Solver + Temporal World-Space Motion Refiner
+                if cam_mode in ("visual_odometry", "vggt_omega_opt", "auto"):
+                    from pipeline.camera_solver import apply_camera_trajectory_to_mhr, solve_camera_trajectory
+                    self._on_log(f"\n=== Moving-Camera Solver ({cam_mode}) ===")
+                    cam_res = solve_camera_trajectory(
+                        take.video_path,
+                        mode=cam_mode,
+                        output_npz=cam_npz,
+                        start_frame=take.start_frame,
+                        max_frames=take.max_frames,
+                    )
+                    self._on_log(
+                        f"[Camera Solver] mode={cam_res['mode']} · max_rot={float(cam_res.get('max_rotation_deg', 0.0)):.1f} deg"
+                    )
+                    if engine != "sam3d_temporal":
+                        apply_camera_trajectory_to_mhr(body_npz, cam_npz)
+
+                if engine == "sam3d_temporal":
+                    from pipeline.flowhmr_engine import temporal_world_refine_mhr
+                    self._on_log("\n=== Temporal World-Space Motion Refiner (Riemannian SO(3) + Depth De-Pump) ===")
+                    tref = temporal_world_refine_mhr(
+                        body_npz,
+                        camera_npz_path=cam_npz if cam_npz.is_file() else None,
+                        strength=float(cap_cfg.temporal_strength or 0.65),
+                    )
+                    self._on_log(
+                        f"[Temporal Refiner] Jitter -{tref.get('jitter_reduction_pct', 0)}% · "
+                        f"Depth pump -{tref.get('depth_pump_reduction_pct', 0)}%"
+                    )
+                cursor += spans["body"]
+
             take.body_npz = str(body_npz)
             take.capture_settings = asdict(cap_cfg)
             take.save()

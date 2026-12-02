@@ -192,6 +192,8 @@ class _StudioState:
         self.live_stream = LiveBoneStreamServer(DEFAULT_LIVE_STREAM_HOST, DEFAULT_LIVE_STREAM_PORT)
         self.ue5_udp = UnrealLiveLinkUDPSender(DEFAULT_UE5_UDP_HOST, DEFAULT_UE5_UDP_PORT)
         self.active_stream_take: PreparedStreamTake | None = None
+        from pipeline.model_registry import ModelDownloadManager
+        self.model_downloads = ModelDownloadManager(on_event=lambda snap: self.broadcast("model_download", snap))
 
         self.runner = PipelineRunner(
             on_log=self._on_log,
@@ -361,6 +363,15 @@ def _open_native_dialog(kind: str) -> Any:
                         ("All Files", "*.*"),
                     ],
                 ) or ""
+            elif kind == "model":
+                result[0] = filedialog.askopenfilename(
+                    parent=root,
+                    title="Select AI Model Checkpoint — Nova Cap Model Manager",
+                    filetypes=[
+                        ("Model Weights", "*.ckpt *.pt *.pth *.safetensors *.npz *.tar *.yml *.yaml *.json"),
+                        ("All Files", "*.*"),
+                    ],
+                ) or ""
             else:
                 result[0] = filedialog.askdirectory(
                     parent=root,
@@ -479,6 +490,9 @@ class CaptureReq(BaseModel):
     force_recapture: bool = False
     low_memory: bool = False
     resource_safety: bool = True
+    body_engine: str = "sam3d_fast"
+    camera_motion: str = "static"
+    temporal_strength: float = 0.65
     run_bvh_after: bool = True
     bvh: dict[str, Any] | None = None
 
@@ -587,6 +601,29 @@ class ExportFbxReq(BaseModel):
 class ExportLiveLinkCsvReq(BaseModel):
     face_boost: float = 1.0
     fps_override: float = 0.0
+
+
+class ModelDownloadReq(BaseModel):
+    hf_token: str = ""
+
+
+class ModelImportReq(BaseModel):
+    source_path: str
+    use_hardlink: bool = True
+    verify_sha: bool = True
+
+
+class SolveCameraReq(BaseModel):
+    mode: str = "visual_odometry"
+    apply_to_mhr: bool = True
+    interval: int = 0
+
+
+class TemporalRefineReq(BaseModel):
+    strength: float = 0.65
+    camera_mode: str = "static"
+    remove_depth_pump: bool = True
+    force: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -1830,6 +1867,167 @@ def api_export_livelink_csv(clip_name: str, req: ExportLiveLinkCsvReq):
     except Exception as exc:
         raise HTTPException(500, f"UE5 Live Link CSV export failed: {exc}")
     return {"ok": True, "csv": csv_res}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: AI Model Manager, Moving-Camera Solver & Temporal World Refiner
+# ---------------------------------------------------------------------------
+@app.post("/api/dialog/open-model-file")
+def api_dialog_open_model_file():
+    return {"path": _open_native_dialog("model")}
+
+
+@app.get("/api/models")
+def api_models_inventory():
+    from pipeline.camera_solver import vggt_omega_ready
+    from pipeline.flowhmr_engine import flowhmr_readiness
+    from pipeline.model_registry import list_models_inventory
+
+    inv = list_models_inventory()
+    ok_vggt, vggt_msg = vggt_omega_ready()
+    inv["downloads"] = STATE.model_downloads.snapshot()
+    inv["flowhmr"] = flowhmr_readiness()
+    inv["vggt_omega"] = {"ready": ok_vggt, "detail": vggt_msg}
+    return {"ok": True, **inv}
+
+
+@app.post("/api/models/{model_key}/download")
+def api_models_download(model_key: str, req: ModelDownloadReq):
+    try:
+        job = STATE.model_downloads.start_download(model_key, hf_token=req.hf_token)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/models/{model_key}/cancel")
+def api_models_cancel(model_key: str):
+    cancelled = STATE.model_downloads.cancel_download(model_key)
+    return {"ok": True, "cancelled": cancelled}
+
+
+@app.post("/api/models/{model_key}/import")
+def api_models_import(model_key: str, req: ModelImportReq):
+    from pipeline.model_registry import import_local_model
+    try:
+        res = import_local_model(
+            model_key,
+            source_path=req.source_path,
+            use_hardlink=bool(req.use_hardlink),
+            verify_sha=bool(req.verify_sha),
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
+    return res
+
+
+@app.post("/api/models/{model_key}/verify")
+def api_models_verify(model_key: str):
+    from pipeline.model_registry import verify_model
+    try:
+        res = verify_model(model_key)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "Verification failed"))
+    return res
+
+
+@app.delete("/api/models/{model_key}")
+def api_models_delete(model_key: str):
+    from pipeline.model_registry import delete_optional_model
+    try:
+        res = delete_optional_model(model_key)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return res
+
+
+@app.post("/api/takes/{clip_name}/solve-camera")
+def api_solve_camera(clip_name: str, req: SolveCameraReq):
+    if STATE.runner.is_running or STATE.batch_queue.is_running:
+        raise HTTPException(409, "Cannot solve camera while another job is running.")
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    if not take.video_path or not os.path.isfile(take.video_path):
+        raise HTTPException(400, "No valid source video attached to this take.")
+
+    from pipeline.camera_solver import apply_camera_trajectory_to_mhr, solve_camera_trajectory
+    cam_npz = Path(take.take_dir) / "camera_trajectory.npz"
+    try:
+        cam_data = solve_camera_trajectory(
+            take.video_path,
+            mode=req.mode,
+            output_npz=cam_npz,
+            interval=int(req.interval or 0),
+            start_frame=int(take.start_frame or 0),
+            max_frames=int(take.max_frames or 0),
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"Camera solver failed: {exc}")
+
+    stab = None
+    if req.apply_to_mhr and take.body_npz and os.path.isfile(take.body_npz):
+        try:
+            stab = apply_camera_trajectory_to_mhr(take.body_npz, cam_npz, force=True)
+        except Exception as exc:
+            stab = {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "camera": {
+            "mode": str(cam_data.get("mode", req.mode)),
+            "moving_camera": bool(cam_data.get("moving_camera", False)),
+            "max_rotation_deg": round(float(cam_data.get("max_rotation_deg", 0.0)), 2),
+            "frames": int(cam_data["camera_RT_yup"].shape[0]),
+            "path": str(cam_npz),
+        },
+        "stabilized": stab,
+    }
+
+
+@app.post("/api/takes/{clip_name}/temporal-refine")
+def api_temporal_refine(clip_name: str, req: TemporalRefineReq):
+    if STATE.runner.is_running or STATE.batch_queue.is_running:
+        raise HTTPException(409, "Cannot refine take while another job is running.")
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found.")
+    if not take.body_npz or not os.path.isfile(take.body_npz):
+        raise HTTPException(400, "No Body NPZ captured yet for this take. Capture body first.")
+
+    from pipeline.camera_solver import solve_camera_trajectory
+    from pipeline.flowhmr_engine import temporal_world_refine_mhr
+
+    cam_npz = Path(take.take_dir) / "camera_trajectory.npz"
+    if req.camera_mode in ("visual_odometry", "vggt_omega_opt", "auto") and take.video_path and os.path.isfile(take.video_path):
+        solve_camera_trajectory(
+            take.video_path,
+            mode=req.camera_mode,
+            output_npz=cam_npz,
+            start_frame=int(take.start_frame or 0),
+            max_frames=int(take.max_frames or 0),
+        )
+
+    try:
+        ref = temporal_world_refine_mhr(
+            take.body_npz,
+            camera_npz_path=cam_npz if cam_npz.is_file() else None,
+            strength=float(req.strength),
+            remove_depth_pump=bool(req.remove_depth_pump),
+            force=bool(req.force),
+        )
+    except Exception as exc:
+        raise HTTPException(400, f"Temporal refinement failed: {exc}")
+
+    return {"ok": True, "refine": ref}
 
 
 # Mount static frontend (explicitly register .js & .glb MIME types for Windows ES modules & WebGL)

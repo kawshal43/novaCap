@@ -17,7 +17,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 1.8l2.4 6.6 6.8 2.4-6.8 2.4L12 20l-2.4-6.8-6.8-2.4 6.8-2.4L12 1.8z"/></svg>
         </div>
         <span class="brand-title">NOVA CAP</span>
-        <span class="brand-tag">v3.3</span>
+        <span class="brand-tag">v3.10</span>
       </div>
 
       <div class="active-take-pill" id="activeTakePill" title="Active mocap take">
@@ -91,6 +91,10 @@
         <span>Takes</span>
       </button>
       <div class="rail-spacer"></div>
+      <button class="rail-btn" data-panel="models" title="AI Model Manager (FlowHMR, VGGT-Omega, RIFE 4.9, SAM 3.1)">
+        <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <span>Models</span>
+      </button>
       <button class="rail-btn" data-panel="console" title="Live Pipeline Console">
         <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         <span>Log</span>
@@ -479,6 +483,27 @@
                 <button class="btn btn-sm" id="btnUpsampleFps" title="Interpolate low-FPS source video to smooth CFR">⚡ Upsample</button>
               </div>
             </div>
+            <div class="row">
+              <div class="row-label"><span>Body Motion Engine</span><small>Temporal world-space or FlowHMR ODE</small></div>
+              <select id="selBodyEngine" style="width:185px;">
+                <option value="sam3d_fast" selected>SAM 3D Body (Fast)</option>
+                <option value="sam3d_temporal">SAM 3D + Temporal World Refiner</option>
+                <option value="flowhmr">FlowHMR 0.46B (20-Step ODE)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Camera Motion Solver</span><small>Stabilize panning / handheld video</small></div>
+              <select id="selCameraMotion" style="width:185px;">
+                <option value="static" selected>Static Tripod</option>
+                <option value="visual_odometry">Moving Cam (Visual Odometry)</option>
+                <option value="vggt_omega_opt">VGGT-Ω 1B OPT (Neural)</option>
+                <option value="auto">Auto (VGGT-Ω / VO)</option>
+              </select>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:4px;">
+              <button class="btn btn-sm" id="btnSolveCameraNow" style="flex:1;" title="Estimate moving camera &amp; stabilize existing body capture">🎥 Stabilize Cam</button>
+              <button class="btn btn-sm" id="btnTemporalRefineNow" style="flex:1;" title="Apply Riemannian SO(3) temporal smoothing &amp; Z-depth de-pumping to current take">✨ Temporal Refine</button>
+            </div>
             <div class="info-strip" id="gpuEstimateStrip">Load a video to estimate CUDA capture time.</div>
           </div>
 
@@ -796,7 +821,19 @@
           <div class="takes-list" id="takesList"></div>
         </div>
 
-        <!-- VIEW 6: LIVE CONSOLE -->
+        <!-- VIEW 6: AI MODEL MANAGER -->
+        <div class="panel-view" id="panel-models">
+          <div class="card">
+            <div class="card-title"><span>AI Model Manager</span><span id="modelsSummaryBadge">Checking…</span></div>
+            <div class="info-strip" id="modelsReadinessStrip">Zero-copy weight sharing reuses local SAM 3D Body checkpoints with FlowHMR. All downloads are SHA-256 verified.</div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-sm" id="btnRefreshModels" style="flex:1;">↻ Refresh Inventory</button>
+            </div>
+          </div>
+          <div id="modelsListContainer" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+
+        <!-- VIEW 7: LIVE CONSOLE -->
         <div class="panel-view" id="panel-console">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-size:11.5px; color:var(--text-dim);">Live Nova Cap Pipeline Output</span>
@@ -830,7 +867,7 @@
   </div>
 </div>
 
-<script src="/static/viewport3d.js?v=3.9.0"></script>
-<script src="/static/app.js?v=3.9.0"></script>
+<script src="/static/viewport3d.js?v=3.10.0"></script>
+<script src="/static/app.js?v=3.10.0"></script>
 </body>
 </html>

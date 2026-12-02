@@ -2,7 +2,7 @@
 from pathlib import Path
 
 APP_NAME = "Nova Cap"
-STUDIO_VERSION = "3.9.0"
+STUDIO_VERSION = "3.10.0"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 VENV_PYTHON = ROOT_DIR / "venv" / "Scripts" / "python.exe"
 CHECKPOINTS_DIR = ROOT_DIR / "checkpoints"

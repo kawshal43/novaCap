@@ -153,6 +153,7 @@
     queue: ["Overnight Batch Queue", "Unattended Multi-Take Studio Rendering (Sleep Prevented)"],
     bridge: ["Nova Cap Bridge (Blender 5.2)", "Live Localhost Push · Armature · All Studio Cams · ARKit 52"],
     takes: ["Takes Library", "Saved Studio Captures & Imported Caches"],
+    models: ["AI Model Manager", "FlowHMR · VGGT-Ω OPT · RIFE 4.9 · GeoCalib · Zero-Copy SAM Sharing"],
     console: ["Pipeline Console", "Real-Time Subprocess Output & Diagnostics"],
   };
 
@@ -170,6 +171,7 @@
     if (name === "bridge") pollBridge();
     if (name === "queue") refreshQueue();
     if (name === "cameras") renderCameraDeck();
+    if (name === "models") loadModelsInventory();
   }
 
   document.querySelectorAll(".rail-btn").forEach((btn) => {
@@ -1925,6 +1927,9 @@
       force_recapture: $("chkForceRecap").checked,
       low_memory: $("selResourceMode") ? $("selResourceMode").value === "low_memory" : false,
       resource_safety: $("chkResourceSafety") ? $("chkResourceSafety").checked : true,
+      body_engine: $("selBodyEngine") ? $("selBodyEngine").value : "sam3d_fast",
+      camera_motion: $("selCameraMotion") ? $("selCameraMotion").value : "static",
+      temporal_strength: 0.65,
     };
   }
 
@@ -2542,6 +2547,7 @@
     es.addEventListener("gpu", (ev) => applyGpuStats(JSON.parse(ev.data)));
     es.addEventListener("queue", (ev) => renderQueue(JSON.parse(ev.data)));
     es.addEventListener("log", (ev) => appendLog(JSON.parse(ev.data).line));
+    es.addEventListener("model_download", (ev) => onModelDownloadEvent(JSON.parse(ev.data)));
     es.addEventListener("progress", (ev) => {
       const p = JSON.parse(ev.data);
       const parts = [`${Math.round(p.pct)}%`];
@@ -2573,12 +2579,227 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Phase 3: AI Model Manager, Moving-Camera Solver & Temporal World Refiner
+  // ---------------------------------------------------------------------------
+  let _modelsInventory = null;
+
+  function onModelDownloadEvent(snap) {
+    if (!snap || !snap.key) return;
+    if (_modelsInventory) {
+      _modelsInventory.downloads = _modelsInventory.downloads || {};
+      _modelsInventory.downloads[snap.key] = snap;
+      renderModelsList();
+    }
+    if (snap.state === "done") {
+      toast(`${snap.name || snap.key} downloaded & SHA-256 verified!`, "ok");
+      loadModelsInventory();
+    } else if (snap.state === "error") {
+      toast(`${snap.name || snap.key} download failed: ${snap.error}`, "err");
+    }
+  }
+
+  async function loadModelsInventory() {
+    try {
+      const res = await api("GET", "/api/models");
+      _modelsInventory = res;
+      renderModelsList();
+    } catch (err) {
+      if ($("modelsSummaryBadge")) $("modelsSummaryBadge").textContent = "Error";
+      console.warn(err);
+    }
+  }
+
+  function renderModelsList() {
+    const inv = _modelsInventory;
+    const host = $("modelsListContainer");
+    if (!inv || !host) return;
+    const badge = $("modelsSummaryBadge");
+    if (badge) badge.textContent = `${inv.installed_count}/${inv.total_count} · ${inv.total_gb} GB`;
+    const rd = inv.readiness || {};
+    const strip = $("modelsReadinessStrip");
+    if (strip) {
+      const flags = [
+        `SAM 3D: ${rd.sam3d_fast ? "READY" : "MISSING"}`,
+        `Temporal Refiner: ${rd.sam3d_temporal ? "READY" : "MISSING"}`,
+        `FlowHMR: ${rd.flowhmr ? "READY" : "Optional"}`,
+        `VGGT-Ω OPT: ${rd.vggt_omega_opt ? "READY" : "VO Fallback"}`,
+        `RIFE 4.9: ${rd.rife49 ? "READY" : "DIS Fallback"}`,
+      ];
+      strip.textContent = flags.join(" · ");
+    }
+
+    const downloads = inv.downloads || {};
+    const catLabels = {
+      core: "Core Bundled",
+      temporal_body: "FlowHMR Temporal Body",
+      camera: "Moving & Multi-Cam",
+      vfi: "Frame Upsampling",
+      tracker: "Person Tracker",
+    };
+    host.innerHTML = "";
+    for (const m of (inv.models || [])) {
+      const dl = downloads[m.key];
+      const isDl = dl && dl.state === "downloading";
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.padding = "8px 10px";
+      const statusCol = m.installed ? "#10b981" : (isDl ? "#38bdf8" : "#94a3b8");
+      const statusTxt = isDl
+        ? `Downloading ${Math.round(dl.pct || 0)}%`
+        : (m.installed ? `${m.size_mb >= 1024 ? (m.size_mb / 1024).toFixed(2) + " GB" : m.size_mb + " MB"}${m.sha_verified ? " ✓" : ""}` : `Missing (~${m.min_mb >= 1024 ? (m.min_mb / 1024).toFixed(1) + " GB" : Math.round(m.min_mb) + " MB"})`);
+
+      const top = document.createElement("div");
+      top.className = "card-title";
+      top.style.marginBottom = "3px";
+      top.innerHTML = `<span style="font-size:12px;">${m.name}</span><span style="color:${statusCol}; font-size:11px;">${statusTxt}</span>`;
+      card.appendChild(top);
+
+      const meta = document.createElement("div");
+      meta.style.cssText = "font-size:11px; color:var(--text-dim); margin-bottom:6px; line-height:1.35;";
+      meta.textContent = `${catLabels[m.category] || m.category} · ${m.license} — ${m.description}`;
+      card.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex; gap:5px; flex-wrap:wrap;";
+
+      if (isDl) {
+        const btnC = document.createElement("button");
+        btnC.className = "btn btn-danger btn-sm";
+        btnC.textContent = "Cancel";
+        btnC.addEventListener("click", async () => {
+          await api("POST", `/api/models/${encodeURIComponent(m.key)}/cancel`).catch(() => {});
+          loadModelsInventory();
+        });
+        actions.appendChild(btnC);
+      } else {
+        if (!m.installed && m.can_download) {
+          const btnD = document.createElement("button");
+          btnD.className = "btn btn-primary btn-sm";
+          btnD.textContent = "⬇ Download";
+          btnD.addEventListener("click", async () => {
+            try {
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/download`, { hf_token: "" });
+              toast(`Downloading ${m.name}…`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+          });
+          actions.appendChild(btnD);
+        }
+        if (!m.installed) {
+          const btnI = document.createElement("button");
+          btnI.className = "btn btn-sm";
+          btnI.textContent = "📂 Import File…";
+          btnI.title = m.import_hint || "Import local downloaded checkpoint";
+          btnI.addEventListener("click", async () => {
+            try {
+              const dlg = await api("POST", "/api/dialog/open-model-file");
+              if (!dlg.path) return;
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/import`, {
+                source_path: dlg.path,
+                use_hardlink: true,
+                verify_sha: true,
+              });
+              toast(`Imported ${m.name}!`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+          });
+          actions.appendChild(btnI);
+        }
+        if (m.installed) {
+          const btnV = document.createElement("button");
+          btnV.className = "btn btn-sm";
+          btnV.textContent = "✓ Verify";
+          btnV.addEventListener("click", async () => {
+            btnV.disabled = true;
+            btnV.textContent = "Checking…";
+            try {
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/verify`);
+              toast(`${m.name} SHA-256 OK!`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+            finally { btnV.disabled = false; btnV.textContent = "✓ Verify"; }
+          });
+          actions.appendChild(btnV);
+          if (m.deletable) {
+            const btnDel = document.createElement("button");
+            btnDel.className = "btn btn-danger btn-sm";
+            btnDel.textContent = "Remove";
+            btnDel.addEventListener("click", async () => {
+              try {
+                await api("DELETE", `/api/models/${encodeURIComponent(m.key)}`);
+                toast(`Removed ${m.name}`, "ok");
+                loadModelsInventory();
+              } catch (err) { toast(err.message, "err"); }
+            });
+            actions.appendChild(btnDel);
+          }
+        }
+      }
+      card.appendChild(actions);
+      host.appendChild(card);
+    }
+  }
+
+  if ($("btnRefreshModels")) $("btnRefreshModels").addEventListener("click", loadModelsInventory);
+
+  if ($("btnSolveCameraNow")) {
+    $("btnSolveCameraNow").addEventListener("click", async () => {
+      if (!state.take) { toast("Load a take first", "err"); return; }
+      const btn = $("btnSolveCameraNow");
+      const mode = ($("selCameraMotion") && $("selCameraMotion").value !== "static")
+        ? $("selCameraMotion").value
+        : "visual_odometry";
+      btn.disabled = true;
+      btn.textContent = "Solving Cam…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/solve-camera`, {
+          mode,
+          apply_to_mhr: true,
+        });
+        const c = res.camera || {};
+        toast(`Camera solved (${c.mode} · max rot ${c.max_rotation_deg || 0}°) — rebuild BVH to apply`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎥 Stabilize Cam";
+      }
+    });
+  }
+
+  if ($("btnTemporalRefineNow")) {
+    $("btnTemporalRefineNow").addEventListener("click", async () => {
+      if (!state.take) { toast("Load a take first", "err"); return; }
+      const btn = $("btnTemporalRefineNow");
+      const camMode = $("selCameraMotion") ? $("selCameraMotion").value : "static";
+      btn.disabled = true;
+      btn.textContent = "Refining…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/temporal-refine`, {
+          strength: 0.65,
+          camera_mode: camMode,
+          remove_depth_pump: true,
+          force: true,
+        });
+        const r = res.refine || {};
+        toast(`Temporal refined: jitter -${r.jitter_reduction_pct || 0}%, depth pump -${r.depth_pump_reduction_pct || 0}%!`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✨ Temporal Refine";
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Persistent User Settings (/api/settings)
   // ---------------------------------------------------------------------------
   const PERSIST_IDS = [
     "inPreviewStep", "chkPreviewFace", "chkCapBody", "chkCapFace",
     "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend", "selSpeedPreset",
     "rngCaptureSkip", "selFovMode", "inFocalMm", "selResourceMode", "chkResourceSafety",
+    "selBodyEngine", "selCameraMotion",
     "selBvhMode", "selRestPose", "chkBvhHands", "chkBvhRoot", "chkFootLock",
     "chkAdmmContacts", "selContactMode", "chkFootPin", "rngFootSens",
     "chkBodyGround", "chkFeetFloor", "chkSmoothOn", "rngSmoothBody",
