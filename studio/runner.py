@@ -69,6 +69,9 @@ class CaptureConfig:
     multi_person: bool = False
     preview_step: int = 10
     force_recapture: bool = False
+    # 8 GB GPU Resource Management
+    low_memory: bool = False
+    resource_safety: bool = True
     # Flexible user-selectable Face routing (overrides capture_face when set)
     face_mode: str = ""           # "" (derive from take/capture_face) | off | body_cams | body_cam_pick | hmc_video | hmc_hybrid | audio_only | arkit_csv
 
@@ -88,6 +91,9 @@ class BvhConfig:
     foot_lock: bool = True
     foot_pin: bool = True
     foot_sensitivity: float = 0.50
+    admm_contacts: bool = True
+    contact_mode: str = "flat"    # flat | multi_level
+    use_contacts_json: bool = True
     body_grounding: bool = False
     feet_define_floor: bool = False
     clean_tracking: bool = False
@@ -106,7 +112,12 @@ class ProgressEvent:
     eta_sec: float = -1.0
 
 
-def build_subprocess_env(backend: str = "GPU", speed_preset: str = "quality") -> dict[str, str]:
+def build_subprocess_env(
+    backend: str = "GPU",
+    speed_preset: str = "quality",
+    low_memory: bool = False,
+    resource_safety: bool = True,
+) -> dict[str, str]:
     """Build an offline-first subprocess environment pointing at local checkpoints."""
     env = os.environ.copy()
     env["BLENDCAP_CHECKPOINTS"] = str(CHECKPOINTS_DIR)
@@ -120,6 +131,8 @@ def build_subprocess_env(backend: str = "GPU", speed_preset: str = "quality") ->
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128"
+    env["NOVACAP_LOW_MEMORY"] = "1" if low_memory else "0"
+    env["NOVACAP_RESOURCE_SAFETY"] = "1" if resource_safety else "0"
 
     preset_key = (speed_preset or "quality").strip().lower()
     img_sz = SPEED_PRESET_IMG_SIZE.get(preset_key, 512)
@@ -222,6 +235,13 @@ def build_bvh_command(take: TakeManifest, cfg: BvhConfig) -> tuple[list[str], Pa
         if mode in ("body", "both"):
             if not cfg.foot_lock:
                 cmd.append("--no-foot-lock")
+            elif cfg.admm_contacts:
+                cmd.append("--admm-contacts")
+                cmode = cfg.contact_mode if cfg.contact_mode in ("flat", "multi_level") else "flat"
+                cmd.extend(["--contact-mode", cmode])
+                cjson = d / "contacts.json"
+                if cfg.use_contacts_json and cjson.is_file():
+                    cmd.extend(["--contacts-json", str(cjson)])
             cmd.extend(["--foot-sensitivity", f"{cfg.foot_sensitivity:.3f}"])
             if not cfg.foot_pin:
                 cmd.append("--no-foot-pin")
@@ -1100,7 +1120,10 @@ class PipelineRunner:
 
         d = Path(take.take_dir)
         d.mkdir(parents=True, exist_ok=True)
-        env = build_subprocess_env(cap_cfg.backend, cap_cfg.speed_preset)
+        env = build_subprocess_env(
+            cap_cfg.backend, cap_cfg.speed_preset,
+            low_memory=cap_cfg.low_memory, resource_safety=cap_cfg.resource_safety,
+        )
 
         steps: list[tuple[str, float]] = []
         if cap_cfg.capture_body:
@@ -1260,7 +1283,10 @@ class PipelineRunner:
 
         d = Path(take.take_dir)
         d.mkdir(parents=True, exist_ok=True)
-        env = build_subprocess_env(cap_cfg.backend, cap_cfg.speed_preset)
+        env = build_subprocess_env(
+            cap_cfg.backend, cap_cfg.speed_preset,
+            low_memory=cap_cfg.low_memory, resource_safety=cap_cfg.resource_safety,
+        )
         face_mode = _resolve_face_mode(take, cap_cfg)
         mhr_model = CHECKPOINTS_DIR / "sam-3d-body-dinov3" / "assets" / "mhr_model.pt"
 

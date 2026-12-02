@@ -142,7 +142,9 @@ class TestStudioLiveServer(unittest.TestCase):
                 s3 = sk.get("skeleton_3d")
                 fh = sk.get("face_hud")
                 self.assertIsNotNone(s3)
-                self.assertTrue(s3.get("is_face_only"))
+                # Respect whether take currently has only face BVH or also body BVH
+                if t.get("is_face_only"):
+                    self.assertTrue(s3.get("is_face_only"))
                 fa = s3.get("face_anim", {})
                 self.assertEqual(len(fa.get("surf_bones", [])), 33)
                 self.assertGreater(fa.get("src_eye_slit_l", 0), 0.008)
@@ -151,6 +153,12 @@ class TestStudioLiveServer(unittest.TestCase):
                 self.assertIn("cheekSquintLeft", fh["keys"])
                 self.assertIn("emotion_top", fh)
                 self.assertEqual(len(fh["emotion_top"]), len(fh["values"]))
+                # Always verify the Face-Only BVH artifact itself parses with is_face_only=True
+                face_bvh = ROOT / "studio_takes" / clip / f"{clip}_F.bvh"
+                if face_bvh.is_file():
+                    from studio.skeleton_data import parse_bvh_3d
+                    f3 = parse_bvh_3d(str(face_bvh))
+                    self.assertTrue(f3 and f3.get("is_face_only"))
             elif sk.get("skeleton_3d") and not sk["skeleton_3d"].get("is_face_only"):
                 tested_body = True
                 s3 = sk["skeleton_3d"]

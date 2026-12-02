@@ -458,6 +458,27 @@
               <div class="row-label"><span>Focal Length (35mm eq.)</span></div>
               <input type="number" id="inFocalMm" class="w-sm" min="12" max="200" step="1" value="35" />
             </div>
+            <div class="row">
+              <div class="row-label"><span>Resource Mode</span><small>8 GB GPU offload &amp; adaptive batch</small></div>
+              <select id="selResourceMode" style="width:170px;">
+                <option value="auto" selected>Automatic (Fast)</option>
+                <option value="low_memory">Low Memory (8 GB Safe)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Resource Safety Guard</span><small>RAM/VRAM headroom stop &amp; OOM retry</small></div>
+              <label class="switch"><input type="checkbox" id="chkResourceSafety" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Low-FPS Upsampler</span><small>RIFE 4.9 / Optical-Flow CFR VFI</small></div>
+              <div style="display:flex; gap:4px; align-items:center;">
+                <select id="selUpsampleFps" style="width:74px;">
+                  <option value="30" selected>30 fps</option>
+                  <option value="60">60 fps</option>
+                </select>
+                <button class="btn btn-sm" id="btnUpsampleFps" title="Interpolate low-FPS source video to smooth CFR">⚡ Upsample</button>
+              </div>
+            </div>
             <div class="info-strip" id="gpuEstimateStrip">Load a video to estimate CUDA capture time.</div>
           </div>
 
@@ -516,6 +537,17 @@
               <label class="switch"><input type="checkbox" id="chkFootLock" checked /><span class="switch-track"></span></label>
             </div>
             <div class="row">
+              <div class="row-label"><span>ADMM Global Contact Solver</span><small>Sparse ADMM + Anatomical Knee IK + Jump Guard</small></div>
+              <label class="switch"><input type="checkbox" id="chkAdmmContacts" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Contact Surface Mode</span><small>Flat floor or Multi-Level stairs/platforms</small></div>
+              <select id="selContactMode" style="width:165px;">
+                <option value="flat" selected>Flat Floor</option>
+                <option value="multi_level">Multi-Level (Stairs)</option>
+              </select>
+            </div>
+            <div class="row">
               <div class="row-label"><span>Foot Pinning</span><small>Lock XZ sliding while planted</small></div>
               <label class="switch"><input type="checkbox" id="chkFootPin" checked /><span class="switch-track"></span></label>
             </div>
@@ -525,6 +557,28 @@
                 <span class="slider-val" id="lblFootSens">0.50</span>
               </div>
               <input type="range" id="rngFootSens" min="0.10" max="1.00" step="0.05" value="0.50" />
+            </div>
+            <div style="border-top:1px solid var(--border); padding-top:6px; margin-top:4px; display:flex; flex-direction:column; gap:5px;">
+              <div class="row">
+                <div class="row-label"><span>Contact Track Edit</span><small id="contactSummaryBadge">Auto contacts</small></div>
+                <select id="selContactTrack" style="width:130px;">
+                  <option value="left_foot">L Foot</option>
+                  <option value="right_foot">R Foot</option>
+                  <option value="left_palm">L Palm</option>
+                  <option value="right_palm">R Palm</option>
+                  <option value="left_knee">L Knee</option>
+                  <option value="right_knee">R Knee</option>
+                  <option value="pelvis">Pelvis / Seat</option>
+                  <option value="left_elbow">L Elbow</option>
+                  <option value="right_elbow">R Elbow</option>
+                  <option value="head">Head</option>
+                </select>
+              </div>
+              <div style="display:flex; gap:5px;">
+                <button class="btn btn-sm" id="btnContactAddRange" style="flex:1;" title="Lock selected contact across [In..Out] range">+ Lock [In..Out]</button>
+                <button class="btn btn-sm" id="btnContactClearRange" style="flex:1;" title="Clear selected contact across [In..Out] range">✕ Clear</button>
+                <button class="btn btn-sm" id="btnContactReset" title="Reset manual contact edits back to automatic">↺ Auto</button>
+              </div>
             </div>
             <div class="row">
               <div class="row-label"><span>Body Grounding</span><small>Prevent knees/hips dipping below floor</small></div>

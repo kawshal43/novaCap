@@ -312,6 +312,14 @@ def run_all():
         auto_pairs = name_matching._auto_match_pairs(src_body, arm_obj, "", "")
         check(len(auto_pairs) >= 40, f"name_matching._auto_match_pairs matched {len(auto_pairs)} body/hand/face pairs")
 
+        # Test Phase 1 Bounded Pole-Vector Knee Stabilizer directly on retargeted armature!
+        chains = bc_retarget.discover_leg_chains(arm_obj)
+        check(len(chains) == 2, f"knee_stabilizer.discover_leg_chains found {len(chains)} leg chains: {chains}")
+        ks_res = bc_retarget.stabilize_armature_knees(scene, arm_obj, frame_start=1, frame_end=60)
+        fcurves_after = list(bc_retarget._iter_action_fcurves(arm_obj.animation_data.action))
+        has_nan_ks = any(not math.isfinite(kp.co.y) for fc in fcurves_after for kp in fc.keyframe_points)
+        check(ks_res.get("chains") == 2 and not has_nan_ks, f"knee_stabilizer stabilized knees cleanly: {ks_res}")
+
         bpy.data.objects.remove(src_body, do_unlink=True)
 
     # ── TEST 6: Nova Cap Bridge Handlers, ARKit Shape Keys & Live HTTP ───────

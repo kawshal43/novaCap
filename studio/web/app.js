@@ -55,12 +55,13 @@
     lastFrameW: 0,
     lastFrameH: 0,
 
-    // Skeleton + heatmap + ARKit face HUD
+    // Skeleton + heatmap + ARKit face HUD + 16-track ADMM contacts
     skel3d: null,
     kp2d: null,
     heatmap: [],
     faceHud: null,
     showFaceHud: true,
+    contactsData: null,
 
     // Job + Bridge
     running: false,
@@ -459,6 +460,38 @@
     tlCtx.strokeStyle = "rgba(56, 189, 248, 0.7)";
     tlCtx.lineWidth = 1.2;
     tlCtx.strokeRect(xIn, barY, Math.max(2, xOut - xIn), barH);
+
+    // Draw ADMM Contact Tracks (L Foot, R Foot, L/R Palm, Airborne Jumps)
+    if (state.contactsData && state.contactsData.tracks) {
+      const startOff = state.take ? (state.take.start_frame || 0) : 0;
+      const trackDefs = [
+        ["left_foot",  "rgba(16, 185, 129, 0.82)", 0],
+        ["right_foot", "rgba(245, 158, 11, 0.82)", 1],
+        ["left_palm",  "rgba(56, 189, 248, 0.82)", 2],
+        ["right_palm", "rgba(167, 139, 250, 0.82)", 2],
+      ];
+      const laneH = Math.max(3, Math.floor((barH - 6) / 3));
+      for (const [tKey, color, lane] of trackDefs) {
+        const ivs = state.contactsData.tracks[tKey] || [];
+        if (!ivs.length) continue;
+        tlCtx.fillStyle = color;
+        const ly = barY + 3 + lane * laneH;
+        for (const iv of ivs) {
+          const sx = frameToX(startOff + iv[0], w);
+          const ex = Math.max(sx + 2, frameToX(startOff + iv[1], w));
+          tlCtx.fillRect(sx, ly, ex - sx, Math.max(2, laneH - 1));
+        }
+      }
+      const airIvs = state.contactsData.airborne || [];
+      if (airIvs.length) {
+        tlCtx.fillStyle = "rgba(232, 121, 249, 0.45)";
+        for (const iv of airIvs) {
+          const sx = frameToX(startOff + iv[0], w);
+          const ex = Math.max(sx + 2, frameToX(startOff + iv[1], w));
+          tlCtx.fillRect(sx, barY + 1, ex - sx, 3);
+        }
+      }
+    }
 
     tlCtx.fillStyle = "#38bdf8";
     tlCtx.fillRect(xIn - 3, barY, 6, barH);
@@ -1504,11 +1537,116 @@
         $("stageSourceBadge").textContent = "Character Ready";
       }
       buildFaceHudDom();
+      loadTakeContacts(clipName);
       renderVideoCanvas();
       drawTimeline();
     } catch (err) {
       console.warn("Skeleton fetch skipped:", err);
     }
+  }
+
+  async function loadTakeContacts(clipName) {
+    try {
+      const sens = parseFloat($("rngFootSens").value) || 0.5;
+      const res = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/contacts?sensitivity=${sens.toFixed(2)}`);
+      if (!state.take || state.take.clip_name !== clipName) return;
+      state.contactsData = res.available ? res : null;
+      if (res.mode && $("selContactMode")) $("selContactMode").value = res.mode;
+      updateContactSummaryUI();
+      drawTimeline();
+    } catch (_) {
+      state.contactsData = null;
+    }
+  }
+
+  function updateContactSummaryUI() {
+    const el = $("contactSummaryBadge");
+    if (!el) return;
+    if (!state.contactsData || !state.contactsData.tracks) {
+      el.textContent = "Capture body first to edit contacts";
+      return;
+    }
+    const lf = (state.contactsData.tracks.left_foot || []).length;
+    const rf = (state.contactsData.tracks.right_foot || []).length;
+    const air = (state.contactsData.airborne || []).length;
+    const tag = state.contactsData.manual ? "Manual" : "Auto";
+    el.textContent = `${tag}: L:${lf} R:${rf}${air ? ` · ${air} jump` : ""}`;
+  }
+
+  async function editContactTrackRange(isAdd) {
+    if (!state.take) { toast("Load a take first", "err"); return; }
+    const key = $("selContactTrack").value;
+    const startOff = state.take.start_frame || 0;
+    const lo = Math.max(0, state.trimIn - startOff);
+    const hi = Math.max(lo + 1, state.trimOut - startOff + 1);
+    const curOverrides = Object.assign({}, (state.contactsData && state.contactsData.overrides) || {});
+    const existing = (curOverrides[key] || (state.contactsData && state.contactsData.tracks && state.contactsData.tracks[key]) || []).map((iv) => [iv[0], iv[1]]);
+    if (isAdd) {
+      existing.push([lo, hi]);
+      curOverrides[key] = existing;
+    } else {
+      const clipped = [];
+      for (const [s, e] of existing) {
+        if (e <= lo || s >= hi) clipped.push([s, e]);
+        else {
+          if (s < lo) clipped.push([s, lo]);
+          if (e > hi) clipped.push([hi, e]);
+        }
+      }
+      curOverrides[key] = clipped;
+    }
+    try {
+      const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/contacts`, {
+        mode: $("selContactMode").value || "flat",
+        overrides: curOverrides,
+      });
+      state.contactsData = res;
+      updateContactSummaryUI();
+      drawTimeline();
+      toast(isAdd ? `Locked ${key} [${lo}..${hi}] — click Rebuild BVH to apply` : `Cleared ${key} [${lo}..${hi}]`, "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  if ($("btnContactAddRange")) $("btnContactAddRange").addEventListener("click", () => editContactTrackRange(true));
+  if ($("btnContactClearRange")) $("btnContactClearRange").addEventListener("click", () => editContactTrackRange(false));
+  if ($("btnContactReset")) {
+    $("btnContactReset").addEventListener("click", async () => {
+      if (!state.take) return;
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/contacts/reset`);
+        state.contactsData = res.available ? res : null;
+        if ($("selContactMode")) $("selContactMode").value = "flat";
+        updateContactSummaryUI();
+        drawTimeline();
+        toast("Reset contacts to automatic detection", "ok");
+      } catch (err) { toast(err.message, "err"); }
+    });
+  }
+  if ($("btnUpsampleFps")) {
+    $("btnUpsampleFps").addEventListener("click", async () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      const targetFps = parseFloat($("selUpsampleFps").value) || 30;
+      const btn = $("btnUpsampleFps");
+      btn.disabled = true;
+      btn.textContent = "Interpolating…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/upsample-fps`, {
+          target_fps: targetFps,
+          prefer_rife: true,
+        });
+        await activateTake(res.take, "source");
+        await loadTakesList();
+        const u = res.upsample || {};
+        toast(`Upsampled to ${u.target_fps} fps (${u.out_frames}f via ${u.engine})`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ Upsample";
+      }
+    });
   }
 
   async function browseAndOpenVideo(faceOnly = false) {
@@ -1781,6 +1919,8 @@
       focal_mm: parseFloat($("inFocalMm").value) || 35.0,
       multi_person: $("chkMultiPerson").checked,
       force_recapture: $("chkForceRecap").checked,
+      low_memory: $("selResourceMode") ? $("selResourceMode").value === "low_memory" : false,
+      resource_safety: $("chkResourceSafety") ? $("chkResourceSafety").checked : true,
     };
   }
 
@@ -1799,6 +1939,8 @@
       foot_lock: $("chkFootLock").checked,
       foot_pin: $("chkFootPin").checked,
       foot_sensitivity: parseFloat($("rngFootSens").value),
+      admm_contacts: $("chkAdmmContacts") ? $("chkAdmmContacts").checked : true,
+      contact_mode: $("selContactMode") ? $("selContactMode").value : "flat",
       body_grounding: $("chkBodyGround").checked,
       feet_define_floor: $("chkFeetFloor").checked,
       clean_tracking: $("chkCleanTrack").checked,
@@ -2251,8 +2393,9 @@
   const PERSIST_IDS = [
     "inPreviewStep", "chkPreviewFace", "chkCapBody", "chkCapFace",
     "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend", "selSpeedPreset",
-    "rngCaptureSkip", "selFovMode", "inFocalMm", "selBvhMode", "selRestPose",
-    "chkBvhHands", "chkBvhRoot", "chkFootLock", "chkFootPin", "rngFootSens",
+    "rngCaptureSkip", "selFovMode", "inFocalMm", "selResourceMode", "chkResourceSafety",
+    "selBvhMode", "selRestPose", "chkBvhHands", "chkBvhRoot", "chkFootLock",
+    "chkAdmmContacts", "selContactMode", "chkFootPin", "rngFootSens",
     "chkBodyGround", "chkFeetFloor", "chkSmoothOn", "rngSmoothBody",
     "rngSmoothRoot", "rngSmoothVert", "rngSmoothHead", "chkCleanTrack",
     "chkHoldCropped", "chkHandSolver", "rngFingerBoost", "rngFaceBoost",

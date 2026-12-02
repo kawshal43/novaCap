@@ -458,6 +458,8 @@ class CaptureReq(BaseModel):
     focal_mm: float = 35.0
     multi_person: bool = False
     force_recapture: bool = False
+    low_memory: bool = False
+    resource_safety: bool = True
     run_bvh_after: bool = True
     bvh: dict[str, Any] | None = None
 
@@ -477,6 +479,8 @@ class BvhReq(BaseModel):
     foot_lock: bool = True
     foot_pin: bool = True
     foot_sensitivity: float = 0.50
+    admm_contacts: bool = True
+    contact_mode: str = "flat"
     body_grounding: bool = False
     feet_define_floor: bool = False
     clean_tracking: bool = False
@@ -484,6 +488,16 @@ class BvhReq(BaseModel):
     hand_solver: bool = False
     finger_boost: float = 1.0
     face_boost: float = 1.0
+
+
+class ContactsSaveReq(BaseModel):
+    mode: str = "flat"
+    overrides: dict[str, list[list[int]]] = {}
+
+
+class UpsampleFpsReq(BaseModel):
+    target_fps: float = 30.0
+    prefer_rife: bool = True
 
 
 class BridgePushReq(BaseModel):
@@ -921,6 +935,129 @@ def api_reblend_face(clip_name: str, req: ReblendFaceReq):
     return {"ok": True, "reblend": res, "face_hud": face_hud, "take": _serialize_take(take)}
 
 
+# ---------------------------------------------------------------------------
+# Phase 1: Interactive 16-Track Contacts, RIFE/VFI Upsampling & 8GB GPU Info
+# ---------------------------------------------------------------------------
+@app.get("/api/system/memory")
+def api_system_memory():
+    from pipeline.gpu_memory import check_memory_headroom, get_system_ram_gb, supports_native_bf16
+    from pipeline.rife_upsample import rife_weights_path
+    avail_gb, total_gb = get_system_ram_gb()
+    ram_ok, ram_msg = check_memory_headroom()
+    rife_p = rife_weights_path()
+    return {
+        "ram_available_gib": round(avail_gb, 2),
+        "ram_total_gib": round(total_gb, 2),
+        "ram_ok": ram_ok,
+        "ram_detail": ram_msg,
+        "native_bf16": supports_native_bf16(),
+        "rife_v49_installed": rife_p.is_file(),
+        "rife_weights_path": str(rife_p),
+    }
+
+
+@app.get("/api/takes/{clip_name}/contacts")
+def api_get_contacts(clip_name: str, sensitivity: float = Query(0.50, ge=0.05, le=1.0)):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found")
+    if not take.body_npz or not os.path.isfile(take.body_npz):
+        return {
+            "ok": True,
+            "available": False,
+            "frames": int(take.video_frames or 0),
+            "mode": "flat",
+            "tracks": {},
+            "automatic": {},
+            "overrides": {},
+            "airborne": [],
+            "manual": False,
+        }
+    from pipeline.admm_contacts import detect_contacts_from_npz
+    cjson = Path(take.take_dir) / "contacts.json"
+    data = detect_contacts_from_npz(take.body_npz, sensitivity=sensitivity, contacts_json_path=cjson)
+    return {"ok": True, "available": True, **data}
+
+
+@app.post("/api/takes/{clip_name}/contacts")
+def api_save_contacts(clip_name: str, req: ContactsSaveReq):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found")
+    from pipeline.admm_contacts import (
+        ALL_TRACK_KEYS,
+        detect_contacts_from_npz,
+        normalize_intervals,
+        save_contacts_json,
+    )
+    mode = req.mode if req.mode in ("flat", "multi_level") else "flat"
+    n_frames = max(1, int(take.video_frames or 1))
+    if take.body_npz and os.path.isfile(take.body_npz):
+        with np.load(take.body_npz, allow_pickle=False) as d:
+            if "joint_coords" in d:
+                n_frames = max(1, int(len(d["joint_coords"])))
+
+    clean_overrides: dict[str, list[list[int]]] = {}
+    for k, ivs in (req.overrides or {}).items():
+        if k in ALL_TRACK_KEYS and isinstance(ivs, list):
+            clean_overrides[k] = normalize_intervals(ivs, n_frames)
+
+    cjson = Path(take.take_dir) / "contacts.json"
+    save_contacts_json(cjson, {"mode": mode, "overrides": clean_overrides, "frames": n_frames})
+    if take.body_npz and os.path.isfile(take.body_npz):
+        data = detect_contacts_from_npz(take.body_npz, contacts_json_path=cjson)
+        return {"ok": True, "available": True, **data}
+    return {"ok": True, "available": False, "mode": mode, "overrides": clean_overrides, "tracks": clean_overrides, "manual": bool(clean_overrides)}
+
+
+@app.post("/api/takes/{clip_name}/contacts/reset")
+def api_reset_contacts(clip_name: str):
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found")
+    cjson = Path(take.take_dir) / "contacts.json"
+    if cjson.is_file():
+        cjson.unlink()
+    if take.body_npz and os.path.isfile(take.body_npz):
+        from pipeline.admm_contacts import detect_contacts_from_npz
+        data = detect_contacts_from_npz(take.body_npz, contacts_json_path=cjson)
+        return {"ok": True, "available": True, **data}
+    return {"ok": True, "available": False, "mode": "flat", "tracks": {}, "overrides": {}, "manual": False}
+
+
+@app.post("/api/takes/{clip_name}/upsample-fps")
+def api_upsample_fps(clip_name: str, req: UpsampleFpsReq):
+    if STATE.runner.is_running or STATE.batch_queue.is_running:
+        raise HTTPException(409, "Cannot upsample while another job is running.")
+    take = STATE.resolve_take(clip_name)
+    if take is None:
+        raise HTTPException(404, "Take not found")
+    src_video = take.video_path
+    if not src_video or not os.path.isfile(src_video):
+        raise HTTPException(400, "No valid source video attached to this take.")
+    target_fps = float(max(12.0, min(120.0, req.target_fps)))
+    dst = Path(take.take_dir) / f"{take.clip_name}_vfi_{int(round(target_fps))}fps.mp4"
+    STATE.frame_cache.close_all()
+    from pipeline.rife_upsample import upsample_video_fps
+    try:
+        res = upsample_video_fps(src_video, dst, target_fps=target_fps, prefer_rife=req.prefer_rife)
+    except Exception as exc:
+        raise HTTPException(400, f"Frame upsampling failed: {exc}")
+
+    # Update take to use the smooth CFR upsampled video
+    take.video_path = str(dst)
+    take.video_fps = float(res["target_fps"])
+    take.video_frames = int(res["out_frames"])
+    take.start_frame = 0
+    take.max_frames = 0
+    if take.cameras:
+        take.cameras[0]["video_path"] = str(dst)
+        take.cameras[0]["fps"] = float(res["target_fps"])
+        take.cameras[0]["frames"] = int(res["out_frames"])
+    take.save()
+    return {"ok": True, "upsample": res, "take": _serialize_take(take)}
+
+
 @app.get("/api/takes/{clip_name}/sync-grid")
 def api_sync_grid(
     clip_name: str,
@@ -1242,6 +1379,8 @@ def api_run_capture(req: CaptureReq):
         focal_mm=req.focal_mm,
         multi_person=req.multi_person,
         force_recapture=req.force_recapture,
+        low_memory=req.low_memory,
+        resource_safety=req.resource_safety,
     )
     bvh_cfg = None
     if req.run_bvh_after:
