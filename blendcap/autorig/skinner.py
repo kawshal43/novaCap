@@ -30,6 +30,7 @@ from .markers import (
 )
 from .rig_builder import (
     EYE_BONES,
+    FACIAL_SURFACE_BONES,
     NON_BODY_SKIN_BONES,
     TEETH_BONES,
     TONGUE_BONES,
@@ -210,76 +211,178 @@ def _repair_unweighted_vertices(
     return len(unweighted), n_verts
 
 
-def _refine_face_jaw_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Object) -> int:
-    """Cleanly partition Upper Lip / Face from Lower Lip / Jaw / Chin using mesh edge geodesics.
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if abs(edge1 - edge0) < 1e-6:
+        return 1.0 if x >= edge1 else 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
 
-    Blender's Automatic Heat Weights diffuse in 3D space across closed-mouth lip seams, causing
-    Jaw rotation to drag the upper lip downward. Because real character meshes separate the
-    upper and lower lips topologically (meeting only at the mouth corners and deep throat),
-    a multi-source geodesic Dijkstra traversal on the mesh edge graph separates outer+inner
-    upper lip from outer+inner lower lip with 100% topological precision and silky-smooth
-    natural falloff around the mouth corners, cheeks, and throat!
+
+def _paint_smooth_facial_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Object) -> int:
+    """Studio-quality 2nd-pass anatomical facial skinning for Nova Cap Auto-Rig.
+
+    Pass 1 (ARMATURE_AUTO) runs ONLY on Body + 30 Fingers + Neck + Head (with Jaw and
+    all 33 tiny facial surface bones temporarily excluded), giving clean skeletal heat
+    weights with zero Voronoi spikes and a pristine Head/Neck transition.
+
+    Pass 2 (this function) smoothly subdivides each front-face vertex's `Head` weight
+    budget across Jaw + all 33 facial expression bones using:
+      1. Multi-source edge-graph geodesic Dijkstra to separate Upper Lip vs Lower Lip
+         (outer + inner mouth!) and Upper Eyelid vs Lower Eyelid with 100% topological precision.
+      2. Wide C²-smooth overlapping Gaussian/B-spline ribbons for Lips, Mouth Corners,
+         Eyelids, 5-bone Brows, Cheeks, Nose, and Jaw/Chin (eliminating all lip spikes,
+         vampire fangs, chin dimples, and eyelid pinches!).
+      3. Seam-respecting Laplacian weight polish on main facial skin.
+      4. Root-to-tip topological weight propagation onto loose head islands (eyelashes,
+         tear caruncles) so eyelashes stay 100% rigidly glued to the eyelid margin!
     """
     import heapq
 
     bones = arm_obj.data.bones
-    if "Jaw" not in bones or "Head" not in bones:
+    if "Head" not in bones or "Jaw" not in bones:
         return 0
 
+    rig_bone_set = set(bones.keys())
+    face_bone_set = (set(FACIAL_SURFACE_BONES) | {"Jaw"}) & rig_bone_set
     arm_mw = arm_obj.matrix_world
     body_mw = body_obj.matrix_world
-    jaw_head = arm_mw @ bones["Jaw"].head_local
-    jaw_tail = arm_mw @ bones["Jaw"].tail_local
+    me = body_obj.data
 
-    # Resolve exact mouth seam center (prefer lip-crease marker, fallback to UpperLip/LowerLip midpoint)
+    def _bpos(name: str) -> Optional[Vector]:
+        b = bones.get(name)
+        return (arm_mw @ b.head_local) if b is not None else None
+
+    jaw_head = _bpos("Jaw")
+    jaw_tail = arm_mw @ bones["Jaw"].tail_local
+    head_head = _bpos("Head")
+    head_top = arm_mw @ bones["Head"].tail_local
+    neck_z = (_bpos("Neck").z if "Neck" in bones else jaw_tail.z - 0.045)
+
+    eye_l = _bpos("LeftEye")
+    eye_r = _bpos("RightEye")
+    if eye_l is not None and eye_r is not None:
+        mid_x = 0.5 * (eye_l.x + eye_r.x)
+        ipd = max(0.035, (eye_l - eye_r).length)
+    else:
+        mid_x = head_head.x
+        ipd = max(0.055, 0.34 * max(0.12, head_top.z - jaw_tail.z))
+
+    ul_c = _bpos("UpperLip")
+    ll_c = _bpos("LowerLip")
+    mc_l = _bpos("LeftMouthCorner")
+    mc_r = _bpos("RightMouthCorner")
     mouth_c = get_marker_pos("mouth_center")
     if mouth_c is None:
-        if "UpperLip" in bones and "LowerLip" in bones:
-            mouth_c = 0.5 * ((arm_mw @ bones["UpperLip"].head_local) + (arm_mw @ bones["LowerLip"].head_local))
+        if ul_c is not None and ll_c is not None:
+            mouth_c = 0.5 * (ul_c + ll_c)
         else:
-            mouth_c = Vector((jaw_tail.x, jaw_tail.y - 0.004, jaw_tail.z + 0.35 * (jaw_head.z - jaw_tail.z)))
-
-    mid_x = mouth_c.x
-    if "LeftMouthCorner" in bones and "RightMouthCorner" in bones:
-        mouth_half_w = max(
-            0.018,
-            0.5 * abs((arm_mw @ bones["LeftMouthCorner"].head_local).x - (arm_mw @ bones["RightMouthCorner"].head_local).x),
-        )
+            mouth_c = Vector((mid_x, jaw_tail.y - 0.004, jaw_tail.z + 0.35 * (jaw_head.z - jaw_tail.z)))
+    if ul_c is None:
+        ul_c = mouth_c + Vector((0.0, 0.0, 0.07 * ipd))
+    if ll_c is None:
+        ll_c = mouth_c - Vector((0.0, 0.0, 0.07 * ipd))
+    if mc_l is not None and mc_r is not None:
+        mouth_half_w = max(0.016, 0.5 * abs(mc_l.x - mc_r.x))
+        mouth_corner_y = 0.5 * (mc_l.y + mc_r.y)
     else:
-        mouth_half_w = max(0.020, 0.38 * abs(jaw_head.z - jaw_tail.z))
+        mouth_half_w = max(0.020, 0.40 * ipd)
+        mouth_corner_y = mouth_c.y + 0.014
 
-    neck_z = (arm_mw @ bones["Neck"].head_local).z if "Neck" in bones else (jaw_tail.z - 0.045)
-    head_top_z = (arm_mw @ bones["Head"].tail_local).z
-    jaw_span_y = max(0.025, jaw_head.y - (mouth_c.y + 0.036))
+    chin_p = _bpos("Chin") or jaw_tail
+    chin1_p = _bpos("Chin1") or chin_p.lerp(mouth_c, 0.45)
 
-    rig_bone_set = set(bones.keys())
-    jaw_chain = {"Jaw", "LowerLip", "LeftLowerLip", "RightLowerLip", "Chin", "Chin1"} & rig_bone_set
-    upper_lip_only = {
-        "UpperLip", "LeftUpperLip", "RightUpperLip",
-        "Nose", "Nose1", "Nose2", "LeftNostril", "RightNostril",
-    } & rig_bone_set
+    up_lid_l = _bpos("LeftUpperLid")
+    lo_lid_l = _bpos("LeftLowerLid")
+    up_lid_r = _bpos("RightUpperLid")
+    lo_lid_r = _bpos("RightLowerLid")
 
-    _get_or_create_vg(body_obj, "Head")
-    _get_or_create_vg(body_obj, "Jaw")
-    if "LowerLip" in rig_bone_set:
-        _get_or_create_vg(body_obj, "LowerLip")
+    nose_p = _bpos("Nose")
+    nose1_p = _bpos("Nose1")
+    nose2_p = _bpos("Nose2")
+    nostril_l = _bpos("LeftNostril")
+    nostril_r = _bpos("RightNostril")
+
+    cheek_up_l = _bpos("LeftCheekUpper")
+    cheek_up_r = _bpos("RightCheekUpper")
+    cheek_lo_l = _bpos("LeftCheekLower")
+    cheek_lo_r = _bpos("RightCheekLower")
+
+    brow_names_l = [n for n in ("LeftBrow", "LeftBrow1", "LeftBrow2", "LeftBrow3", "LeftBrowInner") if n in rig_bone_set]
+    brow_names_r = [n for n in ("RightBrow", "RightBrow1", "RightBrow2", "RightBrow3", "RightBrowInner") if n in rig_bone_set]
+    brow_pts_l = [(n, _bpos(n)) for n in brow_names_l]
+    brow_pts_r = [(n, _bpos(n)) for n in brow_names_r]
+
+    # Identify main continuous skin island vs loose facial islands (eyelashes, tear caruncles)
+    islands = get_mesh_islands(body_obj)
+    main_verts: Set[int] = set(islands[0]["vert_indices"]) if islands else set(range(len(me.vertices)))
+    # Also treat any vertices belonging exclusively to eyelash materials as loose lash verts
+    lash_slots = {idx for idx, mat in enumerate(me.materials) if mat is not None and "lash" in mat.name.lower()}
+    skin_mat_verts: Set[int] = set()
+    if lash_slots:
+        for poly in me.polygons:
+            if poly.material_index not in lash_slots:
+                skin_mat_verts.update(poly.vertices)
+        if skin_mat_verts:
+            main_verts = main_verts & skin_mat_verts
+
+    # Ensure vertex groups exist and index lookup is current
+    for bn in ("Head", "Jaw") + FACIAL_SURFACE_BONES:
+        if bn in rig_bone_set:
+            _get_or_create_vg(body_obj, bn)
     vg_by_name = {vg.name: vg for vg in body_obj.vertex_groups}
     idx_to_name = {vg.index: vg.name for vg in body_obj.vertex_groups}
 
-    me = body_obj.data
-    # Precompute world coords for vertices inside the head/jaw region + build local edge adjacency!
+    # Collect world coordinates & existing Pass-1 weights for main-skin head vertices.
+    # Crucially strip Neck/Spine3 heat bleed off the entire front face, chin, lips, nose & cranium
+    # so head rotations NEVER leave the face lagging behind the teeth/eyes!
     head_verts: Dict[int, Vector] = {}
-    for v in me.vertices:
+    orig_head_w: Dict[int, float] = {}
+    orig_other_w: Dict[int, Dict[str, float]] = {}
+
+    for vi in main_verts:
+        v = me.vertices[vi]
         p = body_mw @ v.co
-        if (
-            neck_z - 0.035 <= p.z <= head_top_z + 0.05
-            and abs(p.x - mid_x) <= 4.8 * mouth_half_w
-        ):
-            head_verts[v.index] = p
+        if p.z < neck_z - 0.045 or p.z > head_top.z + 0.08:
+            continue
+        w_head = 0.0
+        other: Dict[str, float] = {}
+        for g in v.groups:
+            bn = idx_to_name.get(g.group, "")
+            if bn not in rig_bone_set or g.weight <= 1e-6:
+                continue
+            if bn == "Head" or bn in face_bone_set:
+                w_head += g.weight
+            else:
+                other[bn] = g.weight
+
+        # Enforce 100% Head-frame ownership on front face (chin & up) and cranium (ear-base & up),
+        # while keeping Pass-1's smooth Neck<->Head blend strictly on the neck cylinder & throat!
+        cranium_own = _smoothstep(head_head.z + 0.004, head_head.z + 0.024, p.z)
+        front_of_neck = 1.0 - _smoothstep(head_head.y - 0.025, head_head.y + 0.005, p.y)
+        above_throat = _smoothstep(neck_z + 0.005, chin_p.z - 0.006, p.z)
+        face_own = front_of_neck * above_throat
+        min_head = max(cranium_own, face_own)
+
+        if min_head > w_head:
+            other_sum = sum(other.values())
+            rem_other = max(0.0, 1.0 - min_head)
+            if rem_other <= 1e-4 or other_sum <= 1e-6:
+                other = {}
+                w_head = 1.0
+            else:
+                sc = rem_other / other_sum
+                other = {bn: bw * sc for bn, bw in other.items() if bw * sc > 1e-4}
+                w_head = 1.0 - sum(other.values())
+
+        if w_head > 0.015:
+            head_verts[vi] = p
+            orig_head_w[vi] = w_head
+            orig_other_w[vi] = other
 
     if not head_verts:
         return 0
 
+    # Build local edge adjacency over main-skin head vertices
     adj: Dict[int, List[Tuple[int, float]]] = {vi: [] for vi in head_verts}
     for e in me.edges:
         a, b = e.vertices[0], e.vertices[1]
@@ -288,159 +391,523 @@ def _refine_face_jaw_weights(body_obj: bpy.types.Object, arm_obj: bpy.types.Obje
             adj[a].append((b, d))
             adj[b].append((a, d))
 
-    # Multi-source geodesic Dijkstra from Upper Face (philtrum / upper palate / nose / cheeks)
-    # vs Lower Face (chin / lower jaw / floor of mouth)
-    upper_seeds: List[int] = []
-    lower_seeds: List[int] = []
-    for vi, p in head_verts.items():
-        dx = abs(p.x - mid_x)
-        if p.y > jaw_head.y + 0.015:
-            continue
-        # Upper seeds: clearly above upper lip (philtrum, nose base, upper cheeks, upper palate roof)
-        if mouth_c.z + 0.014 <= p.z <= mouth_c.z + 0.055 and dx <= 2.4 * mouth_half_w:
-            upper_seeds.append(vi)
-        # Lower seeds: clearly below lower lip (chin pad, front mandible, under-chin)
-        elif jaw_tail.z - 0.008 <= p.z <= mouth_c.z - 0.013 and dx <= 1.35 * mouth_half_w and p.y <= mouth_c.y + 0.050:
-            lower_seeds.append(vi)
-
-    def _dijkstra(seeds: List[int]) -> Dict[int, float]:
+    def _dijkstra(seeds: List[int], allowed: Optional[Set[int]] = None) -> Dict[int, float]:
         dist: Dict[int, float] = {}
         pq: List[Tuple[float, int]] = []
         for s in seeds:
-            dist[s] = 0.0
-            heapq.heappush(pq, (0.0, s))
+            if allowed is None or s in allowed:
+                dist[s] = 0.0
+                heapq.heappush(pq, (0.0, s))
         while pq:
             d, u = heapq.heappop(pq)
             if d > dist.get(u, 1e9) + 1e-9:
                 continue
             for nxt, w in adj[u]:
+                if allowed is not None and nxt not in allowed:
+                    continue
                 nd = d + w
                 if nd < dist.get(nxt, 1e9):
                     dist[nxt] = nd
                     heapq.heappush(pq, (nd, nxt))
         return dist
 
-    d_up = _dijkstra(upper_seeds) if upper_seeds else {}
-    d_lo = _dijkstra(lower_seeds) if lower_seeds else {}
-
-    def _smoothstep(edge0: float, edge1: float, x: float) -> float:
-        if abs(edge1 - edge0) < 1e-6:
-            return 1.0 if x >= edge1 else 0.0
-        t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3.0 - 2.0 * t)
-
-    modified = 0
+    # --- 1. Topological Geodesic Partition: Upper Face/Lip vs Lower Jaw/Lip ---
+    upper_seeds: List[int] = []
+    lower_seeds: List[int] = []
     for vi, p in head_verts.items():
-        v = me.vertices[vi]
         dx = abs(p.x - mid_x)
+        if p.y > jaw_head.y + 0.015:
+            continue
+        if mouth_c.z + 0.012 <= p.z <= mouth_c.z + 0.060 and dx <= 2.4 * mouth_half_w:
+            upper_seeds.append(vi)
+        elif chin_p.z - 0.010 <= p.z <= mouth_c.z - 0.011 and dx <= 1.35 * mouth_half_w and p.y <= mouth_c.y + 0.055:
+            lower_seeds.append(vi)
 
-        # Read current rig bone weights on this vertex
-        w_map: Dict[str, float] = {}
-        for g in v.groups:
-            bn = idx_to_name.get(g.group, "")
-            if bn in rig_bone_set and g.weight > 1e-6:
-                w_map[bn] = g.weight
-        if not w_map:
+    d_up_m = _dijkstra(upper_seeds) if upper_seeds else {}
+    d_lo_m = _dijkstra(lower_seeds) if lower_seeds else {}
+
+    geo_jaw_map: Dict[int, float] = {}
+    for vi, p in head_verts.items():
+        du = d_up_m.get(vi, 1e6)
+        dl = d_lo_m.get(vi, 1e6)
+        if du + dl < 1e5 and (du + dl) > 1e-6:
+            geo_jaw_map[vi] = _smoothstep(0.32, 0.68, du / (du + dl))
+        else:
+            geo_jaw_map[vi] = 0.0 if p.z >= mouth_c.z else 1.0
+
+    # --- 2. Topological Geodesic Partition: Upper Eyelid vs Lower Eyelid (L & R) ---
+    eye_geo: Dict[str, Dict[int, float]] = {"L": {}, "R": {}}
+    eye_geom: Dict[str, Dict[str, float]] = {}
+    for skey, ec, ulid, llid, brows in (
+        ("L", eye_l, up_lid_l, lo_lid_l, brow_pts_l),
+        ("R", eye_r, up_lid_r, lo_lid_r, brow_pts_r),
+    ):
+        if ec is None or ulid is None or llid is None:
+            continue
+        ap_h = max(0.008, ulid.z - llid.z)
+        mid_z = 0.5 * (ulid.z + llid.z)
+        # Asymmetric inner vs outer eye half-width (handles wide almond/anime eyes cleanly!)
+        inner_w = max(0.18 * ipd, min(0.32 * ipd, abs(ec.x - mid_x) - 0.14 * ipd))
+        outer_w = max(0.32 * ipd, min(0.50 * ipd, 1.25 * ap_h))
+        half_w = max(inner_w, outer_w)
+        brow_z = max([bp.z for _, bp in brows]) if brows else (ulid.z + 0.28 * ipd)
+        eye_geom[skey] = {
+            "cx": ec.x, "cy": ec.y, "cz": ec.z,
+            "up_z": ulid.z, "lo_z": llid.z, "up_y": ulid.y, "lo_y": llid.y,
+            "ap_h": ap_h, "mid_z": mid_z, "half_w": half_w,
+            "inner_w": inner_w, "outer_w": outer_w, "brow_z": brow_z,
+        }
+        local_set = {
+            vi for vi, p in head_verts.items()
+            if abs(p.x - ec.x) <= 1.65 * half_w
+            and abs(p.z - mid_z) <= max(1.65 * ap_h, 0.45 * ipd)
+            and p.y <= ec.y + 0.015
+        }
+        up_s = [
+            vi for vi in local_set
+            if head_verts[vi].y < ec.y
+            and abs(head_verts[vi].x - ec.x) <= 0.72 * half_w
+            and (ulid.z + 0.003) <= head_verts[vi].z <= (ulid.z + max(0.018, 0.24 * ipd))
+        ]
+        lo_s = [
+            vi for vi in local_set
+            if head_verts[vi].y < ec.y
+            and abs(head_verts[vi].x - ec.x) <= 0.72 * half_w
+            and (llid.z - max(0.018, 0.24 * ipd)) <= head_verts[vi].z <= (llid.z - 0.003)
+        ]
+        d_eu = _dijkstra(up_s, local_set) if up_s else {}
+        d_el = _dijkstra(lo_s, local_set) if lo_s else {}
+        emap: Dict[int, float] = {}
+        for vi in local_set:
+            du = d_eu.get(vi, 1e6)
+            dl = d_el.get(vi, 1e6)
+            if du + dl < 1e5 and (du + dl) > 1e-6:
+                emap[vi] = 1.0 - _smoothstep(0.32, 0.68, du / (du + dl))
+            else:
+                emap[vi] = 1.0 if head_verts[vi].z >= mid_z else 0.0
+        eye_geo[skey] = emap
+
+    # --- 3. Smooth Analytical Facial Weight Field ---
+    nose_base_z = (
+        min(nose2_p.z - 0.003, nostril_l.z - 0.002)
+        if (nose2_p is not None and nostril_l is not None)
+        else (ul_c.z + max(0.014, 0.22 * ipd))
+    )
+    nose_base_z = max(nose_base_z, ul_c.z + max(0.012, 0.16 * ipd))
+    chin_span_z = max(0.018, mouth_c.z - chin_p.z)
+
+    # Lip ribbon control nodes in normalized mouth-width coordinate u = (x - mid_x) / mouth_half_w
+    ul_ribbon = [
+        ("RightMouthCorner", -1.0),
+        ("RightUpperLip",    -0.5),
+        ("UpperLip",          0.0),
+        ("LeftUpperLip",     +0.5),
+        ("LeftMouthCorner",  +1.0),
+    ]
+    ll_ribbon = [
+        ("RightMouthCorner", -1.0),
+        ("RightLowerLip",    -0.5),
+        ("LowerLip",          0.0),
+        ("LeftLowerLip",     +0.5),
+        ("LeftMouthCorner",  +1.0),
+    ]
+    ul_ribbon = [(bn, u0) for bn, u0 in ul_ribbon if bn in rig_bone_set]
+    ll_ribbon = [(bn, u0) for bn, u0 in ll_ribbon if bn in rig_bone_set]
+    lip_sigma_u = 0.38  # Wide B-spline-like overlap across the 5 lip control points!
+
+    # Compute normalized facial sub-weights (summing to 1.0 within each vertex's Head budget)
+    face_subweights: Dict[int, Dict[str, float]] = {}
+
+    for vi, p in head_verts.items():
+        fw: Dict[str, float] = {}
+        dx = abs(p.x - mid_x)
+        gj = geo_jaw_map[vi]
+
+        # Front-face guard (expression bones never affect ears/occiput/back of skull)
+        front_f = 1.0 - _smoothstep(jaw_head.y - 0.025, jaw_head.y + 0.008, p.y)
+        if front_f <= 1e-4:
+            face_subweights[vi] = {"Head": 1.0}
             continue
 
-        # Compute geodesic jaw ownership score in [0.0 = pure Upper Face, 1.0 = pure Lower Jaw/Lip]
-        du = d_up.get(vi, 1e6)
-        dl = d_lo.get(vi, 1e6)
-        if du + dl < 1e5 and (du + dl) > 1e-6:
-            geo_ratio = du / (du + dl)
-            # Crisp topological lip separation: <0.34 => 0.0 (upper lip), >0.66 => 1.0 (lower lip), smooth at mouth corners!
-            geo_jaw = _smoothstep(0.34, 0.66, geo_ratio)
-        else:
-            # Disconnected island fallback (e.g. eye eyelashes/caruncles): pure Z check
-            geo_jaw = 0.0 if p.z >= mouth_c.z else 1.0
+        # --- ZONE A: Eyelids (Spherical Visor Deform Bones + topologically separated almond arch!) ---
+        eye_claim = 0.0
+        for skey, side, side_sign in (("L", "Left", +1.0), ("R", "Right", -1.0)):
+            eg = eye_geom.get(skey)
+            if eg is None or vi not in eye_geo[skey]:
+                continue
+            ul_name = f"{side}UpperLid_Def" if f"{side}UpperLid_Def" in rig_bone_set else f"{side}UpperLid"
+            ll_name = f"{side}LowerLid_Def" if f"{side}LowerLid_Def" in rig_bone_set else f"{side}LowerLid"
+            # Asymmetric inner vs outer horizontal span (0 at inner canthus, 0 at outer canthus!)
+            rel_x = (p.x - eg["cx"]) * side_sign  # <0 toward nose/inner corner, >0 toward temple/outer corner
+            w_span = eg["outer_w"] if rel_x >= 0.0 else eg["inner_w"]
+            hx = abs(rel_x) / max(1e-4, 1.05 * w_span)
+            if hx >= 1.0:
+                continue
+            # Broad smooth almond arch curtain across eye width, tapering cleanly to 0 at both corners
+            arch_x = math.cos(0.5 * math.pi * hx) ** 0.78
+            # Front eyelid depth guard (keeps outer + inner lid rim, fades to 0 inside socket back)
+            lid_depth = 1.0 - _smoothstep(eg["cy"] - 0.004, eg["cy"] + 0.010, p.y)
+            if lid_depth <= 1e-4:
+                continue
+            g_up = eye_geo[skey][vi]
 
-        # Spatial mandible envelope: fades Jaw cleanly to 0 toward ears, temples, upper cheeks, back of head, and lower neck!
-        lat_f = 1.0 - _smoothstep(1.15 * mouth_half_w, 2.35 * mouth_half_w, dx)
-        depth_f = 1.0 - _smoothstep(mouth_c.y + 0.048, jaw_head.y + 0.015, p.y)
-        bot_f = _smoothstep(jaw_tail.z - 0.032, jaw_tail.z - 0.005, p.z)
-        # Hard guard: nothing above eye/nose level or behind the jaw hinge should EVER get Jaw weight
-        top_guard = 1.0 - _smoothstep(mouth_c.z + 0.016, mouth_c.z + 0.038, p.z)
-        mandible_env = lat_f * depth_f * bot_f * top_guard
+            # Upper Eyelid Visor: full spherical orbit across rim + upper lid hood, smooth fade under brow
+            if ul_name in rig_bone_set and g_up > 1e-3:
+                up_taper_top = eg["up_z"] + 0.78 * max(0.015, eg["brow_z"] - eg["up_z"])
+                env_up = 1.0 - _smoothstep(eg["up_z"] + 0.003, up_taper_top, p.z)
+                env_up *= _smoothstep(eg["lo_z"] - 0.006, eg["mid_z"], p.z)
+                w_ul = 0.98 * g_up * arch_x * env_up * lid_depth
+                if w_ul > 1e-4:
+                    fw[ul_name] = fw.get(ul_name, 0.0) + w_ul
+                    eye_claim += w_ul
 
-        # Desired maximum & minimum Jaw influence for this vertex
-        target_jaw = 0.94 * geo_jaw * mandible_env
-        max_jaw_allowed = min(1.0, geo_jaw * mandible_env * 1.15)
-        if geo_jaw < 0.02 or top_guard < 0.02 or p.y > jaw_head.y + 0.018:
-            max_jaw_allowed = 0.0
+            # Lower Eyelid Visor: full spherical orbit at lower rim, smooth taper into upper cheek
+            if ll_name in rig_bone_set and (1.0 - g_up) > 1e-3:
+                lo_taper_bot = eg["lo_z"] - max(0.012, 0.22 * ipd)
+                env_lo = _smoothstep(lo_taper_bot, eg["lo_z"] - 0.001, p.z)
+                env_lo *= 1.0 - _smoothstep(eg["mid_z"], eg["up_z"] + 0.006, p.z)
+                w_ll = 0.92 * (1.0 - g_up) * arch_x * env_lo * lid_depth
+                if w_ll > 1e-4:
+                    fw[ll_name] = fw.get(ll_name, 0.0) + w_ll
+                    eye_claim += w_ll
 
-        changed = False
-        cur_jaw_sum = sum(w_map.get(b, 0.0) for b in jaw_chain)
+        # --- ZONE B: Eyebrows (5-bone smooth elastic brow arch per side!) ---
+        brow_claim = 0.0
+        for skey, bpts in (("L", brow_pts_l), ("R", brow_pts_r)):
+            if not bpts:
+                continue
+            eg = eye_geom.get(skey)
+            min_bz_lid = (eg["up_z"] + 0.34 * max(0.012, eg["brow_z"] - eg["up_z"])) if eg else (mouth_c.z + 0.85 * ipd)
+            if p.z < min_bz_lid - 0.005:
+                continue
+            if eg is not None and p.y > eg["cy"] + 0.005:
+                continue
+            # Ensure side isolation across nose bridge (smooth fade near mid_x)
+            side_sign = +1.0 if skey == "L" else -1.0
+            sx_signed = side_sign * (p.x - mid_x)
+            if sx_signed < -0.08 * ipd:
+                continue
+            # Evaluate smooth horizontal Gaussian across the 5 brow bones
+            xs_b = [bp.x for _, bp in bpts]
+            x_lo_b, x_hi_b = min(xs_b), max(xs_b)
+            # Distance outside brow span
+            x_excess = 0.0
+            if p.x < x_lo_b:
+                x_excess = x_lo_b - p.x
+            elif p.x > x_hi_b:
+                x_excess = p.x - x_hi_b
+            lat_b = math.exp(-0.5 * (x_excess / (0.18 * ipd)) ** 2)
+            # Interpolate local brow arch Z at vertex X
+            b_ws = []
+            sigma_bx = max(0.008, 0.145 * ipd)
+            z_arch_acc = 0.0
+            bw_sum = 0.0
+            for bn, bp in bpts:
+                g = math.exp(-0.5 * ((p.x - bp.x) / sigma_bx) ** 2)
+                b_ws.append((bn, g))
+                z_arch_acc += g * bp.z
+                bw_sum += g
+            if bw_sum <= 1e-8:
+                continue
+            z_arch = z_arch_acc / bw_sum
+            # Vertical envelope: 0 at eyelid crease, 1 on brow, smooth Gaussian upward into forehead
+            below_f = _smoothstep(min_bz_lid, z_arch - 0.03 * ipd, p.z)
+            above_f = 1.0 if p.z <= z_arch else math.exp(-0.5 * ((p.z - z_arch) / (0.20 * ipd)) ** 2)
+            side_f = _smoothstep(-0.04 * ipd, 0.14 * ipd, sx_signed)
+            brow_depth = 1.0 - _smoothstep((eg["cy"] if eg else jaw_head.y) - 0.015, (eg["cy"] if eg else jaw_head.y) + 0.008, p.y)
+            s_brow = 0.92 * below_f * above_f * lat_b * side_f * brow_depth * max(0.0, 1.0 - eye_claim)
+            if s_brow > 1e-4:
+                for bn, g in b_ws:
+                    wb = s_brow * (g / bw_sum)
+                    if wb > 1e-4:
+                        fw[bn] = fw.get(bn, 0.0) + wb
+                        brow_claim += wb
 
-        # 1. Strip Jaw bleed on Upper Lip / Upper Face / Upper Palate / Nose / Forehead / Back of Head
-        if cur_jaw_sum > max_jaw_allowed + 1e-4:
-            scale_down = (max_jaw_allowed / cur_jaw_sum) if cur_jaw_sum > 1e-6 else 0.0
-            removed = 0.0
-            for b in list(jaw_chain):
-                if b in w_map:
-                    old_w = w_map[b]
-                    new_w = old_w * scale_down
-                    removed += (old_w - new_w)
-                    if new_w < 1e-4:
-                        del w_map[b]
-                    else:
-                        w_map[b] = new_w
-            if removed > 1e-5:
-                upper_cands = [(bw, bn) for bn, bw in w_map.items() if bn not in jaw_chain]
-                if upper_cands:
-                    best_up = max(upper_cands)[1]
-                    w_map[best_up] = w_map.get(best_up, 0.0) + removed
-                else:
-                    w_map["Head"] = w_map.get("Head", 0.0) + removed
-                changed = True
+        # --- ZONE C: Lips & Mouth Corners (C²-smooth 5-bone ribbon — ZERO fangs!) ---
+        u = (p.x - mid_x) / mouth_half_w
+        abs_u = abs(u)
+        mouth_depth_f = 1.0 - _smoothstep(mouth_corner_y + 0.014, mouth_corner_y + 0.044, p.y)
+        lat_lip = 1.0 - _smoothstep(0.95, 1.85, abs_u)
 
-        # 2. On Lower Lip & Chin (geo_jaw > 0.65): strip leaked UpperLip/Nose weights & enforce crisp Jaw ownership!
-        if geo_jaw > 0.65 and mandible_env > 0.05:
-            ul_removed = 0.0
-            for b in list(upper_lip_only):
-                if b in w_map:
-                    ul_removed += w_map.pop(b)
-            if ul_removed > 1e-5:
-                recv = "LowerLip" if (p.z > mouth_c.z - 0.016 and dx < 1.1 * mouth_half_w and "LowerLip" in rig_bone_set) else "Jaw"
-                w_map[recv] = w_map.get(recv, 0.0) + ul_removed
-                changed = True
+        s_ul = 0.0
+        s_ll = 0.0
+        if lat_lip > 1e-4 and mouth_depth_f > 1e-4:
+            # Upper Lip Ribbon (gated strictly by 1 - gj so zero lower-lip bleed!)
+            if (1.0 - gj) > 1e-3 and ul_ribbon:
+                env_ul = 1.0 - _smoothstep(ul_c.z + 0.002, nose_base_z, p.z)
+                env_ul *= _smoothstep(mouth_c.z - 0.022, mouth_c.z - 0.006, p.z)
+                s_ul = 0.96 * (1.0 - gj) * env_ul * lat_lip * mouth_depth_f
+                if s_ul > 1e-4:
+                    gs = [(bn, math.exp(-0.5 * ((u - u0) / lip_sigma_u) ** 2)) for bn, u0 in ul_ribbon]
+                    g_tot = sum(g for _, g in gs)
+                    if g_tot > 1e-9:
+                        for bn, g in gs:
+                            w = s_ul * (g / g_tot)
+                            if w > 1e-4:
+                                fw[bn] = fw.get(bn, 0.0) + w
 
-        cur_jaw_sum = sum(w_map.get(b, 0.0) for b in jaw_chain)
-        if target_jaw > 0.05 and cur_jaw_sum < target_jaw - 1e-4:
-            cur_non_jaw = sum(bw for bn, bw in w_map.items() if bn not in jaw_chain)
-            target_non_jaw = max(0.0, 1.0 - target_jaw)
-            if cur_non_jaw > 1e-5:
-                scale_nj = target_non_jaw / cur_non_jaw
-                for bn in list(w_map.keys()):
-                    if bn not in jaw_chain:
-                        w_map[bn] *= scale_nj
-                        if w_map[bn] < 1e-4:
-                            del w_map[bn]
-            if cur_jaw_sum > 0.05:
-                scale_j = target_jaw / cur_jaw_sum
-                for bn in list(w_map.keys()):
-                    if bn in jaw_chain:
-                        w_map[bn] *= scale_j
-            else:
-                w_map["Jaw"] = w_map.get("Jaw", 0.0) + (target_jaw - cur_jaw_sum)
-            changed = True
+            # Lower Lip Ribbon (gated strictly by gj so zero upper-lip bleed!)
+            if gj > 1e-3 and ll_ribbon:
+                ll_bot_z = ll_c.z - 0.48 * chin_span_z
+                env_ll = _smoothstep(ll_bot_z, ll_c.z - 0.002, p.z)
+                env_ll *= 1.0 - _smoothstep(mouth_c.z + 0.006, mouth_c.z + 0.022, p.z)
+                s_ll = 0.96 * gj * env_ll * lat_lip * mouth_depth_f
+                if s_ll > 1e-4:
+                    gs = [(bn, math.exp(-0.5 * ((u - u0) / lip_sigma_u) ** 2)) for bn, u0 in ll_ribbon]
+                    g_tot = sum(g for _, g in gs)
+                    if g_tot > 1e-9:
+                        for bn, g in gs:
+                            w = s_ll * (g / g_tot)
+                            if w > 1e-4:
+                                fw[bn] = fw.get(bn, 0.0) + w
 
-        if changed:
-            tot = sum(w_map.values())
-            if tot <= 1e-6:
-                w_map = {"Head": 1.0}
-                tot = 1.0
-            for g in list(v.groups):
-                bn = idx_to_name.get(g.group, "")
-                if bn in rig_bone_set and bn not in w_map:
-                    vg_by_name[bn].remove([v.index])
-            for bn, bw in w_map.items():
-                vg = vg_by_name.get(bn)
-                if vg is None:
-                    vg = _get_or_create_vg(body_obj, bn)
-                    vg_by_name[bn] = vg
-                    idx_to_name[vg.index] = bn
-                vg.add([v.index], bw / tot, "REPLACE")
-            modified += 1
+        # --- ZONE D: Jaw, Chin & Chin1 (smooth mandible envelope — ZERO chin dimples!) ---
+        lat_j = 1.0 - _smoothstep(1.15 * mouth_half_w, 2.35 * mouth_half_w, dx)
+        depth_j = 1.0 - _smoothstep(mouth_c.y + 0.048, jaw_head.y + 0.015, p.y)
+        bot_j = _smoothstep(jaw_tail.z - 0.032, jaw_tail.z - 0.005, p.z)
+        top_j = 1.0 - _smoothstep(mouth_c.z + 0.014, mouth_c.z + 0.034, p.z)
+        mandible_env = lat_j * depth_j * bot_j * top_j
+
+        s_jaw_total = 0.95 * gj * mandible_env
+        rem_jaw = max(0.0, s_jaw_total - s_ll)
+        if rem_jaw > 1e-4:
+            # Soft wide Chin / Chin1 sculpt weights blended smoothly into Jaw
+            w_c1 = 0.0
+            w_c0 = 0.0
+            if "Chin1" in rig_bone_set and chin1_p is not None:
+                c1_x = math.exp(-0.5 * (dx / (0.85 * mouth_half_w)) ** 2)
+                c1_z = math.exp(-0.5 * ((p.z - chin1_p.z) / (0.36 * chin_span_z)) ** 2)
+                w_c1 = 0.50 * c1_x * c1_z * mouth_depth_f
+            if "Chin" in rig_bone_set and chin_p is not None:
+                c0_x = math.exp(-0.5 * (dx / (0.95 * mouth_half_w)) ** 2)
+                c0_z = math.exp(-0.5 * ((p.z - chin_p.z) / (0.42 * chin_span_z)) ** 2)
+                w_c0 = 0.50 * c0_x * c0_z * mouth_depth_f
+            c_sum = w_c0 + w_c1
+            if c_sum > 0.65:
+                sc = 0.65 / c_sum
+                w_c0 *= sc
+                w_c1 *= sc
+            if w_c1 * rem_jaw > 1e-4:
+                fw["Chin1"] = fw.get("Chin1", 0.0) + w_c1 * rem_jaw
+            if w_c0 * rem_jaw > 1e-4:
+                fw["Chin"] = fw.get("Chin", 0.0) + w_c0 * rem_jaw
+            w_jaw = max(0.0, 1.0 - w_c0 - w_c1) * rem_jaw
+            if w_jaw > 1e-4:
+                fw["Jaw"] = fw.get("Jaw", 0.0) + w_jaw
+
+        # --- ZONE E: Soft Cheeks & Nose (strictly within remaining Head budget!) ---
+        claimed = sum(fw.values())
+        rem_head = max(0.0, 1.0 - claimed)
+        if rem_head > 0.03 and front_f > 0.05:
+            extra_acc: Dict[str, float] = {}
+            # Upper Cheeks (below lower lid, above mouth corner)
+            for cname, cp, skey in (
+                ("LeftCheekUpper",  cheek_up_l, "L"),
+                ("RightCheekUpper", cheek_up_r, "R"),
+            ):
+                if cp is not None and cname in rig_bone_set:
+                    eg = eye_geom.get(skey)
+                    below_lid = (1.0 - _smoothstep(eg["lo_z"] - 0.008, eg["lo_z"] + 0.002, p.z)) if eg else 1.0
+                    d2 = (p - cp).length_squared
+                    sig = 0.32 * ipd
+                    w = 0.55 * math.exp(-0.5 * d2 / (sig * sig)) * below_lid * (1.0 - gj) * front_f
+                    if w > 1e-3:
+                        extra_acc[cname] = w
+
+            # Lower Cheeks (lateral to mouth corners)
+            for cname, cp in (("LeftCheekLower", cheek_lo_l), ("RightCheekLower", cheek_lo_r)):
+                if cp is not None and cname in rig_bone_set:
+                    d2 = (p - cp).length_squared
+                    sig = 0.34 * ipd
+                    w = 0.50 * math.exp(-0.5 * d2 / (sig * sig)) * front_f
+                    if w > 1e-3:
+                        extra_acc[cname] = w
+
+            # Nose & Nostrils (strictly above upper lip!)
+            above_ul = _smoothstep(ul_c.z + 0.003, nose_base_z + 0.003, p.z)
+            if above_ul > 1e-3:
+                for nname, np_pos, sig_f, peak in (
+                    ("Nose",         nose_p,    0.15, 0.45),
+                    ("Nose1",        nose1_p,   0.15, 0.50),
+                    ("Nose2",        nose2_p,   0.15, 0.58),
+                    ("LeftNostril",  nostril_l, 0.12, 0.60),
+                    ("RightNostril", nostril_r, 0.12, 0.60),
+                ):
+                    if np_pos is not None and nname in rig_bone_set:
+                        d2 = (p - np_pos).length_squared
+                        sig = sig_f * ipd
+                        w = peak * math.exp(-0.5 * d2 / (sig * sig)) * above_ul * front_f
+                        if w > 1e-3:
+                            extra_acc[nname] = w
+
+            ex_tot = sum(extra_acc.values())
+            if ex_tot > 1e-4:
+                # Softly cap combined cheek+nose pull at 0.72 of remaining Head budget
+                ex_scale = min(1.0, 0.72 / ex_tot) * rem_head
+                for bn, w in extra_acc.items():
+                    fw[bn] = fw.get(bn, 0.0) + w * ex_scale
+
+        # Normalize into [0, 1] with remainder going to rigid Head
+        tot_f = sum(fw.values())
+        if tot_f > 1.0:
+            inv = 1.0 / tot_f
+            for bn in list(fw.keys()):
+                fw[bn] *= inv
+        elif 1.0 - tot_f > 1e-4:
+            fw["Head"] = fw.get("Head", 0.0) + (1.0 - tot_f)
+
+        face_subweights[vi] = fw
+
+    # --- 4. Seam-Respecting Topological Laplacian Weight Polish (2 passes) ---
+    # Smooths weights ONLY across edges that stay on the same side of mouth & eye seams!
+    eye_geo_l = eye_geo.get("L", {})
+    eye_geo_r = eye_geo.get("R", {})
+    smooth_adj: Dict[int, List[int]] = {}
+    for vi in head_verts:
+        gj_a = geo_jaw_map[vi]
+        el_a = eye_geo_l.get(vi, -1.0)
+        er_a = eye_geo_r.get(vi, -1.0)
+        nbs = []
+        for nb, _d in adj[vi]:
+            if abs(gj_a - geo_jaw_map[nb]) > 0.22:
+                continue
+            el_b = eye_geo_l.get(nb, -1.0)
+            if el_a >= 0.0 and el_b >= 0.0 and abs(el_a - el_b) > 0.22:
+                continue
+            er_b = eye_geo_r.get(nb, -1.0)
+            if er_a >= 0.0 and er_b >= 0.0 and abs(er_a - er_b) > 0.22:
+                continue
+            nbs.append(nb)
+        if nbs:
+            smooth_adj[vi] = nbs
+
+    for _ in range(2):
+        next_sub: Dict[int, Dict[str, float]] = {}
+        for vi, fw in face_subweights.items():
+            nbs = smooth_adj.get(vi)
+            if not nbs:
+                next_sub[vi] = fw
+                continue
+            acc: Dict[str, float] = {bn: 0.68 * w for bn, w in fw.items()}
+            nb_scale = 0.32 / len(nbs)
+            for nb in nbs:
+                for bn, w in face_subweights[nb].items():
+                    acc[bn] = acc.get(bn, 0.0) + nb_scale * w
+            # Keep top 5 bones cleanly normalized
+            top = sorted(((bn, w) for bn, w in acc.items() if w > 1e-4), key=lambda kv: -kv[1])[:5]
+            ts = sum(w for _, w in top)
+            next_sub[vi] = {bn: w / ts for bn, w in top} if ts > 1e-9 else {"Head": 1.0}
+        face_subweights = next_sub
+
+    # Commit main-skin head weights (combining smoothly with original Neck/body weights!)
+    final_main_weights: Dict[int, List[Tuple[str, float]]] = {}
+    modified = 0
+    for vi, fw in face_subweights.items():
+        w_h = orig_head_w[vi]
+        combined: Dict[str, float] = dict(orig_other_w[vi])
+        for bn, sw in fw.items():
+            combined[bn] = combined.get(bn, 0.0) + w_h * sw
+        top = sorted(((bn, w) for bn, w in combined.items() if w > 1e-4), key=lambda kv: -kv[1])[:5]
+        ts = sum(w for _, w in top)
+        if ts <= 1e-9:
+            top = [("Head", 1.0)]
+            ts = 1.0
+        norm_list = [(bn, w / ts) for bn, w in top]
+        final_main_weights[vi] = norm_list
+
+        v = me.vertices[vi]
+        keep_names = {bn for bn, _ in norm_list}
+        for g in list(v.groups):
+            bn = idx_to_name.get(g.group, "")
+            if bn in rig_bone_set and bn not in keep_names:
+                vg_by_name[bn].remove([vi])
+        for bn, bw in norm_list:
+            vg_by_name[bn].add([vi], bw, "REPLACE")
+        modified += 1
+
+    # --- 5. Glue Loose Head Islands (Eyelashes, Tear Caruncles) Root-to-Tip onto Main Skin! ---
+    loose_head_islands = []
+    for isl in islands[1:]:
+        if isl["center"].z >= neck_z - 0.05:
+            loose_head_islands.append(isl)
+    # Also handle any vertices excluded via eyelash material slot that weren't in islands[1:]
+    loose_handled: Set[int] = set()
+    for isl in loose_head_islands:
+        loose_handled.update(isl["vert_indices"])
+    extra_lash_verts = [
+        v.index for v in me.vertices
+        if v.index not in main_verts and v.index not in loose_handled and (body_mw @ v.co).z >= neck_z - 0.05
+    ]
+    if extra_lash_verts:
+        loose_head_islands.append({"vert_indices": extra_lash_verts})
+
+    if loose_head_islands and final_main_weights:
+        skin_indices = list(final_main_weights.keys())
+        kd = KDTree(len(skin_indices))
+        for k_i, svi in enumerate(skin_indices):
+            kd.insert(head_verts[svi], k_i)
+        kd.balance()
+
+        # Build edge adjacency for loose islands so eyelash tips inherit their OWN root's eyelid weight!
+        loose_all: Set[int] = set()
+        for isl in loose_head_islands:
+            loose_all.update(isl["vert_indices"])
+        loose_adj: Dict[int, List[Tuple[int, float]]] = {vi: [] for vi in loose_all}
+        loose_pos: Dict[int, Vector] = {vi: body_mw @ me.vertices[vi].co for vi in loose_all}
+        for e in me.edges:
+            a, b = e.vertices[0], e.vertices[1]
+            if a in loose_adj and b in loose_adj:
+                d = (loose_pos[a] - loose_pos[b]).length
+                loose_adj[a].append((b, d))
+                loose_adj[b].append((a, d))
+
+        for isl in loose_head_islands:
+            iverts = list(isl["vert_indices"])
+            if not iverts:
+                continue
+            # Measure distance from every island vertex to nearest main-skin vertex
+            nearest_skin: Dict[int, Tuple[int, float]] = {}
+            for vi in iverts:
+                _co, k_i, dist = kd.find(loose_pos[vi])
+                nearest_skin[vi] = (skin_indices[k_i], dist)
+
+            # Identify root vertices touching/closest to the skin (<= min_dist + 3.0mm or closest 25%)
+            dists_sorted = sorted(d for _, d in nearest_skin.values())
+            root_thresh = max(dists_sorted[0] + 0.0030, dists_sorted[max(0, int(0.25 * (len(dists_sorted) - 1)))])
+            roots = [vi for vi in iverts if nearest_skin[vi][1] <= root_thresh + 1e-6]
+
+            # Multi-source Dijkstra along the island's own edges to map every lash tip to its exact root!
+            root_owner: Dict[int, int] = {}
+            dist_isl: Dict[int, float] = {}
+            pq: List[Tuple[float, int, int]] = []
+            for rvi in roots:
+                dist_isl[rvi] = 0.0
+                root_owner[rvi] = rvi
+                heapq.heappush(pq, (0.0, rvi, rvi))
+            while pq:
+                d, u, owner = heapq.heappop(pq)
+                if d > dist_isl.get(u, 1e9) + 1e-9:
+                    continue
+                for nxt, ew in loose_adj.get(u, ()):
+                    nd = d + ew
+                    if nd < dist_isl.get(nxt, 1e9):
+                        dist_isl[nxt] = nd
+                        root_owner[nxt] = owner
+                        heapq.heappush(pq, (nd, nxt, owner))
+
+            for vi in iverts:
+                rvi = root_owner.get(vi, vi)
+                skin_vi = nearest_skin[rvi][0]
+                norm_list = final_main_weights[skin_vi]
+                v = me.vertices[vi]
+                keep_names = {bn for bn, _ in norm_list}
+                for g in list(v.groups):
+                    bn = idx_to_name.get(g.group, "")
+                    if bn in rig_bone_set and bn not in keep_names:
+                        vg_by_name[bn].remove([vi])
+                for bn, bw in norm_list:
+                    vg_by_name[bn].add([vi], bw, "REPLACE")
+                modified += 1
 
     return modified
 
@@ -451,7 +918,10 @@ def _skin_body_mesh(
     arm_obj: bpy.types.Object,
     clean_old: bool = True,
 ) -> Dict[str, int]:
-    """Bind body_obj with Blender Heat Diffusion + 100% unweighted-vertex fallback."""
+    """Bind body_obj with clean 2-pass skinning:
+      1. Blender Heat Diffusion on Body + 30 Fingers + Neck + Head
+      2. Studio geodesic/ribbon facial skinning for Jaw + 33 Facial Expression bones + glued eyelashes
+    """
     all_rig_bones = set(arm_obj.data.bones.keys())
     _clear_rig_vertex_groups(body_obj, all_rig_bones, clear_old_rig_groups=clean_old)
 
@@ -470,10 +940,14 @@ def _skin_body_mesh(
             if b_min.x < -0.10 and b_max.x > 0.10:
                 m.show_render = False
 
-    # Temporarily disable deform on Root, Eyes, Teeth, Tongue, and Hair_* bones so body skin never sticks to them!
+    # Temporarily disable deform on Root, Eyes, Teeth, Tongue, Hair_* AND (when facial rig is active)
+    # Jaw + all 33 tiny facial surface bones so Pass-1 Heat Diffusion gives pristine Body+Fingers+Head weights!
+    has_face_rig = ("Head" in all_rig_bones and "Jaw" in all_rig_bones and "UpperLip" in all_rig_bones)
+    facial_pass2_bones = (set(FACIAL_SURFACE_BONES) | {"Jaw"}) if has_face_rig else set()
+
     saved_deform: Dict[str, bool] = {}
     for b in arm_obj.data.bones:
-        if b.name in NON_BODY_SKIN_BONES or b.name.startswith("Hair_"):
+        if b.name in NON_BODY_SKIN_BONES or b.name in facial_pass2_bones or b.name.startswith("Hair_"):
             saved_deform[b.name] = b.use_deform
             b.use_deform = False
 
@@ -525,8 +999,9 @@ def _skin_body_mesh(
         # Repair ANY vertices missed by heat weighting (loose eyelashes, caruncles, or heat failure!)
         repaired, total = _repair_unweighted_vertices(body_obj, arm_obj, active_deform_bones)
 
-        # Cleanly partition Upper Lip / Face vs Lower Lip / Jaw across closed-mouth seams!
-        _refine_face_jaw_weights(body_obj, arm_obj)
+        # Pass 2: Studio geodesic + smooth ribbon facial skinning for Jaw + 33 face expression bones + eyelashes!
+        if has_face_rig:
+            _paint_smooth_facial_weights(body_obj, arm_obj)
     finally:
         # ALWAYS restore use_deform & pose_position even if heat solver throws!
         arm_obj.data.pose_position = prev_pose_pos
@@ -702,11 +1177,24 @@ def _transfer_body_weights_kdtree(
     src_mw = src_body.matrix_world
     src_vg_names = {vg.index: vg.name for vg in src_body.vertex_groups if vg.name in rig_bones}
 
-    # Build KDTree over skinned source body vertices
-    kd = KDTree(len(src_me.vertices))
+    # Build KDTree strictly over the main skinned body surface island (ignoring protruding eyelashes!)
+    islands = get_mesh_islands(src_body)
+    main_v_set: Set[int] = set(islands[0]["vert_indices"]) if islands else set(range(len(src_me.vertices)))
+    lash_slots = {idx for idx, mat in enumerate(src_me.materials) if mat is not None and "lash" in mat.name.lower()}
+    if lash_slots:
+        skin_mat_v: Set[int] = set()
+        for poly in src_me.polygons:
+            if poly.material_index not in lash_slots:
+                skin_mat_v.update(poly.vertices)
+        if skin_mat_v:
+            main_v_set = main_v_set & skin_mat_v
+    src_indices = sorted(main_v_set) if main_v_set else list(range(len(src_me.vertices)))
+
+    kd = KDTree(len(src_indices))
     src_weights: List[List[Tuple[str, float]]] = []
-    for i, v in enumerate(src_me.vertices):
-        kd.insert(src_mw @ v.co, i)
+    for k_i, vi in enumerate(src_indices):
+        v = src_me.vertices[vi]
+        kd.insert(src_mw @ v.co, k_i)
         wl = [(src_vg_names[g.group], g.weight) for g in v.groups if g.group in src_vg_names and g.weight > 1e-4]
         src_weights.append(wl)
     kd.balance()
@@ -828,7 +1316,12 @@ def _skin_extra_meshes(
             skin_hair_object(obj, arm_obj, clean_old=props.clean_old_armatures)
             bound_names.append(f"{obj.name}(hair)")
         else:
-            _transfer_body_weights_kdtree(body_obj, obj, arm_obj, clean_old=props.clean_old_armatures)
+            k_nb = 12 if any(k in nl for k in ("occlusion", "lusion", "tearline", "tear_line")) else 4
+            _transfer_body_weights_kdtree(
+                body_obj, obj, arm_obj,
+                clean_old=props.clean_old_armatures,
+                k_neighbors=k_nb,
+            )
             bound_names.append(obj.name)
 
     return bound_names

@@ -1613,26 +1613,37 @@ class BLENDCAP_OT_apply_retarget(bpy.types.Operator):
                 #
                 # Pair names are already rig-resolved by
                 # _resolve_pair_names_for_bake above.
+                from .retarget.preset_io import _face_region_from_source
+                is_face_only_src = bool(src.get("blendcap_face_only")) or (
+                    "Head" in src.data.bones
+                    and "Hips" not in src.data.bones
+                    and "Root" not in src.data.bones
+                )
                 ratio = 0.0
                 best = None  # ((n_descendants, src_z), src_z, tgt_z, names)
-                for _p in scene.blendcap_retarget_pairs:
-                    if _p.channels not in ('LOC', 'LOC_ROT'):
-                        continue
-                    if 'Z' not in (_p.axes or "XYZ").upper():
-                        continue
-                    if _p.loc_space == 'HEAD_LOCAL':
-                        continue
-                    sb = src.data.bones.get(_p.source)
-                    tb = tgt.data.bones.get(_p.target)
-                    if sb is None or tb is None:
-                        continue
-                    src_z = (src.matrix_world @ sb.head_local).z
-                    tgt_z = (tgt.matrix_world @ tb.head_local).z
-                    if src_z < 1e-4 or tgt_z < 1e-4:
-                        continue
-                    key = (len(sb.children_recursive), src_z)
-                    if best is None or key > best[0]:
-                        best = (key, src_z, tgt_z, sb.name, tb.name)
+                if not is_face_only_src:
+                    for _p in scene.blendcap_retarget_pairs:
+                        if _p.channels not in ('LOC', 'LOC_ROT'):
+                            continue
+                        if 'Z' not in (_p.axes or "XYZ").upper():
+                            continue
+                        if _p.loc_space == 'HEAD_LOCAL':
+                            continue
+                        # Never mistake a face bone (e.g. Jaw LOC_ROT) for a
+                        # standing pelvis/hips Z-height anchor!
+                        if _face_region_from_source(_p.source):
+                            continue
+                        sb = src.data.bones.get(_p.source)
+                        tb = tgt.data.bones.get(_p.target)
+                        if sb is None or tb is None:
+                            continue
+                        src_z = (src.matrix_world @ sb.head_local).z
+                        tgt_z = (tgt.matrix_world @ tb.head_local).z
+                        if src_z < 1e-4 or tgt_z < 1e-4:
+                            continue
+                        key = (len(sb.children_recursive), src_z)
+                        if best is None or key > best[0]:
+                            best = (key, src_z, tgt_z, sb.name, tb.name)
                 if best is not None:
                     _key, src_z, tgt_z, _sn, _tn = best
                     ratio = tgt_z / src_z
