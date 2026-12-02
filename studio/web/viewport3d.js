@@ -184,7 +184,7 @@ class RokokoStage3D {
       // Load rigged Nova Cap preview character GLB!
       const loader = new GLTFLoader();
       loader.load(
-        "/static/assets/preview_character.glb?v=3.2.0",
+        "/static/assets/preview_character.glb?v=3.6.0",
         (gltf) => {
           if (this._destroyed) return;
           this._setupCharacter(gltf.scene);
@@ -548,29 +548,37 @@ class RokokoStage3D {
     const THREE = this.THREE;
     const fa = (this.skel && this.skel.face_anim) ? this.skel.face_anim : null;
 
-    // Resolve ARKit jawOpen, tongueOut & gaze if live Face HUD data is available
+    // Resolve ARKit HUD channels for fallback when BVH face_anim is absent
     let arkitJawOpen = 0.0;
     let arkitTongue = 0.0;
+    let arkitBlinkL = 0.0;
+    let arkitBlinkR = 0.0;
     let arkitGaze = null;
     if (this.faceHud && this.faceHud.values && this.faceHud.values.length > 0) {
       const fStride = Math.max(1, this.faceHud.stride || 1);
       const fIdx = Math.max(0, Math.min(Math.floor(this.frameIndex / fStride), this.faceHud.values.length - 1));
       const row = this.faceHud.values[fIdx];
       const keys = this.faceHud.keys || [];
-      const jPos = keys.indexOf("jawOpen");
-      if (jPos >= 0 && row && row[jPos] !== undefined) {
-        arkitJawOpen = Math.max(0, Math.min(1, row[jPos]));
-      }
-      const tPos = keys.indexOf("tongueOut");
-      if (tPos >= 0 && row && row[tPos] !== undefined) {
-        arkitTongue = Math.max(0, Math.min(1, row[tPos]));
-      }
+      const _getHud = (name) => {
+        const idx = keys.indexOf(name);
+        return (idx >= 0 && row && row[idx] !== undefined) ? Math.max(0, Math.min(1, row[idx])) : 0.0;
+      };
+      arkitJawOpen = _getHud("jawOpen");
+      arkitTongue = _getHud("tongueOut");
+      arkitBlinkL = _getHud("eyeBlinkLeft");
+      arkitBlinkR = _getHud("eyeBlinkRight");
       if (this.faceHud.gaze && this.faceHud.gaze[fIdx]) {
         arkitGaze = this.faceHud.gaze[fIdx];
       }
     }
 
-    // Jaw rotation (local +X opens Jaw downward cleanly with LowerTeeth & Tongue!)
+    const headBone = this.charBones.get("Head");
+    const headBindW = this.charBindWorldQ.get("Head");
+    const headBindPos = this.charBindWorldPos.get("Head");
+    const headBindInv = headBindW ? headBindW.clone().invert() : null;
+    const headScale = (headBone ? headBone.getWorldScale(new THREE.Vector3()).x : 1.0) || 1.0;
+
+    // 1. Jaw rotation (local +X opens Jaw downward cleanly with LowerTeeth & Tongue!)
     const jawBone = this.charBones.get("Jaw");
     if (jawBone) {
       const bindLoc = this.charBindLocalQ.get("Jaw");
@@ -578,15 +586,10 @@ class RokokoStage3D {
       if (fa && fa.jaw_rot && fa.jaw_rot[frameIdx]) {
         const jq = fa.jaw_rot[frameIdx];
         const qJawHead = new THREE.Quaternion(jq[0], jq[1], jq[2], jq[3]);
-        // Apply head-local jaw delta cleanly on top of Jaw bind orientation
         const headW = posedWorldQ.get("Head");
         const jawBindW = this.charBindWorldQ.get("Jaw");
-        const headBindW = this.charBindWorldQ.get("Head");
-        if (headW && jawBindW && headBindW) {
-          // Convert BVH head-local jaw delta into Jaw's local frame
-          const headBindInv = headBindW.clone().invert();
+        if (headW && jawBindW && headBindInv) {
           const jawInHeadBind = headBindInv.clone().multiply(jawBindW);
-          // qTargetInHead = qJawHead * jawInHeadBind
           const qLocal = jawInHeadBind.clone().invert().multiply(qJawHead).multiply(jawInHeadBind);
           jawBone.quaternion.copy(bindLoc).multiply(qLocal);
         }
@@ -596,7 +599,7 @@ class RokokoStage3D {
       }
     }
 
-    // Eye gaze (rotate LeftEye / RightEye smoothly around exact eyeball pivots!)
+    // 2. Eye gaze (rotate LeftEye / RightEye smoothly around exact eyeball pivots!)
     for (const [bName, fKey, gYawIdx, gPitchIdx] of [
       ["LeftEye", "eye_l_delta", 0, 1],
       ["RightEye", "eye_r_delta", 2, 3],
@@ -609,7 +612,6 @@ class RokokoStage3D {
         const d = fa[fKey][frameIdx]; // [dx (+left), dy (+up), dz] in Head meters at ~0.10m lever
         const yaw = Math.max(-0.55, Math.min(0.55, Math.atan2(d[0], 0.10)));
         const pitch = Math.max(-0.45, Math.min(0.45, Math.atan2(d[1], 0.10)));
-        // On LeftEye/RightEye: local +Z = world +Y (up) -> +yaw looks left; local +X = world -X -> +pitch looks up!
         const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), yaw);
         const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), pitch);
         eyeBone.quaternion.copy(bindLoc).multiply(qYaw).multiply(qPitch);
@@ -622,12 +624,120 @@ class RokokoStage3D {
       }
     }
 
-    // Subtle Tongue motion from ARKit tongueOut when driven without BVH
+    // 3. ALL 33 Facial Expression Bones + Spherical Visor Eyelids (Blinks, Brows, Lips, Snarls, Cheeks, Nose!)
+    const _ALL_SURF_NAMES = [
+      "LeftUpperLid", "LeftLowerLid", "RightUpperLid", "RightLowerLid",
+      "LeftBrow", "LeftBrow1", "LeftBrow2", "LeftBrow3", "LeftBrowInner",
+      "RightBrow", "RightBrow1", "RightBrow2", "RightBrow3", "RightBrowInner",
+      "UpperLip", "LeftUpperLip", "RightUpperLip",
+      "LowerLip", "LeftLowerLip", "RightLowerLip",
+      "LeftMouthCorner", "RightMouthCorner",
+      "LeftCheekUpper", "RightCheekUpper", "LeftCheekLower", "RightCheekLower",
+      "Chin", "Chin1", "Nose", "Nose1", "Nose2", "LeftNostril", "RightNostril",
+    ];
+    // Reset all facial surface bones & visor eyelids cleanly to bind pose first
+    for (const nm of _ALL_SURF_NAMES) {
+      const b = this.charBones.get(nm);
+      const bp = this.charBindLocalPos.get(nm);
+      if (b && bp) b.position.copy(bp);
+    }
+    const visorPairs = [
+      ["LeftUpperLid_Def",  "LeftUpperLid",  arkitBlinkL, -1],
+      ["RightUpperLid_Def", "RightUpperLid", arkitBlinkR, -1],
+      ["LeftLowerLid_Def",  "LeftLowerLid",  0.0,         +1],
+      ["RightLowerLid_Def", "RightLowerLid", 0.0,         +1],
+    ];
+    for (const [defNm] of visorPairs) {
+      const db = this.charBones.get(defNm);
+      const dq = this.charBindLocalQ.get(defNm);
+      if (db && dq) db.quaternion.copy(dq);
+    }
+
+    // Proportional IPD scale (matches preview character's stylized eye/face size cleanly)
+    let faceScale = 1.0;
+    const eyeLP = this.charBindWorldPos.get("LeftEye");
+    const eyeRP = this.charBindWorldPos.get("RightEye");
+    if (eyeLP && eyeRP && fa && fa.src_ipd && fa.src_ipd > 0.01) {
+      const charIpd = eyeLP.distanceTo(eyeRP);
+      faceScale = Math.max(0.75, Math.min(1.45, charIpd / fa.src_ipd));
+    }
+
+    const surfDeltaMap = new Map();
+    if (fa && fa.surf_bones && fa.surf_deltas && fa.surf_deltas[frameIdx] && headBindInv && headBindPos) {
+      const frameDeltas = fa.surf_deltas[frameIdx];
+      // Precompute posed Jaw inverse local matrix so Jaw-parented LowerLip/Chin never double-transform!
+      let jawLocalInv = null;
+      if (jawBone) {
+        jawLocalInv = new THREE.Matrix4()
+          .compose(jawBone.position, jawBone.quaternion, jawBone.scale)
+          .invert();
+      }
+      const dWorld = new THREE.Vector3();
+      const dHead = new THREE.Vector3();
+      const pDesHead = new THREE.Vector3();
+
+      for (let i = 0; i < fa.surf_bones.length; i++) {
+        const bName = fa.surf_bones[i];
+        const rawD = frameDeltas[i];
+        if (!rawD) continue;
+        dWorld.set(rawD[0] * faceScale, rawD[1] * faceScale, rawD[2] * faceScale);
+        surfDeltaMap.set(bName, dWorld.clone());
+
+        const b = this.charBones.get(bName);
+        const bp = this.charBindLocalPos.get(bName);
+        if (!b || !bp) continue;
+
+        dHead.copy(dWorld).applyQuaternion(headBindInv).divideScalar(headScale);
+        if (jawBone && b.parent === jawBone && jawLocalInv) {
+          const bBindW = this.charBindWorldPos.get(bName);
+          if (bBindW) {
+            pDesHead.copy(bBindW).sub(headBindPos).applyQuaternion(headBindInv).divideScalar(headScale).add(dHead);
+            b.position.copy(pDesHead).applyMatrix4(jawLocalInv);
+          }
+        } else {
+          b.position.copy(bp).add(dHead);
+        }
+      }
+    }
+
+    // Drive spherical Visor Eyelid bones (LeftUpperLid_Def etc.) around exact eyeball sphere centers!
+    const vBind = new THREE.Vector3();
+    const vMoved = new THREE.Vector3();
+    const qVisorW = new THREE.Quaternion();
+    const qVisorLoc = new THREE.Quaternion();
+    for (const [defNm, ctrlNm, fallbackBlink] of visorPairs) {
+      const defBone = this.charBones.get(defNm);
+      const defBindQ = this.charBindLocalQ.get(defNm);
+      const defBindW = this.charBindWorldQ.get(defNm);
+      const eyeCenterW = this.charBindWorldPos.get(defNm);
+      const lidBindW = this.charBindWorldPos.get(ctrlNm);
+      if (!defBone || !defBindQ || !defBindW || !eyeCenterW || !lidBindW) continue;
+
+      const dW = surfDeltaMap.get(ctrlNm);
+      if (dW && dW.lengthSq() > 1e-10) {
+        vBind.copy(lidBindW).sub(eyeCenterW);
+        vMoved.copy(vBind).add(dW);
+        if (vBind.lengthSq() > 1e-8 && vMoved.lengthSq() > 1e-8) {
+          qVisorW.setFromUnitVectors(vBind.normalize(), vMoved.normalize());
+          qVisorLoc.copy(defBindW).invert().multiply(qVisorW).multiply(defBindW);
+          defBone.quaternion.copy(defBindQ).multiply(qVisorLoc);
+        }
+      } else if (!fa && fallbackBlink > 0.01) {
+        // Fallback when previewing raw NPZ without BVH: rotate upper lid down around eyeball center
+        const qPitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), fallbackBlink * 0.45);
+        defBone.quaternion.copy(defBindQ).multiply(qPitch);
+      }
+    }
+
+    // 4. Tongue motion (BVH tongue_rot or ARKit tongueOut)
     const tgBone = this.charBones.get("Tongue");
-    if (tgBone && arkitTongue > 0.02) {
+    if (tgBone) {
       const bindPos = this.charBindLocalPos.get("Tongue");
       if (bindPos) {
-        tgBone.position.set(bindPos.x, bindPos.y + arkitTongue * 0.015, bindPos.z);
+        tgBone.position.copy(bindPos);
+        if (arkitTongue > 0.02) {
+          tgBone.position.set(bindPos.x, bindPos.y + arkitTongue * 0.015, bindPos.z);
+        }
       }
     }
   }

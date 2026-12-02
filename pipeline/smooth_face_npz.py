@@ -55,9 +55,21 @@ def main():
     face_data = load_face_data(args.input)
 
     # Refine BEFORE smoothing, exactly like the BVH export path, so the
-    # ARKit Apply operator sees the same corrected channels.
-    if args.face_refine != "off":
+    # ARKit Apply operator sees the same corrected channels (idempotent if
+    # capture already ran v2 refinement).
+    if args.face_refine == "off":
+        if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
+            raw_names = face_data["blendshape_names_raw_mp"]
+            face_data["blendshapes"] = face_data["blendshapes_raw_mp"].copy()
+            face_data["blendshape_names"] = list(raw_names)
+            face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
+    elif not (face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 2 and args.face_neutral_frame < 0):
         print("[PROGRESS 25] refining", flush=True)
+        if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
+            raw_names = face_data["blendshape_names_raw_mp"]
+            face_data["blendshapes"] = face_data["blendshapes_raw_mp"].copy()
+            face_data["blendshape_names"] = list(raw_names)
+            face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
         from pipeline.face_refine import apply_face_refine
         apply_face_refine(face_data, mode=args.face_refine,
                           neutral_frame=args.face_neutral_frame)

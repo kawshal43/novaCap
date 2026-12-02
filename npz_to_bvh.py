@@ -563,10 +563,23 @@ def main():
         face_data = load_face_data(args.face)
 
         # Face refine: recompute weak MediaPipe channels from landmarks
-        # + capture-time mouth pixel stats. Runs on RAW values, before
-        # smoothing, so the smoothing window applies to the refined
-        # signal. The NPZ itself is never modified.
-        if args.face_refine != "off":
+        # + capture-time mouth pixel stats. Skip if the NPZ was already
+        # refined at capture time (v2+), or restore raw MP when --face-refine off.
+        if args.face_refine == "off":
+            if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
+                raw_names = face_data["blendshape_names_raw_mp"]
+                face_data["blendshapes"] = face_data["blendshapes_raw_mp"].copy()
+                face_data["blendshape_names"] = list(raw_names)
+                face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
+                print("       Face refine: off (restored raw MediaPipe channels)")
+        elif face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 2 and args.face_neutral_frame < 0 and not args.face_refine_report:
+            print("       Face refine: already applied in NPZ (v2) — using refined channels")
+        else:
+            if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
+                raw_names = face_data["blendshape_names_raw_mp"]
+                face_data["blendshapes"] = face_data["blendshapes_raw_mp"].copy()
+                face_data["blendshape_names"] = list(raw_names)
+                face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
             from pipeline.face_refine import apply_face_refine
             apply_face_refine(face_data, mode=args.face_refine,
                               neutral_frame=args.face_neutral_frame,

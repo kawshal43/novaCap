@@ -357,7 +357,44 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
     rot_quats = _mat_to_quat_batch(world_rot[:, rot_old_indices, :, :])  # (F, J_rot, 4)
     rot_list = np.round(rot_quats.astype(np.float64), 3).tolist()
 
-    # Extract compact head-local facial animation (Jaw, LeftEye, RightEye, Tongue) for 3D character!
+    # Extract compact head-local facial animation (Jaw, Eyes, Tongue + ALL 33 facial expression bones!)
+    # Source->Target mapping matches blendcap_to_novacap.json (using BrowMuscle1/2/3 & Nostril1 for rich scowls/sneers!)
+    _SURF_FACE_MAP = (
+        ("LeftUpperLid",     "LeftUpperLid",     1.0),
+        ("LeftLowerLid",     "LeftLowerLid",     1.0),
+        ("RightUpperLid",    "RightUpperLid",    1.0),
+        ("RightLowerLid",    "RightLowerLid",    1.0),
+        ("LeftBrow",         "LeftBrow",         1.0),
+        ("LeftBrowMuscle1",  "LeftBrow1",        1.0),
+        ("LeftBrowMuscle2",  "LeftBrow2",        1.0),
+        ("LeftBrowMuscle3",  "LeftBrow3",        1.0),
+        ("LeftBrowMuscle3",  "LeftBrowInner",    0.85),
+        ("RightBrow",        "RightBrow",        1.0),
+        ("RightBrowMuscle1", "RightBrow1",       1.0),
+        ("RightBrowMuscle2", "RightBrow2",       1.0),
+        ("RightBrowMuscle3", "RightBrow3",       1.0),
+        ("RightBrowMuscle3", "RightBrowInner",   0.85),
+        ("UpperLip",         "UpperLip",         1.0),
+        ("LeftUpperLip",     "LeftUpperLip",     1.0),
+        ("RightUpperLip",    "RightUpperLip",    1.0),
+        ("LowerLip",         "LowerLip",         1.0),
+        ("LeftLowerLip",     "LeftLowerLip",     1.0),
+        ("RightLowerLip",    "RightLowerLip",    1.0),
+        ("LeftMouthCorner",  "LeftMouthCorner",  1.0),
+        ("RightMouthCorner", "RightMouthCorner", 1.0),
+        ("LeftCheekUpper",   "LeftCheekUpper",   1.0),
+        ("RightCheekUpper",  "RightCheekUpper",  1.0),
+        ("LeftCheekLower",   "LeftCheekLower",   1.0),
+        ("RightCheekLower",  "RightCheekLower",  1.0),
+        ("Chin",             "Chin",             1.0),
+        ("Chin1",            "Chin1",            1.0),
+        ("Nose",             "Nose",             1.0),
+        ("Nose1",            "Nose1",            1.0),
+        ("Nose2",            "Nose2",            1.0),
+        ("LeftNostril1",     "LeftNostril",      1.0),
+        ("RightNostril1",    "RightNostril",     1.0),
+    )
+
     name_to_old = {j["name"]: idx for idx, j in enumerate(joints)}
     face_anim: dict[str, Any] = {}
     head_old = name_to_old.get("Head")
@@ -378,6 +415,36 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         if tg_old is not None:
             tg_local_r = head_r_t @ world_rot[:, tg_old, :, :]
             face_anim["tongue_rot"] = np.round(_mat_to_quat_batch(tg_local_r).astype(np.float64), 3).tolist()
+
+        # Source IPD for exact proportional scaling onto the 3D Stage preview character
+        le_old = name_to_old.get("LeftEye")
+        re_old = name_to_old.get("RightEye")
+        if le_old is not None and re_old is not None:
+            src_ipd = float(np.linalg.norm(rest_pos[le_old] - rest_pos[re_old]))
+            if src_ipd > 0.01:
+                face_anim["src_ipd"] = round(src_ipd, 4)
+
+        surf_names: list[str] = []
+        surf_arrs: list[np.ndarray] = []
+        for src_nm, tgt_nm, scale in _SURF_FACE_MAP:
+            s_old = name_to_old.get(src_nm)
+            if s_old is None:
+                # Fallback if BVH used LeftBrow1/LeftNostril directly without Muscle/1 suffix
+                s_old = name_to_old.get(tgt_nm)
+            if s_old is None:
+                continue
+            p_in_head = np.einsum("nij,nj->ni", head_r_t, world_pos[:, s_old, :] - head_p)
+            p_rest_in_head = rest_pos[s_old] - rest_pos[head_old]
+            delta = (p_in_head - p_rest_in_head[None, :]) * scale
+            # Only stream bones that actually move across the clip (saves bandwidth!)
+            if float(np.abs(delta).max()) > 0.0002:
+                surf_names.append(tgt_nm)
+                surf_arrs.append(delta)
+        if surf_names:
+            # Shape: (F, B, 3) rounded to 0.1 mm (4 decimals in meters)
+            stacked = np.stack(surf_arrs, axis=1)
+            face_anim["surf_bones"] = surf_names
+            face_anim["surf_deltas"] = np.round(stacked.astype(np.float64), 4).tolist()
 
     # Track hip/root center for camera follow + exact rest Hips height for floor-accurate character scaling
     if is_face_only:
@@ -568,32 +635,66 @@ _ARKIT_HUD_TRACKS = [
     ("browInnerUp", "Brow Up"),
     ("browDownLeft", "Brow Down L"),
     ("browDownRight", "Brow Down R"),
+    ("noseSneerLeft", "Sneer L"),
+    ("noseSneerRight", "Sneer R"),
     ("mouthSmileLeft", "Smile L"),
     ("mouthSmileRight", "Smile R"),
+    ("mouthUpperUpLeft", "Lip Up"),
+    ("mouthLowerDownLeft", "Lip Down"),
+    ("mouthStretchLeft", "Stretch"),
     ("mouthFrownLeft", "Frown L"),
-    ("mouthFrownRight", "Frown R"),
     ("mouthFunnel", "Funnel"),
     ("mouthPucker", "Pucker"),
-    ("cheekPuff", "Cheek Puff"),
     ("tongueOut", "Tongue Out"),
 ]
 
 
 def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] | None:
-    """Return compact per-frame ARKit expression weights + eye gaze for live Studio HUD & 3D Face preview."""
+    """Return compact per-frame refined ARKit expression weights + eye gaze for live Studio HUD & 3D preview."""
     if not face_npz or not os.path.isfile(face_npz):
         return None
     try:
         npz = np.load(face_npz, allow_pickle=True)
         if "face_blendshapes" not in npz.files or "blendshape_names" not in npz.files:
+            npz.close()
             return None
-        bs = np.asarray(npz["face_blendshapes"], dtype=np.float32)
-        names = [str(n) for n in npz["blendshape_names"]]
-        detected = np.asarray(npz["face_detected"], dtype=bool) if "face_detected" in npz.files else np.ones(len(bs), dtype=bool)
+        refine_ver = int(npz["face_refine_version"]) if "face_refine_version" in npz.files else 0
+        has_landmarks = "face_landmarks" in npz.files
         fps = float(npz["fps"]) if "fps" in npz.files else 30.0
-        name_to_idx = {n: i for i, n in enumerate(names)}
+        npz.close()
 
-        chosen = [(name_to_idx[k], label) for k, label in _ARKIT_HUD_TRACKS if k in name_to_idx]
+        # Auto-apply v2 landmark/pixel/ICT face refinement in-memory for older unrefined takes
+        # so the Studio HUD immediately reflects accurate brow scowls, snarls, and jaw opens!
+        if refine_ver < 2 and has_landmarks:
+            try:
+                from pipeline.face_export import load_face_data
+                from pipeline.face_refine import apply_face_refine
+
+                fd = load_face_data(face_npz)
+                if fd.get("face_refined") and "blendshapes_raw_mp" in fd:
+                    raw_names = fd["blendshape_names_raw_mp"]
+                    fd["blendshapes"] = fd["blendshapes_raw_mp"].copy()
+                    fd["blendshape_names"] = list(raw_names)
+                    fd["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
+                apply_face_refine(fd, mode="full")
+                bs = np.asarray(fd["blendshapes"], dtype=np.float32)
+                names = [str(n) for n in fd["blendshape_names"]]
+                detected = np.asarray(fd["detected"], dtype=bool)
+            except Exception:
+                npz2 = np.load(face_npz, allow_pickle=True)
+                bs = np.asarray(npz2["face_blendshapes"], dtype=np.float32)
+                names = [str(n) for n in npz2["blendshape_names"]]
+                detected = np.asarray(npz2["face_detected"], dtype=bool) if "face_detected" in npz2.files else np.ones(len(bs), dtype=bool)
+                npz2.close()
+        else:
+            npz2 = np.load(face_npz, allow_pickle=True)
+            bs = np.asarray(npz2["face_blendshapes"], dtype=np.float32)
+            names = [str(n) for n in npz2["blendshape_names"]]
+            detected = np.asarray(npz2["face_detected"], dtype=bool) if "face_detected" in npz2.files else np.ones(len(bs), dtype=bool)
+            npz2.close()
+
+        name_to_idx = {n: i for i, n in enumerate(names)}
+        chosen = [(k, name_to_idx[k], label) for k, label in _ARKIT_HUD_TRACKS if k in name_to_idx]
         if not chosen:
             return None
 
@@ -617,9 +718,9 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
         pitch_r = (_col("eyeLookUpRight") - _col("eyeLookDownRight")) * 0.35
         gaze = np.stack([yaw_l, pitch_l, yaw_r, pitch_r], axis=1)
 
-        cols = [i for i, _ in chosen]
-        keys = [k for k, _ in chosen]
-        labels = [lbl for _, lbl in chosen]
+        keys = [k for k, _, _ in chosen]
+        cols = [ci for _, ci, _ in chosen]
+        labels = [lbl for _, _, lbl in chosen]
         vals = np.clip(bs_sub[:, cols], 0.0, 1.0)
         return {
             "fps": fps,
