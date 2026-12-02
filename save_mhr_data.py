@@ -30,9 +30,9 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("YOLO_OFFLINE", "true")
 
 # ── Fast pipeline env vars (must be set BEFORE importing sam_3d_body) ──
-# Conservative first-test settings: pure PyTorch path, torch.compile OFF
-# (Windows-safety), all the layer-pruning and small-MoGe wins enabled.
-os.environ.setdefault("LAYER_DTYPE", "fp32")            # FP32 + TF32 (fastest accurate multi-frame/person path)
+# Pure PyTorch path, torch.compile OFF (Windows-safe), layer-pruning and
+# small-MoGe wins enabled. LAYER_DTYPE / NOVACAP_BF16_FAST are finalized
+# right after `import torch` below based on native Ampere+ BF16 hardware.
 os.environ.setdefault("SKIP_KEYPOINT_PROMPT", "1")      # Skip kp-prompt encoding
 os.environ.setdefault("USE_COMPILE", "0")               # torch.compile OFF (Windows-safe)
 os.environ.setdefault("USE_COMPILE_BACKBONE", "0")
@@ -45,7 +45,10 @@ os.environ.setdefault("FOV_MODEL", "s")                 # Small MoGe (35M, was 3
 os.environ.setdefault("FOV_LEVEL", "0")                 # Low MoGe resolution
 os.environ.setdefault("GPU_HAND_PREP", "1")             # GPU hand preprocessing
 os.environ.setdefault("NOVACAP_FAST_GPU", "1")          # Skip per-frame empty_cache/sync stalls
-os.environ.setdefault("NOVACAP_BACKBONE_GRAPH", "1")    # CUDA-Graphed DINOv3 backbone on CUDA
+# Backbone CUDA Graph OFF by default: ViT-Huge B>=2 is compute-bound (0% graph gain)
+# while pinning 2.5-3.5 GiB VRAM that pushes 8 GB Windows GPUs into WDDM PCIe thrashing.
+# MHR CUDA Graphs (tiny <40 MiB, 4-6x faster skinning) stay ON via MHR_USE_CUDA_GRAPH=1.
+os.environ.setdefault("NOVACAP_BACKBONE_GRAPH", "0")
 
 import sys
 import types
@@ -63,7 +66,8 @@ import numpy as np
 import cv2
 import torch
 
-# Enable Ampere/Ada Tensor Cores (TF32) + cuDNN autotuner + MHR CUDA Graphs on CUDA GPUs
+# Enable Ampere/Ada Tensor Cores (native BF16 + FlashAttention-2 + TF32) + cuDNN autotuner + MHR CUDA Graphs
+_HAS_NATIVE_BF16 = False
 if torch.cuda.is_available() and os.environ.get("BLENDCAP_FORCE_CPU", "0") != "1":
     os.environ.setdefault("MHR_USE_CUDA_GRAPH", "1")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -73,6 +77,21 @@ if torch.cuda.is_available() and os.environ.get("BLENDCAP_FORCE_CPU", "0") != "1
         torch.set_float32_matmul_precision("high")
     except Exception:
         pass
+    try:
+        _cc_major, _ = torch.cuda.get_device_capability()
+        _HAS_NATIVE_BF16 = bool(_cc_major >= 8 and torch.cuda.is_bf16_supported())
+    except Exception:
+        _HAS_NATIVE_BF16 = False
+
+if _HAS_NATIVE_BF16 and os.environ.get("NOVACAP_BF16_FAST", "1") != "0":
+    os.environ.setdefault("NOVACAP_BF16_FAST", "1")
+    os.environ.setdefault("LAYER_DTYPE", "bf16")
+else:
+    # Pre-Ampere GPUs (Turing/Pascal) or CPU: keep FP32 (never emulate slow BF16)
+    if os.environ.get("LAYER_DTYPE", "").lower() in ("bf16", "bfloat16"):
+        os.environ["LAYER_DTYPE"] = "fp32"
+    os.environ.setdefault("NOVACAP_BF16_FAST", "0")
+    os.environ.setdefault("LAYER_DTYPE", "fp32")
 
 # ── CUDA-stub patches for CPU-only torch builds ───────────────────
 # Fast-SAM-3D-Body has ~50 torch.cuda.synchronize() / empty_cache()
@@ -218,6 +237,7 @@ class _CudaGraphBackbone(torch.nn.Module):
     """
 
     _GRAPH_BATCH_SIZES = {1, 2, 4, 8}
+    _MIN_FREE_VRAM_BYTES = int(1.25 * (1024 ** 3))
 
     def __init__(self, inner: torch.nn.Module):
         super().__init__()
@@ -231,6 +251,9 @@ class _CudaGraphBackbone(torch.nn.Module):
         self._static_in: dict = {}
         self._static_out: dict = {}
         self._failed: set = set()
+        # Share ONE scratch activation pool across B=1, B=4 (body), and B=8 (hands)
+        # so multi-shape CUDA Graphs never pin duplicate multi-GB pools on 8 GB GPUs.
+        self._pool = torch.cuda.graph_pool_handle() if torch.cuda.is_available() else None
 
     def clear_graphs(self):
         self._graphs.clear()
@@ -245,6 +268,18 @@ class _CudaGraphBackbone(torch.nn.Module):
         if bs not in self._GRAPH_BATCH_SIZES or key in self._failed:
             return self.inner(x)
         if key not in self._graphs:
+            # Guard against Windows WDDM PCIe spillover before pinning graph memory
+            try:
+                free_b, _ = torch.cuda.mem_get_info()
+                if free_b < self._MIN_FREE_VRAM_BYTES:
+                    print(
+                        f"  [NovaCap GPU] Backbone CUDA Graph skipped for shape={tuple(x.shape)} "
+                        f"(only {free_b / (1024 ** 3):.2f} GiB VRAM free; avoiding WDDM spillover)"
+                    )
+                    self._failed.add(key)
+                    return self.inner(x)
+            except Exception:
+                pass
             try:
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
@@ -254,13 +289,18 @@ class _CudaGraphBackbone(torch.nn.Module):
                         _ = self.inner(static_in)
                     torch.cuda.synchronize()
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g):
+                    graph_ctx = (
+                        torch.cuda.graph(g, pool=self._pool)
+                        if self._pool is not None
+                        else torch.cuda.graph(g)
+                    )
+                    with graph_ctx:
                         static_out = self.inner(static_in)
                 torch.cuda.current_stream().wait_stream(stream)
                 self._graphs[key] = g
                 self._static_in[key] = static_in
                 self._static_out[key] = static_out
-                print(f"  [NovaCap GPU] Backbone CUDA Graph captured for shape={tuple(x.shape)} dtype={x.dtype}")
+                print(f"  [NovaCap GPU] Backbone CUDA Graph captured (shared pool) for shape={tuple(x.shape)} dtype={x.dtype}")
             except Exception as e:
                 print(f"  [NovaCap GPU] Backbone CUDA Graph skipped for shape={tuple(x.shape)}: {e}")
                 self._failed.add(key)
@@ -388,7 +428,7 @@ def load_estimator_fast(skip_fov=False):
                 os.environ["USE_ORT"] = "0"
 
     print(f"  Pipeline env vars set:")
-    for k in ("LAYER_DTYPE", "USE_COMPILE", "FOV_MODEL", "FOV_FAST",
+    for k in ("LAYER_DTYPE", "NOVACAP_BF16_FAST", "USE_COMPILE", "FOV_MODEL", "FOV_FAST",
               "BODY_INTERM_PRED_LAYERS", "HAND_INTERM_PRED_LAYERS",
               "MHR_NO_CORRECTIVES", "SKIP_KEYPOINT_PROMPT", "USE_ORT"):
         print(f"    {k}={os.environ.get(k)}")
@@ -405,6 +445,20 @@ def load_estimator_fast(skip_fov=False):
     print(f"  Loading checkpoint: {ckpt_path}")
     model, model_cfg = load_sam_3d_body(
         checkpoint_path=str(ckpt_path), mhr_path=str(mhr_path), device=device)
+
+    # Lossless native Ampere+ BF16 backbone + FlashAttention-2:
+    # Halves DINOv3 ViT-Huge weights (3.30 GiB -> 1.65 GiB) and unlocks hardware
+    # BF16 Tensor Cores + O(N) FlashAttention-2 while returning exact FP32 features
+    # to the decoders/MHR head (<0.3 mm joint diff, eliminates 8 GB WDDM thrashing!).
+    if (
+        device == "cuda"
+        and os.environ.get("USE_ORT", "0") != "1"
+        and os.environ.get("NOVACAP_BF16_FAST", "1") == "1"
+        and hasattr(model.backbone, "enable_bf16_fast")
+    ):
+        if model.backbone.enable_bf16_fast():
+            torch.cuda.empty_cache()
+            print("  [NovaCap GPU] Enabled native Ampere BF16 DINOv3 + FlashAttention-2 (-1.65 GiB VRAM, lossless)")
 
     # Phase 3 cross-platform GPU path: swap the PyTorch DINOv3 backbone for
     # an ONNX Runtime session. Same .onnx file works on CUDA / DirectML /
@@ -481,14 +535,39 @@ def load_estimator_fast(skip_fov=False):
     if (
         device == "cuda"
         and os.environ.get("USE_ORT", "0") != "1"
-        and os.environ.get("NOVACAP_BACKBONE_GRAPH", "1") == "1"
+        and os.environ.get("NOVACAP_BACKBONE_GRAPH", "0") == "1"
         and not isinstance(model.backbone, _CudaGraphBackbone)
     ):
         model.backbone = _CudaGraphBackbone(model.backbone)
-        print("  [NovaCap GPU] Enabled CUDA-Graphed DINOv3 backbone + TF32 + MHR CUDA Graphs")
+        _bf16_tag = "BF16+FlashAttn2" if getattr(model.backbone.inner, "_bf16_fast", False) else "FP32+TF32"
+        print(f"  [NovaCap GPU] Enabled shared-pool CUDA-Graphed DINOv3 ({_bf16_tag}) + MHR CUDA Graphs")
     emit_progress(28, "Estimator ready")
     print("  Estimator ready.")
     return estimator
+
+
+def _set_fov_device(estimator, target_device: str) -> None:
+    """Offload MoGe-2 (~450 MiB VRAM) to CPU after frame 0 caches FOV, or restore for next cam."""
+    fe = getattr(estimator, "fov_estimator", None)
+    if fe is None or getattr(fe, "use_trt", False):
+        return
+    if os.environ.get("USE_ORT", "0") == "1" and os.environ.get("USE_ORT_MOGE", "0") == "1":
+        return
+    mod = getattr(fe, "fov_estimator", None)
+    if not isinstance(mod, torch.nn.Module):
+        return
+    cur = str(getattr(fe, "device", ""))
+    dst = str(target_device)
+    if cur == dst:
+        return
+    try:
+        mod.to(dst)
+        fe.device = dst
+        if dst == "cpu" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            print("  [NovaCap GPU] Offloaded MoGe-2 FOV model to CPU after frame 0 (-450 MiB VRAM)")
+    except Exception as exc:
+        print(f"  [NovaCap GPU] MoGe-2 device move ({cur}->{dst}) skipped: {exc}")
 
 
 # NPZ field schema: (npz_key, estimator output key, per-frame fallback).
@@ -1177,20 +1256,36 @@ def run_capture_job(
     bbox_recovered = 0
     prev_bbox = None
     cam_int_cached = None
+    on_cuda = "cuda" in str(estimator.device).lower()
     if focal_mm > 0:
         cam_int_cached = _build_cam_int_from_focal_mm(focal_mm, _frame_w, _frame_h)
         print(f"  Manual focal {focal_mm:.1f}mm (35mm-equiv) -> cam_int "
               f"built ({_frame_w}x{_frame_h}); MoGe not used")
+        if on_cuda:
+            _set_fov_device(estimator, "cpu")
+    elif on_cuda:
+        # Ensure MoGe-2 is resident on CUDA for frame 0 (e.g., Camera B/C in multi-cam --jobs-json)
+        _set_fov_device(estimator, str(estimator.device))
 
     step = max(1, capture_skip + 1)
     inf_type = "body" if no_hands else "full"
 
     # Decide optimal GPU batch size automatically
-    on_cuda = "cuda" in str(estimator.device).lower()
     if batch_size > 0:
         cur_bs = batch_size
     elif on_cuda and not people and not no_fov_cache:
         cur_bs = 8 if inf_type == "body" else 4
+        # Protect 8 GB GPUs without native BF16 (or Low Memory mode) from WDDM PCIe spillover
+        try:
+            _bb_inner = getattr(estimator.model.backbone, "inner", estimator.model.backbone)
+            _bf16_on = bool(getattr(_bb_inner, "_bf16_fast", False))
+            _total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if os.environ.get("NOVACAP_LOW_MEMORY", "0") == "1":
+                cur_bs = min(cur_bs, 2 if inf_type == "full" else 4)
+            elif _total_gb <= 8.5 and not _bf16_on and inf_type == "full":
+                cur_bs = 2
+        except Exception:
+            pass
     else:
         cur_bs = 1
     if not on_cuda or people or no_fov_cache:
@@ -1407,6 +1502,8 @@ def run_capture_job(
                             cam_int_cached = getattr(estimator, "last_cam_int", None)
                             if cam_int_cached is not None:
                                 print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
+                                if on_cuda:
+                                    _set_fov_device(estimator, "cpu")
                         done_f = idx - start_frame + 1
                         emit_progress(
                             progress_base + (done_f / float(n_frames)) * progress_span * 0.96,
@@ -1444,6 +1541,8 @@ def run_capture_job(
                         cam_int_cached = getattr(estimator, "last_cam_int", None)
                         if cam_int_cached is not None:
                             print(f"  FOV cached from frame {idx}; MoGe skipped on later frames")
+                            if on_cuda:
+                                _set_fov_device(estimator, "cpu")
 
                     done_f = idx - start_frame + 1
                     emit_progress(

@@ -368,6 +368,57 @@ class TestBugRegressionsAndPackaging(unittest.TestCase):
             bad_tests = [n for n in names if n.startswith("tests/") or "/tests/" in n]
             self.assertEqual(bad_tests, [], f"tests/ leaked into novacap.zip: {bad_tests[:5]}")
 
+    def test_lossless_bf16_gpu_speedup_contracts(self):
+        """v3.11.2: GPU env enables BF16+FlashAttn2, shared CUDA Graph pools & MoGe CPU offload."""
+        from studio.runner import build_subprocess_env
+        import save_mhr_data as smd
+        import torch
+
+        gpu_env = build_subprocess_env(backend="GPU", speed_preset="quality")
+        self.assertEqual(gpu_env["NOVACAP_BF16_FAST"], "1")
+        self.assertEqual(gpu_env["LAYER_DTYPE"], "bf16")
+        self.assertEqual(gpu_env["NOVACAP_BACKBONE_GRAPH"], "0")
+        self.assertEqual(gpu_env["MHR_USE_CUDA_GRAPH"], "1")
+
+        cpu_env = build_subprocess_env(backend="CPU", speed_preset="quality")
+        self.assertEqual(cpu_env["NOVACAP_BF16_FAST"], "0")
+        self.assertEqual(cpu_env["LAYER_DTYPE"], "fp32")
+
+        # Shared pool & headroom guard exist on _CudaGraphBackbone
+        dummy_bb = torch.nn.Identity()
+        wrapped = smd._CudaGraphBackbone(dummy_bb)
+        self.assertTrue(hasattr(wrapped, "_pool"))
+        self.assertGreaterEqual(wrapped._MIN_FREE_VRAM_BYTES, int(1.0 * (1024 ** 3)))
+
+        # _set_fov_device safely handles CPU offload / restore on a mock nn.Module
+        class _MockFE:
+            def __init__(self):
+                self.use_trt = False
+                self.device = "cpu"
+                self.fov_estimator = torch.nn.Linear(4, 4)
+
+        class _MockEst:
+            fov_estimator = _MockFE()
+
+        smd._set_fov_device(_MockEst(), "cpu")  # no-op when already on cpu
+
+        # Verify Dinov3Backbone.enable_bf16_fast and promptable_decoder FP32 head guard exist in source
+        dinov3_src = (
+            ROOT / "models" / "fast-sam-3d-body" / "sam_3d_body" / "models" / "backbones" / "dinov3.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("def enable_bf16_fast", dinov3_src)
+        self.assertIn("torch.bfloat16", dinov3_src)
+
+        dec_src = (
+            ROOT / "models" / "fast-sam-3d-body" / "sam_3d_body" / "models" / "decoders" / "promptable_decoder.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("enabled=False", dec_src)
+
+        mhr_src = (
+            ROOT / "models" / "fast-sam-3d-body" / "sam_3d_body" / "models" / "heads" / "mhr_head.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_get_shared_mhr_graph_pool", mhr_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

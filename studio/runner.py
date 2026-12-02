@@ -149,8 +149,11 @@ def build_subprocess_env(
     if b == "GPU":
         env["USE_ORT"] = "0"
         env["NOVACAP_FAST_GPU"] = "1"
-        env["NOVACAP_BACKBONE_GRAPH"] = "1"
+        # Backbone CUDA Graph stays OFF by default (avoids pinning 2.5-3.5 GiB on 8 GB GPUs -> prevents WDDM PCIe spillover)
+        env.setdefault("NOVACAP_BACKBONE_GRAPH", "0")
         env["MHR_USE_CUDA_GRAPH"] = "1"
+        env.setdefault("NOVACAP_BF16_FAST", "1")
+        env.setdefault("LAYER_DTYPE", "bf16")
         env.pop("BLENDCAP_FORCE_CPU", None)
         env.pop("BLENDCAP_ORT_CPU", None)
     elif b == "CPU":
@@ -160,10 +163,14 @@ def build_subprocess_env(
         env["NOVACAP_FAST_GPU"] = "0"
         env["NOVACAP_BACKBONE_GRAPH"] = "0"
         env["MHR_USE_CUDA_GRAPH"] = "0"
+        env["NOVACAP_BF16_FAST"] = "0"
+        env["LAYER_DTYPE"] = "fp32"
     else:
         env["NOVACAP_FAST_GPU"] = "1"
-        env["NOVACAP_BACKBONE_GRAPH"] = "1"
+        env.setdefault("NOVACAP_BACKBONE_GRAPH", "0")
         env["MHR_USE_CUDA_GRAPH"] = "1"
+        env.setdefault("NOVACAP_BF16_FAST", "1")
+        env.setdefault("LAYER_DTYPE", "bf16")
         env.pop("BLENDCAP_FORCE_CPU", None)
         env.pop("BLENDCAP_ORT_CPU", None)
     return env

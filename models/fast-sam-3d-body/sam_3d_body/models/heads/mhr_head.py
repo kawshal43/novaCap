@@ -85,6 +85,14 @@ def _fast_quat_to_rotmat(q: torch.Tensor) -> torch.Tensor:
 
 
 _SHARED_MHR_CACHE = {}
+_SHARED_MHR_GRAPH_POOL = None
+
+
+def _get_shared_mhr_graph_pool():
+    global _SHARED_MHR_GRAPH_POOL
+    if _SHARED_MHR_GRAPH_POOL is None and torch.cuda.is_available():
+        _SHARED_MHR_GRAPH_POOL = torch.cuda.graph_pool_handle()
+    return _SHARED_MHR_GRAPH_POOL
 
 
 def _load_shared_mhr_jit(mhr_model_path: str, target_device: str):
@@ -257,11 +265,27 @@ class MHRHead(nn.Module):
             return
 
         try:
+            # Guard against Windows WDDM PCIe VRAM spillover before pinning graph memory
+            if torch.cuda.is_available():
+                try:
+                    free_b, _ = torch.cuda.mem_get_info()
+                    if free_b < int(1.10 * (1024 ** 3)):
+                        print(
+                            f"[MHRHead] Skipping CUDA Graph for batch_size={batch_size} "
+                            f"(only {free_b / (1024 ** 3):.2f} GiB VRAM free; avoiding WDDM spillover)"
+                        )
+                        self._cuda_graph_captured[batch_size] = False
+                        self._cuda_graph_failed[batch_size] = True
+                        return
+                except Exception:
+                    pass
+
             buffers = self._static_buffers[batch_size]
             device = buffers['shape_params'].device
 
-            # Create CUDA Graph
+            # Create CUDA Graph sharing ONE global MHR memory pool across all batch sizes & heads
             graph = torch.cuda.CUDAGraph()
+            pool = _get_shared_mhr_graph_pool()
 
             # Warmup stream
             s = torch.cuda.Stream()
@@ -277,8 +301,9 @@ class MHRHead(nn.Module):
                         )
             torch.cuda.current_stream().wait_stream(s)
 
-            # Capture graph
-            with torch.cuda.graph(graph):
+            # Capture graph (shared pool avoids pinning separate scratch pools per batch size)
+            graph_ctx = torch.cuda.graph(graph, pool=pool) if pool is not None else torch.cuda.graph(graph)
+            with graph_ctx:
                 with torch.no_grad():
                     buffers['output_verts'], buffers['output_skel'] = self.mhr(
                         buffers['shape_params'],

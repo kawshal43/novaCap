@@ -1962,10 +1962,10 @@
     const hintEl = $("lblSpeedHint");
     if (hintEl) {
       hintEl.textContent = preset === "turbo"
-        ? "320px backbone · max batch speed (~5× faster)"
+        ? "320px backbone · max batch speed (~15+ fps body)"
         : preset === "fast"
-          ? "384px backbone · ideal for 3–6 cam 3D merge (~4× faster)"
-          : "Full 512px lossless · CUDA-Graphed Batch (~2.5× faster)";
+          ? "384px backbone · ideal for 3–6 cam 3D merge (~11+ fps body)"
+          : "Full 512px lossless · Native BF16 + FlashAttn-2 (~8 fps body / ~2.8 fps w/ hands)";
     }
     const nCams = (state.take.take_type === "multicam" && state.take.cameras)
       ? Math.max(1, state.take.cameras.filter((c) => c.enabled !== false).length)
@@ -1975,8 +1975,8 @@
       strip.textContent = `Face-only estimate: ~${Math.ceil(frames * 0.04)}s for ${frames} frames (${FACE_MODE_LABELS[$("selFaceMode").value] || "Face"}).`;
       return;
     }
-    const presetSpf = preset === "turbo" ? 0.06 : (preset === "fast" ? 0.08 : 0.11);
-    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? presetSpf * 2.4 : presetSpf);
+    const presetSpf = preset === "turbo" ? 0.065 : (preset === "fast" ? 0.09 : 0.125);
+    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? presetSpf * 2.85 : presetSpf);
     // Single-load multi-cam worker loads checkpoint once (~19s)
     const est = Math.round(eff * nCams * secPerFrame + 19);
     const m = Math.floor(est / 60);

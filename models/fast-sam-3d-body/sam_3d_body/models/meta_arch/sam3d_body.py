@@ -2840,14 +2840,32 @@ class SAM3DBody(BaseModel):
                             merged[k] = v
                     return merged
 
-                l_subs = [
-                    prepare_batch(img[i][:, ::-1], transform_hand, left_xyxy[i : i + 1], cam_int=cam_int.clone())
-                    for i in range(len(img))
-                ]
-                r_subs = [
-                    prepare_batch(img[i], transform_hand, right_xyxy[i : i + 1], cam_int=cam_int.clone())
-                    for i in range(len(img))
-                ]
+                n_imgs = len(img)
+                if n_imgs >= 2:
+                    if not hasattr(self, "_hand_prep_pool") or self._hand_prep_pool is None:
+                        from concurrent.futures import ThreadPoolExecutor
+                        self._hand_prep_pool = ThreadPoolExecutor(max_workers=4)
+                    _tasks = (
+                        [(img[i][:, ::-1], left_xyxy[i : i + 1]) for i in range(n_imgs)]
+                        + [(img[i], right_xyxy[i : i + 1]) for i in range(n_imgs)]
+                    )
+                    _res = list(
+                        self._hand_prep_pool.map(
+                            lambda item: prepare_batch(item[0], transform_hand, item[1], cam_int=cam_int.clone()),
+                            _tasks,
+                        )
+                    )
+                    l_subs = _res[:n_imgs]
+                    r_subs = _res[n_imgs:]
+                else:
+                    l_subs = [
+                        prepare_batch(img[i][:, ::-1], transform_hand, left_xyxy[i : i + 1], cam_int=cam_int.clone())
+                        for i in range(n_imgs)
+                    ]
+                    r_subs = [
+                        prepare_batch(img[i], transform_hand, right_xyxy[i : i + 1], cam_int=cam_int.clone())
+                        for i in range(n_imgs)
+                    ]
                 batch_lhand = recursive_to(_concat_hand_batches(l_subs), batch["img"].device)
                 batch_rhand = recursive_to(_concat_hand_batches(r_subs), batch["img"].device)
             else:

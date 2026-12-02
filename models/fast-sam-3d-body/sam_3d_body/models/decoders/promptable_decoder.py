@@ -264,13 +264,23 @@ class PromptableDecoder(nn.Module):
                             torch.cuda.synchronize()
                             t_interm_start = _time.perf_counter()
 
-                    curr_pose_output = token_to_pose_output_fn(
-                        self.norm_final(token_embedding),
-                        prev_pose_output=(
-                            all_pose_outputs[-1] if len(all_pose_outputs) > 0 else None
-                        ),
-                        layer_idx=layer_idx,
-                    )
+                    if use_autocast:
+                        with torch.autocast(device_type=device_type, enabled=False):
+                            curr_pose_output = token_to_pose_output_fn(
+                                self.norm_final(token_embedding).float(),
+                                prev_pose_output=(
+                                    all_pose_outputs[-1] if len(all_pose_outputs) > 0 else None
+                                ),
+                                layer_idx=layer_idx,
+                            )
+                    else:
+                        curr_pose_output = token_to_pose_output_fn(
+                            self.norm_final(token_embedding),
+                            prev_pose_output=(
+                                all_pose_outputs[-1] if len(all_pose_outputs) > 0 else None
+                            ),
+                            layer_idx=layer_idx,
+                        )
                     all_pose_outputs.append(curr_pose_output)
                     last_pose_output = curr_pose_output  # Save for reuse
 
@@ -284,9 +294,15 @@ class PromptableDecoder(nn.Module):
                     assert keypoint_token_update_fn is not None
                     pose_for_update = curr_pose_output if should_do_interm else last_pose_output
                     if pose_for_update is not None:
-                        token_embedding, token_augment, _, _ = keypoint_token_update_fn(
-                            token_embedding, token_augment, pose_for_update, layer_idx
-                        )
+                        if use_autocast:
+                            with torch.autocast(device_type=device_type, enabled=False):
+                                token_embedding, token_augment, _, _ = keypoint_token_update_fn(
+                                    token_embedding.float(), token_augment.float(), pose_for_update, layer_idx
+                                )
+                        else:
+                            token_embedding, token_augment, _, _ = keypoint_token_update_fn(
+                                token_embedding, token_augment, pose_for_update, layer_idx
+                            )
 
         finally:
             # Ensure autocast context is properly closed
