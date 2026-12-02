@@ -9,7 +9,11 @@ from .markers import (
     NOVACAP_OT_autorig_auto_markers,
     NOVACAP_OT_autorig_clear_markers,
     NOVACAP_OT_autorig_click_marker,
+    NOVACAP_OT_autorig_select_marker,
+    NOVACAP_OT_autorig_mirror_markers,
+    NOVACAP_OT_autorig_snap_marker_center,
 )
+from .marker_overlay import register_marker_overlay, unregister_marker_overlay
 from .rig_builder import NOVACAP_OT_autorig_generate
 from .skinner import (
     NOVACAP_OT_autorig_bind,
@@ -65,6 +69,9 @@ CLASSES = (
     NOVACAP_OT_autorig_auto_markers,
     NOVACAP_OT_autorig_clear_markers,
     NOVACAP_OT_autorig_click_marker,
+    NOVACAP_OT_autorig_select_marker,
+    NOVACAP_OT_autorig_mirror_markers,
+    NOVACAP_OT_autorig_snap_marker_center,
     NOVACAP_OT_autorig_generate,
     NOVACAP_OT_autorig_bind,
     NOVACAP_OT_autorig_link_retarget,
@@ -107,9 +114,11 @@ def register():
         except ValueError:
             pass
     bpy.types.Scene.novacap_autorig = bpy.props.PointerProperty(type=NovaCapAutoRigProperties)
+    register_marker_overlay()
 
 
 def unregister():
+    unregister_marker_overlay()
     if hasattr(bpy.types.Scene, "novacap_autorig"):
         del bpy.types.Scene.novacap_autorig
     for cls in reversed(CLASSES):

@@ -10,19 +10,29 @@ from .hair_physics import (
 )
 from .hair_rig import count_hair_marker_chains, get_assigned_hair_objects, get_selected_hair_objects
 from .hair_wizard import count_hair_guide_curves, has_hair_mobility_mask
-from .markers import count_markers, get_marker_pos
+from .markers import (
+    count_markers,
+    get_active_marker_key,
+    get_marker_hint,
+    get_marker_label,
+    get_marker_pos,
+)
 
 
-def _marker_btn(layout, key: str, label: str):
+def _marker_btn(layout, key: str, label: str, active_key: str = ""):
     placed = get_marker_pos(key) is not None
-    op = layout.operator(
-        "novacap.autorig_click_marker",
+    is_sel = (active_key == key)
+    sub = layout.row(align=True)
+    if is_sel:
+        sub.alert = True
+    op = sub.operator(
+        "novacap.autorig_select_marker",
         text=label,
-        icon="CHECKMARK" if placed else "PIVOT_CURSOR",
-        depress=placed,
+        icon="RADIOBUT_ON" if is_sel else ("CHECKMARK" if placed else "PIVOT_CURSOR"),
+        depress=(placed or is_sel),
     )
     op.marker_key = key
-    op.guided = False
+    op.reposition = False
 
 
 def _draw_hair_sim_controls(layout, props, show_secondary: bool = True):
@@ -151,12 +161,14 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
         row_opt1.prop(props, "bind_extra_meshes", text="Clothes / Brows")
         row_opt1.prop(props, "clean_old_armatures", text="Clean Old Rigs")
 
-        # --- STEP 2: SMART MARKERS (CURSOR CLICK LIKE AUTO-RIG PRO) ---
+        # --- STEP 2: SMART MARKERS + VISUAL BODY MAP LAYOUT ---
         box2 = layout.box()
         n_mkr = count_markers()
+        act_mkr = get_active_marker_key(context) or ""
         hdr2 = box2.row(align=True)
         hdr2.label(text=f"2. Smart Markers ({n_mkr})", icon="EMPTY_AXIS")
         if n_mkr > 0:
+            hdr2.operator("novacap.autorig_mirror_markers", text="", icon="MOD_MIRROR")
             hdr2.operator("novacap.autorig_clear_markers", text="", icon="TRASH")
 
         row_quick = box2.row(align=True)
@@ -169,39 +181,119 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
         row_sym.prop(props, "use_symmetry", text="X-Mirror")
         row_sym.prop(props, "snap_to_volume", text="Center in Limb")
 
-        # Body cursor placement grid
-        grid_b = box2.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        _marker_btn(grid_b, "neck", "Neck")
-        _marker_btn(grid_b, "chin", "Chin")
-        _marker_btn(grid_b, "shoulder_l", "Shoulders")
-        _marker_btn(grid_b, "elbow_l", "Elbows")
-        _marker_btn(grid_b, "wrist_l", "Wrists")
-        _marker_btn(grid_b, "spine_root", "Spine Root")
-        _marker_btn(grid_b, "hip_l", "Hips")
-        _marker_btn(grid_b, "knee_l", "Knees")
-        _marker_btn(grid_b, "ankle_l", "Ankles")
-        _marker_btn(grid_b, "toe_l", "Toes")
+        row_ov = box2.row(align=True)
+        row_ov.prop(props, "show_marker_overlay", text="3D Highlight")
+        row_ov.prop(props, "show_all_marker_names", text="All Names")
 
-        # Collapsible Face Markers
+        # Active Selected Marker Inspector Banner (shows clicked marker name, guide & quick actions!)
+        sel_box = box2.box()
+        if act_mkr:
+            r_sel = sel_box.row(align=True)
+            r_sel.label(text=f"Selected: {get_marker_label(act_mkr)}", icon="RADIOBUT_ON")
+            sel_box.label(text=get_marker_hint(act_mkr), icon="INFO")
+            r_fix = sel_box.row(align=True)
+            op_rep = r_fix.operator("novacap.autorig_select_marker", text="Re-Click", icon="PIVOT_CURSOR")
+            op_rep.marker_key = act_mkr
+            op_rep.reposition = True
+            r_fix.operator("novacap.autorig_snap_marker_center", text="Snap Inside", icon="SNAP_VOLUME")
+            r_fix.operator("novacap.autorig_mirror_markers", text="Mirror", icon="MOD_MIRROR")
+        else:
+            sel_box.label(text="Click any marker (3D or Map) to highlight & see name", icon="INFO")
+
+        # Interactive Visual Humanoid Body Marker Map (Front View: R on left, L on right!)
+        box2.prop(
+            props, "show_marker_layout",
+            text="Body Placement Map (Front View: R | L)",
+            icon="TRIA_DOWN" if props.show_marker_layout else "TRIA_RIGHT",
+            emboss=False,
+        )
+        if props.show_marker_layout:
+            mbox = box2.box()
+            col_map = mbox.column(align=True)
+
+            # Row 1: Crown
+            r1 = col_map.row(align=True)
+            r1.label(text="")
+            _marker_btn(r1, "head_top", "Head Top", act_mkr)
+            r1.label(text="")
+
+            # Row 2: Chin & Neck
+            r2 = col_map.row(align=True)
+            r2.label(text="")
+            _marker_btn(r2, "chin", "Chin", act_mkr)
+            _marker_btn(r2, "neck", "Neck", act_mkr)
+            r2.label(text="")
+
+            # Row 3: Shoulders (R - Center - L)
+            r3 = col_map.row(align=True)
+            _marker_btn(r3, "shoulder_r", "Shldr R", act_mkr)
+            r3.label(text="")
+            _marker_btn(r3, "shoulder_l", "Shldr L", act_mkr)
+
+            # Row 4: Elbows + Pelvis
+            r4 = col_map.row(align=True)
+            _marker_btn(r4, "elbow_r", "Elbow R", act_mkr)
+            _marker_btn(r4, "spine_root", "Pelvis", act_mkr)
+            _marker_btn(r4, "elbow_l", "Elbow L", act_mkr)
+
+            # Row 5: Wrists + Hips
+            r5 = col_map.row(align=True)
+            _marker_btn(r5, "wrist_r", "Wrist R", act_mkr)
+            _marker_btn(r5, "hip_r", "Hip R", act_mkr)
+            _marker_btn(r5, "hip_l", "Hip L", act_mkr)
+            _marker_btn(r5, "wrist_l", "Wrist L", act_mkr)
+
+            # Row 6: Knees
+            r6 = col_map.row(align=True)
+            r6.label(text="")
+            _marker_btn(r6, "knee_r", "Knee R", act_mkr)
+            _marker_btn(r6, "knee_l", "Knee L", act_mkr)
+            r6.label(text="")
+
+            # Row 7: Ankles
+            r7 = col_map.row(align=True)
+            r7.label(text="")
+            _marker_btn(r7, "ankle_r", "Ankle R", act_mkr)
+            _marker_btn(r7, "ankle_l", "Ankle L", act_mkr)
+            r7.label(text="")
+
+            # Row 8: Toes
+            r8 = col_map.row(align=True)
+            r8.label(text="")
+            _marker_btn(r8, "toe_r", "Toe R", act_mkr)
+            _marker_btn(r8, "toe_l", "Toe L", act_mkr)
+            r8.label(text="")
+
+        # Collapsible Face Markers (Anatomical Face Map)
         box2.prop(
             props, "show_face_markers",
+            text="Face Placement Map",
             icon="TRIA_DOWN" if props.show_face_markers else "TRIA_RIGHT",
             emboss=False,
         )
         if props.show_face_markers:
-            grid_f = box2.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-            _marker_btn(grid_f, "eye_l", "Eyes")
-            _marker_btn(grid_f, "brow_l", "Brows")
-            _marker_btn(grid_f, "nose_tip", "Nose Tip")
-            _marker_btn(grid_f, "mouth_center", "Mouth Line")
-            _marker_btn(grid_f, "mouth_corner_l", "Mouth Corners")
-            _marker_btn(grid_f, "jaw_pivot", "Jaw Hinge")
-            _marker_btn(grid_f, "tongue_root", "Tongue Root")
-            _marker_btn(grid_f, "tongue_tip", "Tongue Tip")
+            fbox = box2.box()
+            fcol = fbox.column(align=True)
+            rf1 = fcol.row(align=True)
+            _marker_btn(rf1, "brow_r", "Brow R", act_mkr)
+            _marker_btn(rf1, "brow_l", "Brow L", act_mkr)
+            rf2 = fcol.row(align=True)
+            _marker_btn(rf2, "eye_r", "Eye R", act_mkr)
+            _marker_btn(rf2, "nose_tip", "Nose", act_mkr)
+            _marker_btn(rf2, "eye_l", "Eye L", act_mkr)
+            rf3 = fcol.row(align=True)
+            _marker_btn(rf3, "mouth_corner_r", "Corner R", act_mkr)
+            _marker_btn(rf3, "mouth_center", "Mouth", act_mkr)
+            _marker_btn(rf3, "mouth_corner_l", "Corner L", act_mkr)
+            rf4 = fcol.row(align=True)
+            _marker_btn(rf4, "jaw_pivot", "Jaw Hinge", act_mkr)
+            _marker_btn(rf4, "tongue_root", "Tongue In", act_mkr)
+            _marker_btn(rf4, "tongue_tip", "Tongue Tip", act_mkr)
 
         # Collapsible Finger Markers
         box2.prop(
             props, "show_finger_markers",
+            text="Finger Placement Map (L)",
             icon="TRIA_DOWN" if props.show_finger_markers else "TRIA_RIGHT",
             emboss=False,
         )
@@ -214,8 +306,8 @@ class VIEW3D_PT_novacap_autorig(bpy.types.Panel):
                 ("ring", "Ring"),
                 ("pinky", "Pinky"),
             ):
-                _marker_btn(grid_h, f"{fname}_base_l", f"{lbl} Base")
-                _marker_btn(grid_h, f"{fname}_tip_l", f"{lbl} Tip")
+                _marker_btn(grid_h, f"{fname}_base_l", f"{lbl} Base", act_mkr)
+                _marker_btn(grid_h, f"{fname}_tip_l", f"{lbl} Tip", act_mkr)
 
         # --- STEP 3: GENERATE RIG & AUTO-WEIGHT ---
         box3 = layout.box()

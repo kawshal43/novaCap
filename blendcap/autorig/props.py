@@ -201,6 +201,21 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
         default=False,
         description="Show facial landmark cursor placement buttons",
     )
+    show_marker_layout: bpy.props.BoolProperty(  # type: ignore
+        name="Body Marker Map",
+        default=True,
+        description="Show visual interactive humanoid marker layout diagram in Step 2",
+    )
+    show_marker_overlay: bpy.props.BoolProperty(  # type: ignore
+        name="3D Highlight & Guide Lines",
+        default=True,
+        description="Highlight clicked Smart Marker with glowing reticle, floating name label & skeleton guide lines in 3D Viewport",
+    )
+    show_all_marker_names: bpy.props.BoolProperty(  # type: ignore
+        name="Show All Names",
+        default=False,
+        description="Display floating name tags on all main body Smart Markers (otherwise shows name on the clicked/selected marker)",
+    )
 
     # --- Step 3: Rig & Skinning Options ---
     rig_name: bpy.props.StringProperty(  # type: ignore

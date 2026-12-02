@@ -55,6 +55,130 @@ MARKER_SPECS: Dict[str, Tuple[str, bool, bool, float, Tuple[float, float, float,
 
 GUIDED_SEQUENCE = ["neck", "chin", "shoulder_l", "wrist_l", "spine_root", "ankle_l"]
 
+# Concise 1-line anatomical placement hints shown in BOTH the 3D Viewport floating label AND the Body Map panel!
+MARKER_HINTS: Dict[str, str] = {
+    "head_top":       "Very top crown of the skull (centerline)",
+    "neck":           "Base of the neck, centered front-to-back",
+    "chin":           "Front tip of the chin directly below the lower lip",
+    "spine_root":     "Center of pelvis / hips just above crotch (midline)",
+    "shoulder_l":     "Center of upper shoulder / deltoid pivot",
+    "elbow_l":        "Center of elbow bend joint (slightly back +Y)",
+    "wrist_l":        "Narrowest wrist crease where hand begins",
+    "hip_l":          "Top of upper thigh / hip socket inside the leg",
+    "knee_l":         "Center of knee joint (slightly forward -Y)",
+    "ankle_l":        "Narrowest ankle joint above the heel",
+    "toe_l":          "Ball of the foot / base of toes near floor",
+    "eye_l":          "Exact center of the eyeball sphere",
+    "brow_l":         "Middle arch of the eyebrow on forehead surface",
+    "nose_tip":       "Front tip of the nose (centerline)",
+    "mouth_center":   "Center seam between upper and lower lips",
+    "mouth_corner_l": "Outer corner crease of the mouth",
+    "jaw_pivot":      "Jaw hinge (TMJ) inside head near ear level",
+    "tongue_root":    "Back base of tongue inside mouth",
+    "tongue_tip":     "Front tip of tongue behind teeth",
+    "thumb_base_l":   "Thumb base knuckle (CMC) on palm edge",
+    "thumb_tip_l":    "Tip of the thumb",
+    "index_base_l":   "Index finger main knuckle (MCP)",
+    "index_tip_l":    "Tip of the index finger",
+    "middle_base_l":  "Middle finger main knuckle (MCP)",
+    "middle_tip_l":   "Tip of the middle finger",
+    "ring_base_l":    "Ring finger main knuckle (MCP)",
+    "ring_tip_l":     "Tip of the ring finger",
+    "pinky_base_l":   "Pinky finger main knuckle (MCP)",
+    "pinky_tip_l":    "Tip of the pinky finger",
+}
+
+
+def get_base_marker_key(key: str) -> str:
+    """Normalize a right-side key (`knee_r`) back to its spec key (`knee_l`)."""
+    if key in MARKER_SPECS:
+        return key
+    if key.endswith("_r"):
+        cand = key[:-2] + "_l"
+        if cand in MARKER_SPECS:
+            return cand
+    return key
+
+
+def get_mirror_key(key: str) -> Optional[str]:
+    """Return mirror partner key (`knee_l` <-> `knee_r`), or None for centerline markers."""
+    if key.endswith("_l"):
+        return key[:-2] + "_r"
+    if key.endswith("_r"):
+        return key[:-2] + "_l"
+    return None
+
+
+def get_marker_label(key: str) -> str:
+    """Return clean human-readable label for any marker key (Left, Right, or Centerline)."""
+    if key in MARKER_SPECS:
+        return MARKER_SPECS[key][0]
+    if key.endswith("_r"):
+        base = key[:-2] + "_l"
+        if base in MARKER_SPECS:
+            return MARKER_SPECS[base][0].replace("(L)", "(R)")
+    return key.replace("_", " ").title()
+
+
+def get_marker_hint(key: str) -> str:
+    """Return short anatomical placement hint for any marker key."""
+    base = get_base_marker_key(key)
+    hint = MARKER_HINTS.get(base, "Position inside the joint center (press G to move)")
+    if key.endswith("_r"):
+        return hint.replace("Left", "Right").replace("left", "right")
+    return hint
+
+
+def get_marker_color(key: str) -> Tuple[float, float, float, float]:
+    base = get_base_marker_key(key)
+    spec = MARKER_SPECS.get(base)
+    return spec[4] if spec else (1.0, 0.85, 0.2, 1.0)
+
+
+def get_marker_obj(key: str, scene: Optional[bpy.types.Scene] = None) -> Optional[bpy.types.Object]:
+    """Return the NC_MKR_<key> Empty object if it exists in the scene."""
+    obj = bpy.data.objects.get(f"{MARKER_PREFIX}{key}")
+    if obj is None:
+        return None
+    if scene is not None and obj.name not in scene.objects:
+        return None
+    return obj
+
+
+def get_active_marker_key(context) -> Optional[str]:
+    """Return the marker_key of the currently active/selected Smart Marker in the 3D Viewport, or None."""
+    if context is None:
+        return None
+    act = getattr(context, "active_object", None)
+    if act is not None and act.get("novacap_marker_key"):
+        return str(act["novacap_marker_key"])
+    for o in getattr(context, "selected_objects", ()):
+        if o is not None and o.get("novacap_marker_key"):
+            return str(o["novacap_marker_key"])
+    return None
+
+
+def select_marker_by_key(context, key: str) -> Optional[bpy.types.Object]:
+    """Select and activate the Smart Marker object for `key` so it highlights immediately in the 3D Viewport."""
+    obj = get_marker_obj(key, context.scene)
+    if obj is None:
+        return None
+    safe_object_mode(context)
+    if not ensure_object_in_view_layer(context, obj):
+        return None
+    safe_deselect_all(context)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    # Redraw 3D viewports so highlight ring + floating name pill appear immediately
+    try:
+        for win in context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:
+        pass
+    return obj
+
 
 # ---------------------------------------------------------------------------
 # Safe ViewLayer / Selection / Mode Helpers (Prevents Blender RuntimeErrors!)
@@ -604,13 +728,21 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
             max(p.z for p in top_slice),
         ))
 
-    # Find narrowest X-width band in upper 78%..90% height => NECK!
-    best_neck_z = base_z + 0.835 * H
+    # Find narrowest X-width band in upper 68%..90% height (works for BOTH realistic 8-head AND stylized big-head characters!)
+    neck_z_lo = base_z + 0.68 * H
+    neck_z_hi = base_z + 0.90 * H
+    if eye_l is not None:
+        neck_z_hi = min(neck_z_hi, eye_l.z - 0.035 * H)
+    if neck_z_hi <= neck_z_lo + 0.03 * H:
+        neck_z_lo = base_z + 0.64 * H
+        neck_z_hi = base_z + 0.89 * H
+
+    best_neck_z = base_z + 0.82 * H
     best_neck_w = 1e9
     best_neck_y = head_top_p.y
-    for k in range(24):
-        zk = base_z + (0.79 + 0.11 * k / 23.0) * H
-        sl = _slice_pts(zk - 0.008 * H, zk + 0.008 * H, mid_x - 0.12 * H, mid_x + 0.12 * H)
+    for k in range(30):
+        zk = neck_z_lo + (neck_z_hi - neck_z_lo) * (k / 29.0)
+        sl = _slice_pts(zk - 0.008 * H, zk + 0.008 * H, mid_x - 0.14 * H, mid_x + 0.14 * H)
         if len(sl) >= 6:
             w = max(p.x for p in sl) - min(p.x for p in sl)
             if w < best_neck_w:
@@ -623,7 +755,7 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     chin_z_est = best_neck_z + 0.025 * H
     if lo_teeth_c is not None:
         chin_z_est = lo_teeth_c.z - 0.025 * H
-    chin_band = _slice_pts(best_neck_z - 0.005 * H, chin_z_est + 0.025 * H, mid_x - 0.025 * H, mid_x + 0.025 * H)
+    chin_band = _slice_pts(best_neck_z - 0.005 * H, chin_z_est + 0.028 * H, mid_x - 0.025 * H, mid_x + 0.025 * H)
     if chin_band:
         front_pt = min(chin_band, key=lambda p: p.y)
         chin_p = Vector((mid_x, front_pt.y, min(front_pt.z, chin_z_est + 0.008 * H)))
@@ -643,43 +775,106 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     crotch_hits = []
     for dy_frac in (-0.025, -0.012, 0.0, 0.012, 0.025):
         hit, _, _, _ = tree.ray_cast(
-            Vector((mid_x, torso_mid_y + dy_frac * H, base_z + 0.12 * H)),
+            Vector((mid_x, torso_mid_y + dy_frac * H, base_z + 0.10 * H)),
             Vector((0.0, 0.0, 1.0)),
             0.55 * H,
         )
-        if hit is not None and base_z + 0.38 * H <= hit.z <= base_z + 0.58 * H:
+        if hit is not None and base_z + 0.33 * H <= hit.z <= base_z + 0.58 * H:
             crotch_hits.append(hit.z)
     if crotch_hits:
         crotch_z = min(crotch_hits)
     else:
         # Fallback slice scan (tight centerline tolerance to ignore inner thighs)
-        crotch_z = base_z + 0.49 * H
-        for k in range(30):
-            zk = base_z + (0.42 + 0.16 * k / 29.0) * H
+        crotch_z = base_z + 0.47 * H
+        for k in range(34):
+            zk = base_z + (0.34 + 0.24 * k / 33.0) * H
             center_hits = _slice_pts(zk - 0.008 * H, zk + 0.008 * H, mid_x - 0.008 * H, mid_x + 0.008 * H)
             if len(center_hits) >= 10:
                 crotch_z = zk
                 break
-    pelvis_z = crotch_z + 0.045 * H
+    pelvis_z = crotch_z + 0.042 * H
     pelvis_sl = _slice_pts(pelvis_z - 0.02 * H, pelvis_z + 0.02 * H, mid_x - 0.12 * H, mid_x + 0.12 * H)
     pelvis_y = sum(p.y for p in pelvis_sl) / len(pelvis_sl) if pelvis_sl else neck_p.y
     spine_root_p = center_point_in_mesh_y(tree, Vector((mid_x, pelvis_y, pelvis_z)), span=0.35 * H)
 
-    # Hip (L), Knee (L), Ankle (L), Toe (L) from +X leg geometry!
-    leg_pts = [p for p in pts if p.x > mid_x + 0.004 * H and p.z <= crotch_z + 0.04 * H]
-    hip_x = mid_x + 0.052 * H
-    upper_thigh = [p for p in leg_pts if crotch_z - 0.06 * H <= p.z <= crotch_z + 0.01 * H]
+    # --- Contiguous Bottom-Up Left Leg Isolation (100% Immune to Hanging A-Pose Hands & Forearms!) ---
+    # Hands/arms NEVER sit at the ankle, so we start at the foot/ankle and walk UPWARD slice-by-slice,
+    # splitting off any separate outer X cluster (hanging forearm/hand) across empty air gaps!
+    def _keep_inner_leg_cluster(slice_pts: List[Vector], prev_cx: float, max_gap: float) -> List[Vector]:
+        if len(slice_pts) < 4:
+            return slice_pts
+        xs_sorted = sorted(slice_pts, key=lambda p: p.x)
+        clusters: List[List[Vector]] = [[xs_sorted[0]]]
+        for p in xs_sorted[1:]:
+            if p.x - clusters[-1][-1].x > max_gap:
+                clusters.append([p])
+            else:
+                clusters[-1].append(p)
+        if len(clusters) == 1:
+            return clusters[0]
+        # Pick the cluster whose X-center is closest to the continuous leg track (never jumps to outer hand!)
+        return min(
+            clusters,
+            key=lambda cl: abs(0.5 * (cl[0].x + cl[-1].x) - prev_cx),
+        )
+
+    foot_seed = [
+        p for p in pts
+        if mid_x + 0.002 * H < p.x <= mid_x + 0.18 * H
+        and p.z <= base_z + 0.14 * H
+    ]
+    if foot_seed:
+        leg_x_lo = min(p.x for p in foot_seed)
+        leg_x_hi = max(p.x for p in foot_seed)
+        leg_cx = 0.5 * (leg_x_lo + leg_x_hi)
+    else:
+        leg_x_lo = mid_x + 0.015 * H
+        leg_x_hi = mid_x + 0.10 * H
+        leg_cx = mid_x + 0.055 * H
+
+    leg_pts: List[Vector] = list(foot_seed)
+    n_leg_steps = 22
+    z_leg_bot = base_z + 0.14 * H
+    z_leg_top = crotch_z + 0.035 * H
+    dz_leg = max(0.008 * H, (z_leg_top - z_leg_bot) / n_leg_steps)
+    cur_x_lo, cur_x_hi, cur_cx = leg_x_lo, leg_x_hi, leg_cx
+    leg_max_x_seen = leg_x_hi
+
+    for si in range(n_leg_steps):
+        za = z_leg_bot + si * dz_leg
+        zb = za + dz_leg
+        # Corridor tightly tracks the continuous leg upward (capped well inside hanging A-pose arms!)
+        band = [
+            p for p in pts
+            if za <= p.z <= zb
+            and max(mid_x + 0.002 * H, cur_x_lo - 0.035 * H) <= p.x <= min(mid_x + 0.165 * H, cur_x_hi + 0.045 * H)
+        ]
+        if band:
+            band = _keep_inner_leg_cluster(band, cur_cx, max_gap=0.022 * H)
+            leg_pts.extend(band)
+            cur_x_lo = min(p.x for p in band)
+            cur_x_hi = max(p.x for p in band)
+            cur_cx = 0.5 * (cur_x_lo + cur_x_hi)
+            if cur_x_hi > leg_max_x_seen:
+                leg_max_x_seen = cur_x_hi
+
+    # Hip (L): centered inside upper thigh just below crotch (NEVER pulled outward by forearms!)
+    hip_x = min(mid_x + 0.11 * H, max(mid_x + 0.028 * H, leg_cx))
+    upper_thigh = [p for p in leg_pts if crotch_z - 0.06 * H <= p.z <= crotch_z + 0.015 * H]
     if upper_thigh:
         hip_x = 0.5 * (min(p.x for p in upper_thigh) + max(p.x for p in upper_thigh))
-    hip_l_p = center_point_in_mesh_y(tree, Vector((hip_x, spine_root_p.y, crotch_z + 0.022 * H)), span=0.25 * H)
+        hip_y_seed = 0.5 * (min(p.y for p in upper_thigh) + max(p.y for p in upper_thigh))
+    else:
+        hip_y_seed = spine_root_p.y
+    hip_l_p = center_point_in_mesh_y(tree, Vector((hip_x, hip_y_seed, crotch_z + 0.020 * H)), span=0.25 * H)
 
-    # Ankle: narrowest band of +X leg between 3.5% and 7.5% height
+    # Ankle: narrowest band of isolated +X leg between 3.5% and 8.5% height
     ankle_z = base_z + 0.046 * H
     best_ank_w = 1e9
     ankle_x = hip_x
     ankle_y = spine_root_p.y
     for k in range(14):
-        zk = base_z + (0.035 + 0.045 * k / 13.0) * H
+        zk = base_z + (0.035 + 0.050 * k / 13.0) * H
         sl = [p for p in leg_pts if zk - 0.007 * H <= p.z <= zk + 0.007 * H]
         if len(sl) >= 6:
             w = max(p.x for p in sl) - min(p.x for p in sl)
@@ -690,15 +885,16 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
                 ankle_y = 0.5 * (min(p.y for p in sl) + max(p.y for p in sl))
     ankle_l_p = Vector((ankle_x, ankle_y, ankle_z))
 
-    # Knee: midpoint between hip and ankle + slight upward anatomical patella offset & -Y forward bend
-    knee_z = 0.50 * (hip_l_p.z + ankle_l_p.z) + 0.028 * H
-    knee_sl = [p for p in leg_pts if knee_z - 0.02 * H <= p.z <= knee_z + 0.02 * H]
+    # Knee: midpoint between hip and ankle + slight upward patella offset, strictly inside isolated leg!
+    knee_z = 0.50 * (hip_l_p.z + ankle_l_p.z) + 0.022 * H
+    knee_sl = [p for p in leg_pts if knee_z - 0.022 * H <= p.z <= knee_z + 0.022 * H]
     if knee_sl:
         kx = 0.5 * (min(p.x for p in knee_sl) + max(p.x for p in knee_sl))
         ky = 0.5 * (min(p.y for p in knee_sl) + max(p.y for p in knee_sl)) - 0.005 * H
     else:
         kx, ky = 0.5 * (hip_l_p.x + ankle_l_p.x), ankle_l_p.y - 0.005 * H
-    knee_l_p = Vector((kx, ky, knee_z))
+    knee_l_p = center_point_in_mesh_y(tree, Vector((kx, ky, knee_z)), span=0.18 * H)
+    knee_l_p.y -= 0.004 * H
 
     # Toe: forward-most (-Y) foot points near floor
     foot_sl = [p for p in leg_pts if p.z <= ankle_z + 0.01 * H]
@@ -714,32 +910,48 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
         toe_l_p = Vector((ankle_l_p.x, ankle_l_p.y - 0.08 * H, base_z + 0.012 * H))
 
     # --- 3. Arms: Shoulder (L), Elbow (L), Wrist (L) & 5 Fingers (L) ---
-    # Works accurately for T-pose, A-pose, AND Arms-Down characters with zero torso/thigh leakage!
+    # Works accurately for T-pose, A-pose, Arms-Down AND stylized big-head characters with zero torso/thigh leakage!
     max_arm_x = b_max.x
     arm_span_x = max_arm_x - mid_x
+    torso_h = max(0.14 * H, neck_p.z - crotch_z)
 
-    # Measure ribcage half-width cleanly below the armpits (60%..70% height, near torso core)
-    chest_sl = _slice_pts(base_z + 0.60 * H, base_z + 0.70 * H, mid_x, mid_x + 0.16 * H)
-    torso_half_w = max((p.x - mid_x for p in chest_sl), default=0.090 * H)
-    shoulder_x = mid_x + min(max(torso_half_w * 0.96, 0.085 * H), 0.130 * H)
+    # Measure ribcage half-width cleanly in the true torso band (relative to crotch->neck, not fixed % of H!)
+    chest_sl = _slice_pts(
+        crotch_z + 0.45 * torso_h,
+        crotch_z + 0.72 * torso_h,
+        mid_x,
+        mid_x + 0.16 * H,
+    )
+    torso_half_w = max((p.x - mid_x for p in chest_sl), default=0.085 * H)
+    shoulder_x = mid_x + min(max(torso_half_w * 0.96, 0.065 * H), 0.130 * H)
 
     # Shoulder joint sits inside upper deltoid near shoulder_x (strictly upper-chest Z band!)
-    sh_band = _slice_pts(neck_p.z - 0.11 * H, neck_p.z + 0.02 * H, shoulder_x - 0.018 * H, shoulder_x + 0.022 * H)
+    sh_band = _slice_pts(neck_p.z - 0.30 * torso_h, neck_p.z + 0.04 * torso_h, shoulder_x - 0.020 * H, shoulder_x + 0.022 * H)
     if sh_band:
-        sh_z = max(p.z for p in sh_band) - 0.028 * H
+        sh_z = max(p.z for p in sh_band) - 0.026 * H
         sh_y = sum(p.y for p in sh_band) / len(sh_band)
     else:
-        sh_z = neck_p.z - 0.045 * H
+        sh_z = neck_p.z - 0.14 * torso_h
         sh_y = neck_p.y
-    shoulder_l_p = Vector((shoulder_x, sh_y, sh_z))
+    shoulder_l_p = center_point_in_mesh_y(tree, Vector((shoulder_x, sh_y, sh_z)), span=0.22 * H)
 
-    # Find actual fingertip (for T/A-pose: max +X point in upper body -> NEVER touches thigh!)
-    if arm_span_x > 0.24 * H:
-        outer_pts = [p for p in pts if p.x >= mid_x + 0.20 * H and p.z >= base_z + 0.30 * H and p.z <= top_z]
+    # Find actual fingertip (for T/A-pose: max +X point outside leg width -> NEVER touches thigh!)
+    if arm_span_x > 0.22 * H:
+        outer_pts = [
+            p for p in pts
+            if p.x >= max(mid_x + 0.18 * H, leg_max_x_seen + 0.02 * H)
+            and p.z >= base_z + 0.22 * H
+            and p.z <= top_z
+        ]
         hand_tip_p = max(outer_pts, key=lambda p: p.x) if outer_pts else Vector((max_arm_x, sh_y, sh_z - 0.15 * H))
     else:
         # Arms hanging downward alongside body
-        outer_pts = [p for p in pts if p.x >= shoulder_x and p.z >= base_z + 0.32 * H and p.z <= sh_z]
+        outer_pts = [
+            p for p in pts
+            if p.x >= max(shoulder_x, leg_max_x_seen + 0.015 * H)
+            and p.z >= base_z + 0.25 * H
+            and p.z <= sh_z
+        ]
         hand_tip_p = min(outer_pts, key=lambda p: p.z) if outer_pts else Vector((shoulder_x + 0.03 * H, sh_y, crotch_z - 0.06 * H))
 
     arm_vec = hand_tip_p - shoulder_l_p
@@ -1242,28 +1454,38 @@ class NOVACAP_OT_autorig_click_marker(bpy.types.Operator):
             if hit_loc is not None:
                 props = context.scene.novacap_autorig
                 key = self._queue[self._step]
-                _, is_sym, center_vol, _, _ = MARKER_SPECS.get(key, (key, False, False, 0.012, (1, 1, 1, 1)))
+                base_key = get_base_marker_key(key)
+                _, is_sym, center_vol, _, _ = MARKER_SPECS.get(base_key, (key, False, False, 0.012, (1, 1, 1, 1)))
                 loc = hit_loc.copy()
-                if is_sym and key.endswith("_l") and loc.x < self._mid_x:
-                    # User clicked the right (-X) side — keep symmetry consistent by storing on +X if mirrored
+                # If user placed a Right (_r) marker, store cleanly on right side and mirror onto Left if symmetry on
+                if is_sym and key.endswith("_r"):
+                    if props.snap_to_volume and center_vol:
+                        loc = center_point_in_mesh_y(self._tree, loc, span=0.30 * self._H)
+                    set_marker(context.scene, key, loc, char_height=self._H, mirror=False, mid_x=self._mid_x)
                     if props.use_symmetry:
-                        loc.x = 2.0 * self._mid_x - loc.x
-                if props.snap_to_volume and center_vol:
-                    loc = center_point_in_mesh_y(self._tree, loc, span=0.30 * self._H)
-                if not is_sym and props.use_symmetry and key in ("neck", "chin", "spine_root", "head_top", "nose_tip", "mouth_center", "jaw_pivot", "tongue_root", "tongue_tip"):
-                    loc.x = self._mid_x
-
-                set_marker(
-                    context.scene,
-                    key,
-                    loc,
-                    char_height=self._H,
-                    mirror=bool(props.use_symmetry),
-                    mid_x=self._mid_x,
-                )
+                        mir_loc = Vector((2.0 * self._mid_x - loc.x, loc.y, loc.z))
+                        set_marker(context.scene, base_key, mir_loc, char_height=self._H, mirror=False, mid_x=self._mid_x)
+                    select_marker_by_key(context, key)
+                else:
+                    if is_sym and key.endswith("_l") and loc.x < self._mid_x:
+                        if props.use_symmetry:
+                            loc.x = 2.0 * self._mid_x - loc.x
+                    if props.snap_to_volume and center_vol:
+                        loc = center_point_in_mesh_y(self._tree, loc, span=0.30 * self._H)
+                    if not is_sym and props.use_symmetry and key in ("neck", "chin", "spine_root", "head_top", "nose_tip", "mouth_center", "jaw_pivot", "tongue_root", "tongue_tip"):
+                        loc.x = self._mid_x
+                    set_marker(
+                        context.scene,
+                        key,
+                        loc,
+                        char_height=self._H,
+                        mirror=bool(props.use_symmetry),
+                        mid_x=self._mid_x,
+                    )
+                    select_marker_by_key(context, key)
                 self._step += 1
                 if self._step >= len(self._queue):
-                    props.status_message = f"Placed marker(s). Ready to Generate Nova Cap Rig."
+                    props.status_message = f"Placed {get_marker_label(key)}. Drag (G) to fine-tune or click Generate Rig."
                     return self._finish(context, cancelled=False)
                 self._update_header(context)
             return {"RUNNING_MODAL"}
@@ -1272,3 +1494,112 @@ class NOVACAP_OT_autorig_click_marker(bpy.types.Operator):
         if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM"}:
             return {"PASS_THROUGH"}
         return {"RUNNING_MODAL"}
+
+
+class NOVACAP_OT_autorig_select_marker(bpy.types.Operator):
+    """Click a joint on the Visual Body Map Layout to highlight & select it (or place if missing)."""
+
+    bl_idname = "novacap.autorig_select_marker"
+    bl_label = "Select / Highlight Smart Marker"
+    bl_description = "Highlight & select this Smart Marker in the 3D Viewport (shows its name & placement guide; places it if not created yet)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    marker_key: bpy.props.StringProperty(default="neck")  # type: ignore
+    reposition: bpy.props.BoolProperty(default=False)  # type: ignore
+
+    def execute(self, context):
+        key = self.marker_key
+        obj = get_marker_obj(key, context.scene)
+        if obj is not None and not self.reposition:
+            select_marker_by_key(context, key)
+            label = get_marker_label(key)
+            hint = get_marker_hint(key)
+            context.scene.novacap_autorig.status_message = f"Selected '{label}': {hint} (press G to move)"
+            self.report({"INFO"}, f"{label}: {hint}")
+            return {"FINISHED"}
+
+        # Not placed yet (or explicit Reposition requested) -> start interactive click-placement if in 3D Viewport!
+        if context.area is not None and context.area.type == "VIEW_3D":
+            bpy.ops.novacap.autorig_click_marker("INVOKE_DEFAULT", marker_key=key, guided=False)
+            return {"FINISHED"}
+        self.report({"WARNING"}, f"Marker '{get_marker_label(key)}' not placed yet. Click Auto-Place Markers first.")
+        return {"CANCELLED"}
+
+
+class NOVACAP_OT_autorig_mirror_markers(bpy.types.Operator):
+    """Mirror all Left (+X) Smart Markers symmetrically across to Right (-X), or active marker to its partner."""
+
+    bl_idname = "novacap.autorig_mirror_markers"
+    bl_label = "Sync Mirror (L -> R)"
+    bl_description = "Mirror all Left (+X) Smart Markers across the character centerline to Right (-X) (or active Right marker to Left)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.novacap_autorig
+        mid_x = 0.0
+        H = 1.65
+        if props.body_mesh and props.body_mesh.type == "MESH":
+            b_min, b_max = get_world_bbox(props.body_mesh)
+            mid_x = 0.5 * (b_min.x + b_max.x)
+            H = max(0.2, b_max.z - b_min.z)
+
+        # If a Right (_r) marker is actively selected, mirror that specific R -> L; otherwise mirror ALL L -> R!
+        act_key = get_active_marker_key(context)
+        mirrored = 0
+        if act_key and act_key.endswith("_r"):
+            pos = get_marker_pos(act_key)
+            if pos is not None:
+                partner = act_key[:-2] + "_l"
+                set_marker(context.scene, partner, Vector((2.0 * mid_x - pos.x, pos.y, pos.z)), char_height=H, mirror=False, mid_x=mid_x)
+                mirrored = 1
+        else:
+            for k, (_, is_sym, _, _, _) in MARKER_SPECS.items():
+                if not is_sym or not k.endswith("_l"):
+                    continue
+                pos = get_marker_pos(k)
+                if pos is not None:
+                    partner = k[:-2] + "_r"
+                    set_marker(context.scene, partner, Vector((2.0 * mid_x - pos.x, pos.y, pos.z)), char_height=H, mirror=False, mid_x=mid_x)
+                    mirrored += 1
+
+        msg = f"Synced {mirrored} symmetric Smart Marker pair(s) across X={mid_x:.3f}."
+        props.status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class NOVACAP_OT_autorig_snap_marker_center(bpy.types.Operator):
+    """Snap the currently selected Smart Marker cleanly into the center of the body/limb mesh depth."""
+
+    bl_idname = "novacap.autorig_snap_marker_center"
+    bl_label = "Snap Inside Limb"
+    bl_description = "Center the selected Smart Marker inside the character's mesh thickness (front-to-back Y)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.novacap_autorig
+        key = get_active_marker_key(context)
+        if not key:
+            self.report({"WARNING"}, "Select a Smart Marker first.")
+            return {"CANCELLED"}
+        obj = get_marker_obj(key, context.scene)
+        if obj is None or props.body_mesh is None or props.body_mesh.type != "MESH":
+            self.report({"WARNING"}, "Assign a Body Mesh and select a Smart Marker first.")
+            return {"CANCELLED"}
+        tree = build_world_bvhtree(props.body_mesh)
+        b_min, b_max = get_world_bbox(props.body_mesh)
+        H = max(0.2, b_max.z - b_min.z)
+        mid_x = 0.5 * (b_min.x + b_max.x)
+        snapped = center_point_in_mesh_y(tree, obj.matrix_world.translation.copy(), span=0.35 * H)
+        obj.location = snapped
+        # Also mirror partner if X-Mirror Symmetry is ON
+        if props.use_symmetry:
+            mk = get_mirror_key(key)
+            if mk:
+                mobj = get_marker_obj(mk, context.scene)
+                if mobj is not None:
+                    mobj.location = Vector((2.0 * mid_x - snapped.x, snapped.y, snapped.z))
+        msg = f"Snapped '{get_marker_label(key)}' cleanly inside limb volume."
+        props.status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}

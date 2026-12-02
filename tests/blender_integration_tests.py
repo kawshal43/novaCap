@@ -55,6 +55,9 @@ def run_all():
     for op_path in (
         "novacap.autorig_detect",
         "novacap.autorig_auto_markers",
+        "novacap.autorig_select_marker",
+        "novacap.autorig_mirror_markers",
+        "novacap.autorig_snap_marker_center",
         "novacap.autorig_generate",
         "novacap.autorig_bind",
         "novacap.autorig_auto_mark_hair",
@@ -141,6 +144,29 @@ def run_all():
     zero_markers = [o.name for o in marker_objs if markers.get_marker_pos(o["novacap_marker_key"]).length < 0.01]
     check(len(marker_objs) >= 45, f"Placed {len(marker_objs)} Smart Markers")
     check(len(zero_markers) == 0, f"Zero Smart Markers stuck at origin (got {zero_markers})")
+
+    # Verify leg markers sit strictly inside leg X corridor (NEVER dragged outward by A-pose hands!)
+    b_min_c, b_max_c = markers.get_world_bbox(props.body_mesh)
+    H_c = max(0.2, b_max_c.z - b_min_c.z)
+    mid_xc = 0.5 * (b_min_c.x + b_max_c.x)
+    for lk in ("hip_l", "knee_l", "ankle_l"):
+        lp = markers.get_marker_pos(lk)
+        check(
+            lp is not None and 0.02 * H_c <= (lp.x - mid_xc) <= 0.14 * H_c,
+            f"Leg marker '{lk}' stays strictly inside leg corridor (dx={(lp.x - mid_xc)/H_c:.3f}*H)",
+        )
+
+    # Verify Body Map click-to-select/highlight, Snap Inside Limb, and Mirror Sync operators
+    check(bpy.ops.novacap.autorig_select_marker(marker_key="knee_l", reposition=False) == {"FINISHED"},
+          "novacap.autorig_select_marker(knee_l) selected & highlighted marker")
+    check(markers.get_active_marker_key(bpy.context) == "knee_l",
+          f"Active marker detected as 'knee_l' ({markers.get_active_marker_key(bpy.context)})")
+    check(bpy.ops.novacap.autorig_snap_marker_center() == {"FINISHED"},
+          "novacap.autorig_snap_marker_center() snapped selected marker inside limb")
+    check(bpy.ops.novacap.autorig_mirror_markers() == {"FINISHED"},
+          "novacap.autorig_mirror_markers() synced L->R symmetry")
+    from blendcap.autorig import marker_overlay as _mo
+    check(hasattr(_mo, "_draw_smart_markers_callback"), "3D Viewport marker_overlay module ready")
 
     ok, msg, arm_obj = rig_builder.build_novacap_rig(bpy.context)
     check(ok and arm_obj is not None, f"Build NovaCap Rig: {msg}")
