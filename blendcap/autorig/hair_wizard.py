@@ -515,21 +515,25 @@ def _trace_card_centerline(
     mob_w: np.ndarray,
     skull_c: Vector,
     segments: int,
+    skull_r: Optional[Vector] = None,
 ) -> Optional[Tuple[List[Vector], float]]:
     """Trace an exact (segments+1) root->tip centerline through a hair card island's world vertices."""
     if len(pts_w) < 4:
         return None
-    sc_np = np.array([skull_c.x, skull_c.y, skull_c.z], dtype=np.float32)
-    d_skull = np.linalg.norm(pts_w - sc_np[None, :], axis=1)
+    rz = float(skull_r.z) if skull_r is not None else 0.10
+    # Anchor distance to upper crown/scalp (not lower neck!) so hanging ponytail cards always root at the top tie!
+    crown_np = np.array([skull_c.x, skull_c.y, skull_c.z + 0.35 * rz], dtype=np.float32)
+    d_crown = np.linalg.norm(pts_w - crown_np[None, :], axis=1)
+    z_min = float(pts_w[:, 2].min())
 
-    # Root = vertices with lowest mobility (and closest to skull as tie-breaker)
-    root_score = mob_w * 2.0 + d_skull
+    # Root = lowest mobility + closest to upper crown + higher Z tie-breaker (for uniform-mobility loose cards)
+    root_score = mob_w * 2.2 + d_crown - 0.55 * (pts_w[:, 2] - z_min)
     k_root = max(1, min(6, int(math.ceil(0.15 * len(pts_w)))))
     root_idx = np.argsort(root_score)[:k_root]
     root_np = np.median(pts_w[root_idx], axis=0)
     root_pt = Vector((float(root_np[0]), float(root_np[1]), float(root_np[2])))
 
-    # Tip = farthest vertices from root (biased slightly toward high mobility)
+    # Tip = farthest vertices from root (biased toward lower/outer hanging end)
     d_root = np.linalg.norm(pts_w - root_np[None, :], axis=1)
     p96 = float(np.percentile(d_root, 96))
     if p96 < 0.022:
@@ -537,6 +541,12 @@ def _trace_card_centerline(
     far_mask = d_root >= p96 * 0.88
     tip_np = np.median(pts_w[far_mask], axis=0)
     tip_pt = Vector((float(tip_np[0]), float(tip_np[1]), float(tip_np[2])))
+
+    # Sanity guard: if tip ended up significantly higher AND closer to upper crown than root, swap cleanly!
+    crown_v = Vector((float(crown_np[0]), float(crown_np[1]), float(crown_np[2])))
+    if tip_pt.z > root_pt.z + 0.02 and (tip_pt - crown_v).length < (root_pt - crown_v).length + 0.015:
+        root_pt, tip_pt = tip_pt, root_pt
+        root_np = np.array([root_pt.x, root_pt.y, root_pt.z], dtype=np.float32)
 
     chord = tip_pt - root_pt
     chord_len = chord.length
@@ -553,14 +563,14 @@ def _trace_card_centerline(
     poly: List[Vector] = [root_pt]
     for i in range(1, segments):
         t = i / float(segments)
-        t0 = chord_len * max(0.0, t - 0.60 / segments)
-        t1 = chord_len * min(1.0, t + 0.60 / segments)
+        t0 = chord_len * max(0.0, t - 0.55 / segments)
+        t1 = chord_len * min(1.0, t + 0.55 / segments)
         sl = pts_w[(proj >= t0) & (proj <= t1)]
         lin = root_pt.lerp(tip_pt, t)
         if len(sl) >= 2:
             med = np.median(sl, axis=0)
             p = Vector((float(med[0]), float(med[1]), float(med[2])))
-            poly.append(p.lerp(lin, 0.18))
+            poly.append(p.lerp(lin, 0.22))
         else:
             poly.append(lin)
     poly.append(tip_pt)
@@ -574,6 +584,51 @@ def _trace_card_centerline(
         poly = sm
 
     return poly, perp_r
+
+
+def _sanitize_guide_polyline(pts: List[Vector]) -> List[Vector]:
+    """Ensure a guide curve progresses smoothly root->tip with zero V-loops or hairpin kinks."""
+    if len(pts) < 3:
+        return pts
+    out = [p.copy() for p in pts]
+    root_p = out[0]
+    tip_p = out[-1]
+    chord = tip_p - root_p
+    chord_len = chord.length
+    if chord_len < 1e-4:
+        return out
+    chord_u = chord / chord_len
+
+    # 1. Enforce monotonic forward progress along the root->tip chord (prevents V-loops!)
+    n_seg = len(out) - 1
+    prev_proj = 0.0
+    for i in range(1, n_seg):
+        rel = out[i] - root_p
+        pr = rel.dot(chord_u)
+        min_pr = prev_proj + (chord_len * 0.25 / n_seg)
+        max_pr = chord_len - (chord_len * 0.25 * (n_seg - i) / n_seg)
+        if pr < min_pr:
+            out[i] = out[i] + chord_u * (min_pr - pr)
+            pr = min_pr
+        elif pr > max_pr:
+            out[i] = out[i] - chord_u * (pr - max_pr)
+            pr = max_pr
+        prev_proj = pr
+
+    # 2. Smooth any sharp interior kink (> ~65 deg bend) cleanly without moving root or tip
+    for _ in range(4):
+        changed = False
+        for i in range(1, len(out) - 1):
+            v0 = out[i] - out[i - 1]
+            v1 = out[i + 1] - out[i]
+            if v0.length > 1e-5 and v1.length > 1e-5:
+                if v0.normalized().dot(v1.normalized()) < 0.42:
+                    mid = 0.5 * (out[i - 1] + out[i + 1])
+                    out[i] = out[i].lerp(mid, 0.55)
+                    changed = True
+        if not changed:
+            break
+    return out
 
 
 def _create_hair_guide_curve_object(
@@ -714,7 +769,7 @@ def detect_hair_cards_and_build_guide_curves(
                 if float(m_i.max()) < threshold:
                     continue
                 pts_i = wco[v_idxs]
-                traced = _trace_card_centerline(pts_i, m_i, skull_c, segments)
+                traced = _trace_card_centerline(pts_i, m_i, skull_c, segments, skull_r=skull_r)
                 if traced is None:
                     continue
                 poly, perp_r = traced
@@ -750,7 +805,7 @@ def detect_hair_cards_and_build_guide_curves(
                 mask = labels == ci
                 if int(np.sum(mask)) < 6:
                     continue
-                traced = _trace_card_centerline(pts_a[mask], mob_a[mask], skull_c, segments)
+                traced = _trace_card_centerline(pts_a[mask], mob_a[mask], skull_c, segments, skull_r=skull_r)
                 if traced is None:
                     continue
                 poly, perp_r = traced
@@ -866,17 +921,28 @@ def detect_hair_cards_and_build_guide_curves(
 
         for gi, grp in enumerate(cluster_groups, start=1):
             w_tot = max(1e-6, sum(c["area"] for c in grp))
-            # Area-weighted average polyline across member cards in this clump
+            # Align every card's root->tip direction with the dominant card in this clump (zero flipped averages!)
+            ref_card = max(grp, key=lambda c: c["area"])
+            ref_vec = ref_card["poly"][-1] - ref_card["poly"][0]
+            ref_dir = ref_vec.normalized() if ref_vec.length > 1e-5 else Vector((0.0, 0.0, -1.0))
+
             n_raw = len(grp[0]["poly"])
             avg_pts: List[Vector] = []
             for pi in range(n_raw):
                 acc = Vector((0.0, 0.0, 0.0))
                 for c in grp:
-                    acc += c["poly"][pi] * c["area"]
+                    cp = c["poly"]
+                    if (cp[-1] - cp[0]).dot(ref_dir) < 0.0:
+                        acc += cp[n_raw - 1 - pi] * c["area"]
+                    else:
+                        acc += cp[pi] * c["area"]
                 avg_pts.append(acc / w_tot)
-            # Push chord-averaged curve cleanly outside skull/face before resampling so 0 bones start inside head!
+
+            # Enforce smooth monotonic root->tip progression (zero V-loops!) & push outside skull/face
+            avg_pts = _sanitize_guide_polyline(avg_pts)
             avg_pts = _project_polyline_outside_head(avg_pts, min_gap=0.004)
             pts_final = _resample_polyline(avg_pts, eff_segs + 1)
+            pts_final = _sanitize_guide_polyline(pts_final)
             pts_final = _project_polyline_outside_head(pts_final, min_gap=0.004)
 
             # Estimate clump physical radius from member card spread + card thickness
@@ -1009,19 +1075,22 @@ def apply_hair_safety_shield(
         sw = hair_obj.modifiers.new(name="NovaCap_HairShield", type="SHRINKWRAP")
     sw.target = body_obj
     sw.wrap_method = "NEAREST_SURFACEPOINT"
-    sw.wrap_mode = "OUTSIDE_SURFACE"
+    # CRITICAL: "OUTSIDE" leaves all hair outside the skin 100% untouched and ONLY pushes penetrating verts out!
+    # ("OUTSIDE_SURFACE" would vacuum-snap the entire ponytail & bangs flat onto the head/neck!)
+    sw.wrap_mode = "OUTSIDE"
     sw.offset = float(getattr(props, "hair_shield_offset", 0.002))
     # Restrict safety shield to painted movable hair so Blue scalp roots never budge!
     if hair_obj.vertex_groups.get(HAIR_MOBILITY_VG) is not None:
         sw.vertex_group = HAIR_MOBILITY_VG
 
-    # Gentle corrective smooth right after shield keeps grazing hair cards crease-free
+    # Gentle corrective smooth right after shield keeps grazing hair cards crease-free (0 rest distortion via ORCO!)
     sm = hair_obj.modifiers.get("NovaCap_HairSmooth")
     if sm is None:
         sm = hair_obj.modifiers.new(name="NovaCap_HairSmooth", type="CORRECTIVE_SMOOTH")
         sm.factor = 0.35
         sm.iterations = 4
         sm.smooth_type = "LENGTH_WEIGHTED"
+        sm.rest_source = "ORCO"
         sm.use_only_smooth = False
     return True
 

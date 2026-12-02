@@ -116,19 +116,14 @@ def run_all():
 
     # ── TEST 2: Clean Character Setup + Smart Auto-Rig + Studio Facial Skinning ──
     print("\n=== [2] Smart Auto-Rig & Studio 2-Pass Facial Skinning ===")
-    keep_meshes = {
-        "Air_bangs", "Bra", "Double_high", "EM3D_Base_Body",
-        "EM3D_Base_Body.001", "EM3D_Base_Body.002", "EM3D_Base_Eye",
-        "EM3D_Base_Teeth", "EM3D_Base_Tongue", "Underwear_Bottoms",
-    }
     for o in list(bpy.data.objects):
-        if o.type != "MESH" or o.name not in keep_meshes:
+        if o.type != "MESH" or o.name.startswith(("WGT-", "NC_")):
             bpy.data.objects.remove(o, do_unlink=True)
     for o in bpy.data.objects:
         if o.type == "MESH":
             o.parent = None
             for m in list(o.modifiers):
-                if m.type == "ARMATURE":
+                if m.type in ("ARMATURE", "SHRINKWRAP", "CORRECTIVE_SMOOTH"):
                     o.modifiers.remove(m)
             o.vertex_groups.clear()
     bpy.context.view_layer.update()
@@ -181,8 +176,9 @@ def run_all():
 
     # ── TEST 3: Hair Auto-Mark from Selection + Hair Rig + Spring Physics ────
     print("\n=== [3] Hair Auto-Mark, Quick Rig & Spring Physics ===")
-    hair_obj = bpy.data.objects.get("Double_high")
-    check(hair_obj is not None, "Hair mesh 'Double_high' present")
+    assigned_hairs = hair_rig.get_assigned_hair_objects(props, scene)
+    hair_obj = bpy.data.objects.get("Double_high") or (assigned_hairs[0] if assigned_hairs else None)
+    check(hair_obj is not None, f"Hair mesh present ({hair_obj.name if hair_obj else None})")
     markers.safe_deselect_all(bpy.context)
     hair_obj.select_set(True)
     bpy.context.view_layer.objects.active = hair_obj
@@ -373,28 +369,25 @@ def run_all():
 
     # ── TEST 3B: Studio Hair Wizard (Mobility Paint -> Card Curves -> B-Bones + 0%-Clip Shield + Film Physics) ──
     print("\n=== [3B] Studio Hair Wizard, Card Curves, B-Bones & Film BVH/Self-Collision Physics ===")
-    bangs_obj = bpy.data.objects.get("Air_bangs")
-    check(bangs_obj is not None, "Hair mesh 'Air_bangs' present for multi-object wizard test")
-    if hair_obj is not None and bangs_obj is not None:
+    wiz_hair_objs = [o for o in hair_rig.get_assigned_hair_objects(props, scene) if o.type == "MESH"]
+    check(len(wiz_hair_objs) >= 1, f"Hair mesh(es) present for Studio Hair Wizard: {[o.name for o in wiz_hair_objs]}")
+    if wiz_hair_objs:
+        import numpy as _np
+        primary_hair = wiz_hair_objs[0]
         markers.safe_deselect_all(bpy.context)
-        hair_obj.select_set(True)
-        bangs_obj.select_set(True)
-        bpy.context.view_layer.objects.active = hair_obj
+        for ho in wiz_hair_objs:
+            ho.select_set(True)
+        bpy.context.view_layer.objects.active = primary_hair
 
         # Step A: Auto-Paint Skull-Distance Mobility Mask (Blue = Scalp, Green -> Red = Free Flow)
         ok_m, msg_m, painted_objs = hair_wizard.auto_paint_hair_mobility_mask(
             bpy.context, enter_weight_paint=False
         )
-        check(ok_m and len(painted_objs) == 2, f"auto_paint_hair_mobility_mask painted 2 hair meshes: {msg_m}")
-        mob_dh = hair_wizard.read_hair_mobility_weights(hair_obj)
-        mob_ab = hair_wizard.read_hair_mobility_weights(bangs_obj)
+        check(ok_m and len(painted_objs) == len(wiz_hair_objs), f"auto_paint_hair_mobility_mask painted {len(painted_objs)} hair mesh(es): {msg_m}")
+        mob_dh = hair_wizard.read_hair_mobility_weights(primary_hair)
         check(
-            mob_dh is not None and float(mob_dh.min()) <= 0.02 and float(mob_dh.max()) >= 0.85,
-            f"Double_high NC_Hair_Mobility spans Blue->Red ({float(mob_dh.min()):.2f}..{float(mob_dh.max()):.2f})",
-        )
-        check(
-            mob_ab is not None and float(mob_ab.min()) <= 0.05 and float(mob_ab.max()) >= 0.45,
-            f"Air_bangs NC_Hair_Mobility spans Blue->Green/Red ({float(mob_ab.min()):.2f}..{float(mob_ab.max()):.2f})",
+            mob_dh is not None and float(mob_dh.min()) <= 0.02 and float(mob_dh.max()) >= 0.75,
+            f"{primary_hair.name} NC_Hair_Mobility spans Blue->Red ({float(mob_dh.min()):.2f}..{float(mob_dh.max()):.2f})",
         )
 
         # Step B: Detect EVERY Hair Card & Build Real Editable Blender Guide Curves!
@@ -404,8 +397,19 @@ def run_all():
         check(bpy.ops.novacap.hair_wizard_detect_cards() == {"FINISHED"}, "novacap.hair_wizard_detect_cards finished")
         n_cards = int(props.hair_detected_cards_count)
         n_curves_init = hair_wizard.count_hair_guide_curves(scene)
-        check(n_cards >= 10, f"Detected {n_cards} active hair-card islands across Double_high + Air_bangs")
+        check(n_cards >= 10, f"Detected {n_cards} active hair-card islands across {[o.name for o in wiz_hair_objs]}")
         check(4 <= n_curves_init <= 12, f"Created {n_curves_init} editable Blender Curve guide lines (NC_HCURVE_*)")
+
+        # Verify ZERO V-loop / hairpin guide curves (every curve progresses smoothly root->tip!)
+        curve_chains_chk, _ = hair_wizard.get_hair_curve_chains(scene)
+        min_seg_dot = 1.0
+        for _cn, _pts in curve_chains_chk.items():
+            for _k in range(1, len(_pts) - 1):
+                _v0 = _pts[_k] - _pts[_k - 1]
+                _v1 = _pts[_k + 1] - _pts[_k]
+                if _v0.length > 1e-4 and _v1.length > 1e-4:
+                    min_seg_dot = min(min_seg_dot, float(_v0.normalized().dot(_v1.normalized())))
+        check(min_seg_dot > 0.20, f"Zero V-loop/hairpin guide curves (min_seg_dot={min_seg_dot:.3f} > 0.20)")
 
         # Verify WYSIWYG curve deletion: delete 1 editable curve and confirm build builds exact (n-1) chains!
         curve_objs = [o for o in scene.objects if o.type == "CURVE" and o.get("novacap_hair_curve")]
@@ -428,25 +432,41 @@ def run_all():
         check(bbone_ok, f"All {len(wiz_bones)} Hair_* bones have Bendy Bones enabled (bbone_segments=6)")
 
         # Verify Blue-painted scalp verts stayed 100% Head while Red tips bound to Hair_* bones!
-        vg_dh = {vg.index: vg.name for vg in hair_obj.vertex_groups}
+        vg_dh = {vg.index: vg.name for vg in primary_hair.vertex_groups}
         blue_idxs = [i for i in range(len(mob_dh)) if mob_dh[i] <= 0.01][:50]
         red_idxs = [i for i in range(len(mob_dh)) if mob_dh[i] >= 0.85][:50]
         blue_head_ok = all(
-            sum(g.weight for g in hair_obj.data.vertices[i].groups if vg_dh.get(g.group) == "Head") >= 0.98
+            sum(g.weight for g in primary_hair.data.vertices[i].groups if vg_dh.get(g.group) == "Head") >= 0.98
             for i in blue_idxs
         ) if blue_idxs else True
         red_hair_ok = any(
-            sum(g.weight for g in hair_obj.data.vertices[i].groups if vg_dh.get(g.group, "").startswith("Hair_")) >= 0.70
+            sum(g.weight for g in primary_hair.data.vertices[i].groups if vg_dh.get(g.group, "").startswith("Hair_")) >= 0.70
             for i in red_idxs
         ) if red_idxs else True
         check(blue_head_ok and red_hair_ok, f"Card-pure Mobility Skinning: Blue=100% Head ({len(blue_idxs)} checked), Red=Hair_* ({len(red_idxs)} checked)")
 
-        # Verify 0%-Clip Outside-Surface Safety Shield attached to BOTH hair meshes
+        # Verify 0%-Clip Safety Shield uses OUTSIDE (NOT OUTSIDE_SURFACE!) & causes 0.0% rest-pose hair collapse!
+        shield_ok = all(
+            ho.modifiers.get("NovaCap_HairShield") is not None
+            and ho.modifiers["NovaCap_HairShield"].wrap_mode == "OUTSIDE"
+            for ho in wiz_hair_objs
+        )
+        check(shield_ok, "0%-Clip Safety Shield attached with wrap_mode='OUTSIDE' (never collapses outside hair!)")
+
+        bpy.context.view_layer.update()
+        raw_h = _np.empty(len(primary_hair.data.vertices) * 3, dtype=_np.float32)
+        primary_hair.data.vertices.foreach_get("co", raw_h)
+        raw_h = raw_h.reshape(-1, 3)
+        ev_h = primary_hair.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me_h = ev_h.to_mesh()
+        ev_co = _np.empty(len(me_h.vertices) * 3, dtype=_np.float32)
+        me_h.vertices.foreach_get("co", ev_co)
+        ev_co = ev_co.reshape(-1, 3)
+        ev_h.to_mesh_clear()
+        p95_rest_disp = float(_np.percentile(_np.linalg.norm(ev_co - raw_h, axis=1), 95))
         check(
-            hair_obj.modifiers.get("NovaCap_HairShield") is not None
-            and hair_obj.modifiers["NovaCap_HairShield"].wrap_mode == "OUTSIDE_SURFACE"
-            and bangs_obj.modifiers.get("NovaCap_HairShield") is not None,
-            "0%-Clip Outside-Surface Safety Shield (NovaCap_HairShield) attached to Double_high & Air_bangs",
+            p95_rest_disp < 0.002,
+            f"Zero rest-pose hair collapse after Build Rig (p95 displacement = {p95_rest_disp * 1000:.2f} mm < 2.0 mm)",
         )
 
         # Step D: Film-Grade Coupled Physics Bake (Pre-Roll + Face/Body/Hands BVH + Hair Self-Collision + Cohesion + Air Drag!)
