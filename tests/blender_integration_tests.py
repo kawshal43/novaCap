@@ -81,6 +81,18 @@ def run_all():
         "novacap.hair_wizard_detect_cards",
         "novacap.hair_wizard_build_rig",
         "novacap.hair_wizard_toggle_curves_vis",
+        "novacap.cloth_detect",
+        "novacap.cloth_add_selected",
+        "novacap.cloth_remove",
+        "novacap.cloth_paint_pin",
+        "novacap.cloth_toggle_weight_paint",
+        "novacap.cloth_apply_settings",
+        "novacap.cloth_set_wind_preset",
+        "novacap.cloth_bake",
+        "novacap.cloth_quick_setup",
+        "novacap.cloth_clear_bake",
+        "novacap.cloth_remove_setup",
+        "novacap.cloth_toggle_preview",
         "blendcap.retarget_apply",
         "blendcap.import_bvh",
     ):
@@ -89,6 +101,8 @@ def run_all():
         check(exists, f"Operator bpy.ops.{op_path} registered")
     check(hasattr(bpy.types, "VIEW3D_PT_novacap_hair_modify"), "Panel VIEW3D_PT_novacap_hair_modify registered")
     check(hasattr(bpy.types, "NOVACAP_UL_hair_chains"), "UIList NOVACAP_UL_hair_chains registered")
+    check(hasattr(bpy.types, "VIEW3D_PT_novacap_cloth"), "Panel VIEW3D_PT_novacap_cloth registered")
+    check(hasattr(bpy.types, "NOVACAP_UL_cloth_meshes"), "UIList NOVACAP_UL_cloth_meshes registered")
 
     # Verify EVERY icon="..." literal across blendcap/ & bridge/ exists in Blender 5.2's live icon enum!
     import ast as _ast
@@ -1057,6 +1071,205 @@ def run_all():
         markers.clear_all_markers()
         bpy.data.objects.remove(_sobj, do_unlink=True)
         bpy.data.meshes.remove(_smesh, do_unlink=True)
+
+    # ── TEST 10: Studio Cloth Simulation (Multi-Layer Dress + Cape, Pre-Roll, Wind, 0%-Clip Shield & Proxy Cage) ──
+    print("\n=== [10] Studio Cloth Simulation (Multi-Layer Dress + Cape + Pre-Roll + Proxy Cage) ===")
+    from blendcap.autorig import cloth_sim
+    _cb_min, _cb_max = markers.get_world_bbox(body_obj)
+    _cH = max(0.3, _cb_max.z - _cb_min.z)
+    _cmid_x = 0.5 * (_cb_min.x + _cb_max.x)
+    _cmid_y = 0.5 * (_cb_min.y + _cb_max.y)
+
+    # Build a flared single-layer Dress (Layer 0) around body_obj (bodice z=0.58..0.76*H, flared skirt down to 0.30*H)
+    _bm_d = _bm.new()
+    _d_segs, _d_rings = 24, 14
+    _d_rows = []
+    for _ri in range(_d_rings + 1):
+        _t = _ri / float(_d_rings)  # 0=hem (0.30H), 1=top bodice (0.76H)
+        _z = _cb_min.z + (0.30 + 0.46 * _t) * _cH
+        # Flared bell skirt below waist (0.60H), fitted bodice above waist
+        _rx = (0.165 - 0.080 * _t) * _cH if _t < 0.65 else (0.112 + 0.012 * (_t - 0.65)) * _cH
+        _ry = (0.140 - 0.060 * _t) * _cH if _t < 0.65 else (0.098 + 0.010 * (_t - 0.65)) * _cH
+        _row = []
+        for _si in range(_d_segs):
+            _ang = 2.0 * math.pi * _si / float(_d_segs)
+            _row.append(_bm_d.verts.new(_Vec((_cmid_x + _rx * math.cos(_ang), _cmid_y + _ry * math.sin(_ang), _z))))
+        _d_rows.append(_row)
+    for _ri in range(_d_rings):
+        for _si in range(_d_segs):
+            _sn = (_si + 1) % _d_segs
+            _bm_d.faces.new((_d_rows[_ri][_si], _d_rows[_ri][_sn], _d_rows[_ri + 1][_sn], _d_rows[_ri + 1][_si]))
+    _d_mesh = bpy.data.meshes.new("QA_GreenDress")
+    _bm_d.to_mesh(_d_mesh)
+    _bm_d.free()
+    _d_obj = bpy.data.objects.new("QA_GreenDress", _d_mesh)
+    scene.collection.objects.link(_d_obj)
+
+    # Build an outer flowing Cape (Layer 2) draped behind the dress
+    _bm_c = _bm.new()
+    _c_cols, _c_rows_n = 10, 12
+    _c_grid = []
+    for _ri in range(_c_rows_n + 1):
+        _t = _ri / float(_c_rows_n)  # 0=bottom (0.28H), 1=collar (0.80H)
+        _z = _cb_min.z + (0.28 + 0.52 * _t) * _cH
+        _y = _cmid_y + (0.19 - 0.09 * _t) * _cH
+        _hw = (0.19 - 0.09 * _t) * _cH
+        _row = [_bm_c.verts.new(_Vec((_cmid_x + (-_hw + 2.0 * _hw * (_ci / float(_c_cols))), _y, _z))) for _ci in range(_c_cols + 1)]
+        _c_grid.append(_row)
+    for _ri in range(_c_rows_n):
+        for _ci in range(_c_cols):
+            _bm_c.faces.new((_c_grid[_ri][_ci], _c_grid[_ri][_ci + 1], _c_grid[_ri + 1][_ci + 1], _c_grid[_ri + 1][_ci]))
+    _c_mesh = bpy.data.meshes.new("QA_OuterCape")
+    _bm_c.to_mesh(_c_mesh)
+    _bm_c.free()
+    _c_obj = bpy.data.objects.new("QA_OuterCape", _c_mesh)
+    scene.collection.objects.link(_c_obj)
+    bpy.context.view_layer.update()
+
+    # Transfer body rig weights cleanly onto Dress & Cape so pinned bodice/collar follows NovaCap_Rig
+    skinner._transfer_body_weights_kdtree(body_obj, _d_obj, arm_obj, clean_old=True, k_neighbors=4)
+    skinner._transfer_body_weights_kdtree(body_obj, _c_obj, arm_obj, clean_old=True, k_neighbors=4)
+
+    # Animate a dynamic leg kick on NovaCap_Rig (frames 1..14) so skirt collides with moving thigh!
+    arm_obj.animation_data_clear()
+    for _pb in arm_obj.pose.bones:
+        _pb.location = (0, 0, 0)
+        _pb.rotation_quaternion = (1, 0, 0, 0)
+        _pb.rotation_euler = (0, 0, 0)
+    _leg_pb = arm_obj.pose.bones.get("LeftUpLeg")
+    if _leg_pb is not None:
+        _leg_pb.rotation_mode = "XYZ"
+        for _fr, _rx in ((1, -0.15), (7, -0.95), (14, 0.15)):
+            _leg_pb.rotation_euler = (_rx, 0.0, 0.0)
+            _leg_pb.keyframe_insert(data_path="rotation_euler", frame=_fr)
+
+    try:
+        props.cloth_meshes.clear()
+        _det_cloth = cloth_sim.auto_detect_cloth_objects(bpy.context)
+        _det_names = [o.name for o in _det_cloth]
+        check("QA_GreenDress" in _det_names and "QA_OuterCape" in _det_names, f"Auto-detected both garments: {_det_names}")
+
+        _it_d = next((i for i in props.cloth_meshes if i.obj == _d_obj), None)
+        _it_c = next((i for i in props.cloth_meshes if i.obj == _c_obj), None)
+        check(
+            _it_d is not None and _it_d.garment_type == "DRESS" and _it_d.layer_order == 0
+            and _it_c is not None and _it_c.garment_type == "CAPE" and _it_c.layer_order == 2,
+            f"Auto-classified Dress(type={_it_d.garment_type if _it_d else None}, L={_it_d.layer_order if _it_d else -1}) & Cape(type={_it_c.garment_type if _it_c else None}, L={_it_c.layer_order if _it_c else -1})",
+        )
+
+        # Keep only our 2 QA garments enabled for fast deterministic bake
+        for _it in props.cloth_meshes:
+            _it.enabled = _it.obj in (_d_obj, _c_obj)
+
+        # Step A: Auto-Paint Pin Mask on Dress & Cape
+        _ok_pd, _msg_pd, _st_pd = cloth_sim.auto_paint_cloth_pin_mask(bpy.context, _it_d)
+        _ok_pc, _msg_pc, _st_pc = cloth_sim.auto_paint_cloth_pin_mask(bpy.context, _it_c)
+        check(
+            _ok_pd and _st_pd.get("pinned", 0) > 20 and _st_pd.get("free", 0) > 80,
+            f"Dress Auto-Pin Mask balanced bodice/skirt: {_msg_pd}",
+        )
+        check(
+            _ok_pc and _st_pc.get("pinned", 0) >= 8 and _st_pc.get("free", 0) > 80,
+            f"Cape Auto-Pin Mask anchored collar & freed drape: {_msg_pc}",
+        )
+
+        # Step B + C: Wind Breeze + Pre-Roll + Multi-Layer Bake + 0%-Clip Shield
+        props.cloth_quality = "FAST"
+        props.cloth_proxy_mode = "DIRECT"
+        props.cloth_body_collision = True
+        props.cloth_self_collision = True
+        props.cloth_safety_shield = True
+        props.cloth_shield_offset = 0.004
+        props.cloth_smooth_iterations = 3
+        props.cloth_preroll_frames = 6
+        props.cloth_use_custom_range = True
+        props.cloth_frame_start = 1
+        props.cloth_frame_end = 14
+        bpy.ops.novacap.cloth_set_wind_preset(preset="BREEZE")
+
+        _ok_bk, _msg_bk = cloth_sim.bake_all_cloth_simulations(bpy.context, frame_start=1, frame_end=14)
+        check(_ok_bk, f"Multi-layer Cloth Bake (Dress L0 -> Cape L2 + Pre-Roll + Wind): {_msg_bk}")
+
+        _cm_d = _d_obj.modifiers.get(cloth_sim.CLOTH_MOD_NAME)
+        _cm_c = _c_obj.modifiers.get(cloth_sim.CLOTH_MOD_NAME)
+        check(
+            _cm_d is not None and _cm_d.point_cache.is_baked and _cm_c is not None and _cm_c.point_cache.is_baked,
+            "PointCache baked cleanly on both Dress (Layer 0) and Cape (Layer 2)",
+        )
+        # Verify Pre-Roll temporary negative keyframes were cleanly removed from NovaCap_Rig!
+        _neg_keys = [
+            kp.co.x for fc in bc_retarget._iter_action_fcurves(arm_obj.animation_data.action)
+            for kp in fc.keyframe_points if kp.co.x < 0.5
+        ]
+        check(len(_neg_keys) == 0, f"Pre-Roll cleaned up all temporary negative keyframes (left={len(_neg_keys)})")
+
+        # Verify real cloth motion & zero NaN & zero deep body clipping on peak kick frame 7!
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        _dp1 = bpy.context.evaluated_depsgraph_get()
+        _ev_d1 = _d_obj.evaluated_get(_dp1)
+        _hem1 = [_d_obj.matrix_world @ v.co for v in _ev_d1.data.vertices[:_d_segs]]
+
+        scene.frame_set(7)
+        bpy.context.view_layer.update()
+        _dp7 = bpy.context.evaluated_depsgraph_get()
+        _ev_d7 = _d_obj.evaluated_get(_dp7)
+        _hem7 = [_d_obj.matrix_world @ v.co for v in _ev_d7.data.vertices[:_d_segs]]
+        _nan_cloth = sum(1 for v in _ev_d7.data.vertices if not all(math.isfinite(c) for c in v.co))
+        _hem_disp = max((a - b).length for a, b in zip(_hem1, _hem7))
+        check(_nan_cloth == 0, f"Zero NaN/Inf vertices in baked cloth on peak frame 7")
+        check(_hem_disp > 0.008, f"Skirt hem responds naturally to kick + gravity + wind (max disp={_hem_disp*100:.1f}cm)")
+
+        # Check 0%-Clip Safety Shield against evaluated animated body mesh on peak kick frame 7!
+        _ev_body7 = body_obj.evaluated_get(_dp7)
+        _bm_b7 = _bm.new()
+        _bm_b7.from_mesh(_ev_body7.to_mesh())
+        from mathutils.bvhtree import BVHTree as _BVH
+        _b7_tree = _BVH.FromBMesh(_bm_b7)
+        _bm_b7.free()
+        _ev_body7.to_mesh_clear()
+        _bmwi7 = body_obj.matrix_world.inverted()
+        _bnm7 = body_obj.matrix_world.to_3x3().inverted().transposed()
+        _deep_cloth_clips = 0
+        for _v in _ev_d7.data.vertices:
+            _pw = _d_obj.matrix_world @ _v.co
+            _loc, _no, _, _ = _b7_tree.find_nearest(_bmwi7 @ _pw)
+            if _loc is not None and _no is not None:
+                _sd = (_pw - (body_obj.matrix_world @ _loc)).dot((_bnm7 @ _no).normalized())
+                if _sd < -0.005:
+                    _deep_cloth_clips += 1
+        check(_deep_cloth_clips == 0, f"Zero deep body/leg clip penetrations on peak kick frame 7 (clips={_deep_cloth_clips})")
+
+        # Test Force Proxy Cage + Surface Deform binding + clean teardown!
+        props.cloth_proxy_mode = "FORCE_PROXY"
+        _ok_px, _msg_px, _cfg_px = cloth_sim.configure_cloth_setup(bpy.context, items=[_it_d])
+        _px_obj = bpy.data.objects.get(f"{cloth_sim.CLOTH_PROXY_PREFIX}{_d_obj.name}")
+        _sd_mod = _d_obj.modifiers.get(cloth_sim.CLOTH_DEFORM_MOD_NAME)
+        check(
+            _ok_px and _px_obj is not None and _sd_mod is not None and _sd_mod.is_bound,
+            f"Auto-Proxy Cage built & Surface Deform bound cleanly ({_msg_px})",
+        )
+        # Verify garment's own Armature was muted to avoid double-transform & restored on cleanup!
+        _arm_m_d = next((m for m in _d_obj.modifiers if m.type == "ARMATURE"), None)
+        check(_arm_m_d is not None and not _arm_m_d.show_viewport, "Garment Armature muted while Proxy Cage active (0 double-transform)")
+
+        cloth_sim.remove_all_cloth_setup(bpy.context)
+        check(
+            _arm_m_d is not None and _arm_m_d.show_viewport
+            and bpy.data.objects.get(f"{cloth_sim.CLOTH_PROXY_PREFIX}{_d_obj.name}") is None
+            and bpy.data.objects.get(cloth_sim.CLOTH_WIND_OBJ_NAME) is None,
+            "remove_all_cloth_setup cleanly removed proxies, modifiers & wind and restored garment Armature",
+        )
+    finally:
+        cloth_sim.remove_all_cloth_setup(bpy.context)
+        props.cloth_meshes.clear()
+        props.cloth_use_custom_range = False
+        props.cloth_proxy_mode = "AUTO"
+        arm_obj.animation_data_clear()
+        bpy.data.objects.remove(_d_obj, do_unlink=True)
+        bpy.data.meshes.remove(_d_mesh, do_unlink=True)
+        bpy.data.objects.remove(_c_obj, do_unlink=True)
+        bpy.data.meshes.remove(_c_mesh, do_unlink=True)
 
     # Summary
     print("\n==========================================")

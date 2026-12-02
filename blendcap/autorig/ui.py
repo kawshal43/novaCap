@@ -569,3 +569,163 @@ class VIEW3D_PT_novacap_hair_modify(bpy.types.Panel):
         # --- LIVE SIMULATE & PROGRESS BAR ---
         box_run = layout.box()
         _draw_hair_sim_controls(box_run, props, show_secondary=True)
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Cloth Simulation Panel (Right Under Hair Modification!)
+# ---------------------------------------------------------------------------
+class NOVACAP_UL_cloth_meshes(bpy.types.UIList):
+    """Per-garment list showing Enable toggle, Name, Garment Type, Fabric Preset & Layer Order."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        if item.obj is not None:
+            row.label(text=item.obj.name, icon="MOD_CLOTH")
+        else:
+            row.label(text="<Missing>", icon="ERROR")
+        sub = row.row(align=True)
+        sub.enabled = bool(item.enabled)
+        sub.scale_x = 0.72
+        sub.prop(item, "garment_type", text="")
+        sub.prop(item, "layer_order", text="L")
+
+
+class VIEW3D_PT_novacap_cloth(bpy.types.Panel):
+    bl_label = "Cloth Simulation"
+    bl_idname = "VIEW3D_PT_novacap_cloth"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Nova Cap"
+    bl_order = 3
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        from .cloth_sim import (
+            CLOTH_MOD_NAME,
+            CLOTH_PIN_VG,
+            _get_sim_target_object,
+            get_assigned_cloth_items,
+        )
+
+        layout = self.layout
+        props = context.scene.novacap_autorig
+        items = get_assigned_cloth_items(props, enabled_only=False)
+        enabled_items = [it for it in items if it.enabled]
+
+        # --- 1. GARMENTS LIST (MULTI-LAYER: INNER -> MIDDLE -> OUTER) ---
+        box_g = layout.box()
+        hdr_g = box_g.row(align=True)
+        hdr_g.label(text=f"1. Garments ({len(enabled_items)})", icon="MOD_CLOTH")
+        hdr_g.operator("novacap.cloth_detect", text="Auto-Detect", icon="VIEWZOOM")
+        hdr_g.operator("novacap.cloth_add_selected", text="", icon="ADD")
+        hdr_g.operator("novacap.cloth_remove", text="", icon="REMOVE")
+
+        if len(props.cloth_meshes) > 0:
+            box_g.template_list(
+                "NOVACAP_UL_cloth_meshes", "",
+                props, "cloth_meshes",
+                props, "cloth_meshes_index",
+                rows=2,
+                maxrows=5,
+            )
+            # Active garment detail row (Type, Fabric Preset, Layer Order)
+            idx = props.cloth_meshes_index
+            if 0 <= idx < len(props.cloth_meshes):
+                act = props.cloth_meshes[idx]
+                if act.obj is not None:
+                    det = box_g.box()
+                    det.prop(act, "fabric_preset", text="Fabric")
+                    row_d = det.row(align=True)
+                    row_d.prop(act, "garment_type", text="Type")
+                    row_d.prop(act, "layer_order", text="Layer (0=In,2=Out)")
+        else:
+            box_g.label(text="Click Auto-Detect or select a dress/garment & click '+'.", icon="INFO")
+
+        # --- 1-CLICK QUICK CLOTH ---
+        row_q = layout.row(align=True)
+        row_q.scale_y = 1.25
+        row_q.operator("novacap.cloth_quick_setup", text="1-Click Quick Cloth", icon="SHADERFX")
+
+        # --- STEP A: AUTO-PIN WEIGHT MASK (RED = PINNED, BLUE = FREE CLOTH) ---
+        box_a = layout.box()
+        box_a.label(text="Step A · Pin Mask (Red=Pinned, Blue=Free)", icon="WPAINT_HLT")
+        row_pa = box_a.row(align=True)
+        row_pa.prop(props, "cloth_waist_offset", text="Waist Shift")
+        row_pa.prop(props, "cloth_pin_transition", text="Fade")
+
+        row_pb = box_a.row(align=True)
+        row_pb.operator("novacap.cloth_paint_pin", text="Auto-Paint Pin Mask", icon="BRUSH_DATA")
+        in_wp = (context.mode == "PAINT_WEIGHT")
+        row_pb.operator(
+            "novacap.cloth_toggle_weight_paint",
+            text="Done Painting" if in_wp else "Touch-Up Paint",
+            icon="CHECKMARK" if in_wp else "WPAINT_HLT",
+            depress=in_wp,
+        )
+        n_painted = sum(1 for it in enabled_items if CLOTH_PIN_VG in it.obj.vertex_groups)
+        if enabled_items:
+            box_a.label(
+                text=f"Pin mask painted on {n_painted}/{len(enabled_items)} garment(s).",
+                icon="CHECKMARK" if n_painted == len(enabled_items) else "INFO",
+            )
+
+        # --- STEP B: FABRIC QUALITY, COLLISION, PROXY & WIND ---
+        box_b = layout.box()
+        box_b.label(text="Step B · Physics, Collision & Wind", icon="PHYSICS")
+        row_qm = box_b.row(align=True)
+        row_qm.prop(props, "cloth_quality", text="")
+        row_qm.prop(props, "cloth_proxy_mode", text="")
+
+        grid_c = box_b.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid_c.prop(props, "cloth_body_collision", text="Body & Hands")
+        grid_c.prop(props, "cloth_self_collision", text="Self-Collision")
+        grid_c.prop(props, "cloth_safety_shield", text="0% Clip Shield")
+        grid_c.prop(props, "cloth_gravity_scale")
+        grid_c.prop(props, "cloth_pin_stiffness")
+        grid_c.prop(props, "cloth_preroll_frames")
+
+        # Wind section
+        row_w = box_b.row(align=True)
+        row_w.prop(props, "cloth_wind_strength", text="Wind")
+        row_w.prop(props, "cloth_wind_noise", text="Gusts")
+        row_wp = box_b.row(align=True)
+        for pkey, plbl in (("CALM", "Calm"), ("BREEZE", "Breeze"), ("GUST", "Gust"), ("DRAMATIC", "Cape")):
+            op_w = row_wp.operator("novacap.cloth_set_wind_preset", text=plbl)
+            op_w.preset = pkey
+
+        box_b.operator("novacap.cloth_apply_settings", text="Apply Cloth & Colliders (No Bake)", icon="MODIFIER")
+
+        # --- STEP C: SIMULATE, BAKE & POST-BAKE POLISH ---
+        box_c = layout.box()
+        box_c.label(text="Step C · Simulate, Bake & Polish", icon="PLAY")
+        box_c.prop(props, "cloth_use_custom_range", text="Custom Bake Frame Range")
+        if props.cloth_use_custom_range:
+            row_fr = box_c.row(align=True)
+            row_fr.prop(props, "cloth_frame_start")
+            row_fr.prop(props, "cloth_frame_end")
+
+        row_bk = box_c.row(align=True)
+        row_bk.scale_y = 1.3
+        row_bk.operator("novacap.cloth_bake", text="Bake Cloth Simulation", icon="PLAY")
+
+        row_util = box_c.row(align=True)
+        row_util.operator("novacap.cloth_clear_bake", text="Clear Bake", icon="TRASH")
+        row_util.operator("novacap.cloth_toggle_preview", text="Mute/Unmute", icon="HIDE_OFF")
+        row_util.operator("novacap.cloth_remove_setup", text="Remove", icon="X")
+
+        # Non-destructive post-bake live sliders (instant viewport feedback!)
+        row_pol = box_c.row(align=True)
+        row_pol.prop(props, "cloth_smooth_iterations", text="Smooth")
+        if props.cloth_safety_shield:
+            row_pol.prop(props, "cloth_shield_offset", text="Shield Gap")
+
+        # Bake status indicator
+        n_baked = 0
+        for it in enabled_items:
+            sim_o = _get_sim_target_object(it.obj)
+            cm = sim_o.modifiers.get(CLOTH_MOD_NAME)
+            if cm is not None and cm.point_cache.is_baked:
+                n_baked += 1
+        if n_baked > 0:
+            box_c.label(text=f"Baked cache active on {n_baked}/{len(enabled_items)} garment(s).", icon="CHECKMARK")

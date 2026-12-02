@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import bpy
 
-from .props import NovaCapHairMeshItem, NovaCapHairChainItem, NovaCapAutoRigProperties
+from .props import NovaCapClothItem, NovaCapHairMeshItem, NovaCapHairChainItem, NovaCapAutoRigProperties
 from .markers import (
     NOVACAP_OT_autorig_detect_meshes,
     NOVACAP_OT_autorig_auto_markers,
@@ -52,19 +52,37 @@ from .hair_physics import (
     NOVACAP_OT_hair_apply_mesh_modifiers,
     NOVACAP_OT_hair_reset_pose,
 )
+from .cloth_sim import (
+    NOVACAP_OT_cloth_detect,
+    NOVACAP_OT_cloth_add_selected,
+    NOVACAP_OT_cloth_remove,
+    NOVACAP_OT_cloth_paint_pin,
+    NOVACAP_OT_cloth_toggle_weight_paint,
+    NOVACAP_OT_cloth_apply_settings,
+    NOVACAP_OT_cloth_set_wind_preset,
+    NOVACAP_OT_cloth_bake,
+    NOVACAP_OT_cloth_quick_setup,
+    NOVACAP_OT_cloth_clear_bake,
+    NOVACAP_OT_cloth_remove_setup,
+    NOVACAP_OT_cloth_toggle_preview,
+)
 from .ui import (
     NOVACAP_UL_hair_meshes,
     NOVACAP_UL_hair_chains,
+    NOVACAP_UL_cloth_meshes,
     VIEW3D_PT_novacap_autorig,
     VIEW3D_PT_novacap_hair_modify,
+    VIEW3D_PT_novacap_cloth,
 )
 
 CLASSES = (
+    NovaCapClothItem,
     NovaCapHairMeshItem,
     NovaCapHairChainItem,
     NovaCapAutoRigProperties,
     NOVACAP_UL_hair_meshes,
     NOVACAP_UL_hair_chains,
+    NOVACAP_UL_cloth_meshes,
     NOVACAP_OT_autorig_detect_meshes,
     NOVACAP_OT_autorig_auto_markers,
     NOVACAP_OT_autorig_clear_markers,
@@ -102,8 +120,21 @@ CLASSES = (
     NOVACAP_OT_hair_modify_time_shift,
     NOVACAP_OT_hair_apply_mesh_modifiers,
     NOVACAP_OT_hair_reset_pose,
+    NOVACAP_OT_cloth_detect,
+    NOVACAP_OT_cloth_add_selected,
+    NOVACAP_OT_cloth_remove,
+    NOVACAP_OT_cloth_paint_pin,
+    NOVACAP_OT_cloth_toggle_weight_paint,
+    NOVACAP_OT_cloth_apply_settings,
+    NOVACAP_OT_cloth_set_wind_preset,
+    NOVACAP_OT_cloth_bake,
+    NOVACAP_OT_cloth_quick_setup,
+    NOVACAP_OT_cloth_clear_bake,
+    NOVACAP_OT_cloth_remove_setup,
+    NOVACAP_OT_cloth_toggle_preview,
     VIEW3D_PT_novacap_autorig,
     VIEW3D_PT_novacap_hair_modify,
+    VIEW3D_PT_novacap_cloth,
 )
 
 

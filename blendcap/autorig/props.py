@@ -49,6 +49,78 @@ def _on_hair_accuracy_preset_update(self, context):
     self.hair_bbone_segments = preset["bbone_segs"]
 
 
+def _on_cloth_polish_update(self, context):
+    """Live-update non-destructive Safety Shield gap & Wrinkle Smooth iterations on configured cloth."""
+    try:
+        from .cloth_sim import CLOTH_SHIELD_MOD_NAME, CLOTH_SMOOTH_MOD_NAME, get_assigned_cloth_items
+        for it in get_assigned_cloth_items(self, enabled_only=False):
+            obj = it.obj
+            sh = obj.modifiers.get(CLOTH_SHIELD_MOD_NAME)
+            if sh is not None:
+                sh.offset = max(0.001, float(self.cloth_shield_offset))
+                sh.show_viewport = bool(self.cloth_safety_shield)
+                sh.show_render = bool(self.cloth_safety_shield)
+            sm = obj.modifiers.get(CLOTH_SMOOTH_MOD_NAME)
+            if sm is not None:
+                iters = int(self.cloth_smooth_iterations)
+                sm.iterations = max(0, iters)
+                sm.show_viewport = iters > 0
+                sm.show_render = iters > 0
+    except Exception:
+        pass
+
+
+class NovaCapClothItem(bpy.types.PropertyGroup):
+    """One garment mesh configured for Studio Cloth Simulation."""
+
+    obj: bpy.props.PointerProperty(  # type: ignore
+        name="Garment",
+        type=bpy.types.Object,
+        poll=_poll_mesh,
+        description="Clothing mesh object (dress, skirt, jacket, cape, shirt, pants)",
+    )
+    enabled: bpy.props.BoolProperty(  # type: ignore
+        name="Enable",
+        default=True,
+        description="Include this garment when painting pins and baking cloth simulation",
+    )
+    garment_type: bpy.props.EnumProperty(  # type: ignore
+        name="Type",
+        items=[
+            ("DRESS", "Dress", "Bodice & waist pinned -> smooth free-flowing skirt below"),
+            ("SKIRT", "Skirt", "Top waistband pinned -> full free-flowing skirt"),
+            ("CAPE", "Cape / Scarf", "Collar / shoulder clasp pinned -> flowing drape behind"),
+            ("JACKET", "Jacket / Coat", "Shoulders & upper back pinned -> free lapels & coat tails"),
+            ("SHIRT", "Shirt / Top", "Collar & shoulders pinned -> relaxed torso & free hem"),
+            ("PANTS", "Pants / Shorts", "Waistband pinned + hip guide -> free legs colliding with thighs"),
+            ("CUSTOM", "Custom", "Pure skin-distance pinning (tight areas pinned, loose areas free)"),
+        ],
+        default="DRESS",
+        description="Garment category used for smart Auto-Pin mask generation",
+    )
+    fabric_preset: bpy.props.EnumProperty(  # type: ignore
+        name="Fabric",
+        items=[
+            ("COTTON_DRESS", "Cotton Dress", "Balanced crisp drape ideal for dresses and skirts"),
+            ("SILK_CHIFFON", "Silk / Chiffon", "Ultra-light airy fabric with lively ripples"),
+            ("LINEN_SHIRT", "Linen / Shirt", "Natural mid-weight drape for shirts and blouses"),
+            ("DENIM_COAT", "Denim / Coat", "Heavy structured fabric with strong bending resistance"),
+            ("CAPE_CLOAK", "Cape / Cloak", "Dramatic sweep that catches breeze and motion"),
+            ("SOFT_KNIT", "Soft Knit", "Cozy flexible knit/sweater drape"),
+            ("LEATHER", "Leather", "Stiff structured leather with subtle flex"),
+        ],
+        default="COTTON_DRESS",
+        description="Calibrated physical material preset for this garment",
+    )
+    layer_order: bpy.props.IntProperty(  # type: ignore
+        name="Layer",
+        default=0,
+        min=0,
+        max=2,
+        description="Clothing layer order: 0 = Inner (dress/shirt/pants), 1 = Middle (vest/apron), 2 = Outer (jacket/cape)",
+    )
+
+
 class NovaCapHairMeshItem(bpy.types.PropertyGroup):
     """One hair mesh or Blender Curves hair object attached to the character."""
 
@@ -594,6 +666,126 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
         subtype="DISTANCE",
         description="Subtle outward/inward Displace volume adjustment on assigned hair meshes (0 = unchanged)",
     )
+
+    # =====================================================================
+    # Studio Cloth Simulation Properties (Dedicated Cloth Simulation Panel)
+    # =====================================================================
+    cloth_meshes: bpy.props.CollectionProperty(type=NovaCapClothItem)  # type: ignore
+    cloth_meshes_index: bpy.props.IntProperty(default=0)  # type: ignore
+
+    cloth_quality: bpy.props.EnumProperty(  # type: ignore
+        name="Quality",
+        items=[
+            ("FAST", "Fast Preview", "5 quality steps — quick preview of garment motion"),
+            ("BALANCED", "Studio Balanced", "10 quality steps — clean folds & solid leg collision (recommended)"),
+            ("FILM", "Film High", "16 quality steps — dense fine wrinkles & high-speed kick collision"),
+        ],
+        default="BALANCED",
+        description="Cloth solver quality & collision precision",
+    )
+    cloth_proxy_mode: bpy.props.EnumProperty(  # type: ignore
+        name="Mesh Mode",
+        items=[
+            ("AUTO", "Auto Proxy", "Simulate directly on thin garments; auto-build clean single-layer proxy cage for thick/buttoned/high-poly clothes"),
+            ("DIRECT", "Direct Mesh", "Always run Cloth modifier directly on the garment mesh (above Solidify/Subsurf)"),
+            ("FORCE_PROXY", "Force Proxy Cage", "Always simulate a clean single-layer proxy cage and bind the real garment via Surface Deform"),
+        ],
+        default="AUTO",
+        description="How to handle thick, double-sided, or detailed garments with buttons & trim",
+    )
+    cloth_waist_offset: bpy.props.FloatProperty(  # type: ignore
+        name="Waist Offset",
+        default=0.0,
+        min=-0.15,
+        max=0.15,
+        description="Shift Dress Auto-Pin waist cutoff up (+) or down (-) relative to character height",
+    )
+    cloth_pin_transition: bpy.props.FloatProperty(  # type: ignore
+        name="Pin Fade",
+        default=0.45,
+        min=0.10,
+        max=1.00,
+        description="Softness of the pinned-to-free cloth transition band (prevents harsh waist creases)",
+    )
+    cloth_pin_stiffness: bpy.props.FloatProperty(  # type: ignore
+        name="Pin Stiffness",
+        default=1.0,
+        min=0.1,
+        max=5.0,
+        description="How tightly pinned vertices track the character rig (1.0 = natural lock)",
+    )
+    cloth_body_collision: bpy.props.BoolProperty(  # type: ignore
+        name="Body & Hand Coll.",
+        default=True,
+        description="Collide cloth against animated body, legs, thighs, arms & hands (plus inner cloth layers)",
+    )
+    cloth_self_collision: bpy.props.BoolProperty(  # type: ignore
+        name="Self-Collision",
+        default=True,
+        description="Prevent skirt pleats and cape folds from intersecting through themselves",
+    )
+    cloth_safety_shield: bpy.props.BoolProperty(  # type: ignore
+        name="0% Clip Shield",
+        default=True,
+        update=_on_cloth_polish_update,
+        description="Non-destructive Outside-only Shrinkwrap safety shield so knees/thighs/hands never poke through cloth (0.00mm distortion on free folds)",
+    )
+    cloth_shield_offset: bpy.props.FloatProperty(  # type: ignore
+        name="Shield Gap",
+        default=0.003,
+        min=0.001,
+        max=0.025,
+        subtype="DISTANCE",
+        update=_on_cloth_polish_update,
+        description="Minimum skin clearance enforced by the 0%-Clip Safety Shield",
+    )
+    cloth_smooth_iterations: bpy.props.IntProperty(  # type: ignore
+        name="Wrinkle Smooth",
+        default=4,
+        min=0,
+        max=20,
+        update=_on_cloth_polish_update,
+        description="Non-destructive Corrective Smooth (ORCO) passes to polish simulated cloth wrinkles (0 = off)",
+    )
+    cloth_gravity_scale: bpy.props.FloatProperty(  # type: ignore
+        name="Gravity",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        description="Gravity weight on cloth simulation (1.0 = Earth gravity)",
+    )
+    cloth_wind_strength: bpy.props.FloatProperty(  # type: ignore
+        name="Wind Power",
+        default=0.0,
+        min=0.0,
+        max=600.0,
+        description="Isolated Nova Cap Cloth Wind force strength (0 = calm)",
+    )
+    cloth_wind_noise: bpy.props.FloatProperty(  # type: ignore
+        name="Wind Gusts",
+        default=1.8,
+        min=0.0,
+        max=10.0,
+        description="Organic turbulence variation in cloth wind",
+    )
+    cloth_wind_dir_x: bpy.props.FloatProperty(name="Wind X°", default=82.0, min=-180.0, max=180.0)  # type: ignore
+    cloth_wind_dir_y: bpy.props.FloatProperty(name="Wind Y°", default=0.0, min=-180.0, max=180.0)  # type: ignore
+    cloth_wind_dir_z: bpy.props.FloatProperty(name="Wind Z°", default=-35.0, min=-180.0, max=180.0)  # type: ignore
+
+    cloth_preroll_frames: bpy.props.IntProperty(  # type: ignore
+        name="Pre-Roll (f)",
+        default=12,
+        min=0,
+        max=60,
+        description="Automatic Rest-to-Pose warm-up frames before Start Frame so cloth settles smoothly without frame-1 explosion",
+    )
+    cloth_use_custom_range: bpy.props.BoolProperty(  # type: ignore
+        name="Custom Frame Range",
+        default=False,
+        description="Use custom Start/End frames for cloth baking instead of Scene Timeline range",
+    )
+    cloth_frame_start: bpy.props.IntProperty(name="Start", default=1, min=0, max=100000)  # type: ignore
+    cloth_frame_end: bpy.props.IntProperty(name="End", default=120, min=1, max=100000)  # type: ignore
 
     status_message: bpy.props.StringProperty(  # type: ignore
         name="Status",
