@@ -895,6 +895,160 @@ def run_all():
     # Clean up QA objects
     bpy.data.objects.remove(sk_obj, do_unlink=True)
 
+    # ── TEST 9: Stylized Big-Head Slim-Waist A-Pose Auto-Markers (Zero Floating Joints!) ──
+    print("\n=== [9] Stylized Big-Head A-Pose Auto-Markers (Armpit Shoulder + Anti-Float Hip) ===")
+    import bmesh as _bm
+    from mathutils import Vector as _Vec
+    _H = 1.60
+    _b = _bm.new()
+
+    def _cap(p0, p1, r0, r1, segs=12, rings=8):
+        p0, p1 = _Vec(p0), _Vec(p1)
+        ax = p1 - p0
+        if ax.length < 1e-6:
+            return
+        zd = ax.normalized()
+        up = _Vec((0, 1, 0)) if abs(zd.y) < 0.9 else _Vec((1, 0, 0))
+        xd = up.cross(zd).normalized()
+        yd = zd.cross(xd).normalized()
+        rv_all = []
+        for ri in range(rings + 1):
+            t = ri / rings
+            c = p0.lerp(p1, t)
+            r = r0 * (1.0 - t) + r1 * t
+            rv_all.append([
+                _b.verts.new(c + xd * (r * math.cos(2 * math.pi * si / segs)) + yd * (r * math.sin(2 * math.pi * si / segs)))
+                for si in range(segs)
+            ])
+        for ri in range(rings):
+            for si in range(segs):
+                sn = (si + 1) % segs
+                _b.faces.new((rv_all[ri][si], rv_all[ri][sn], rv_all[ri + 1][sn], rv_all[ri + 1][si]))
+        c0, c1 = _b.verts.new(p0), _b.verts.new(p1)
+        for si in range(segs):
+            sn = (si + 1) % segs
+            _b.faces.new((rv_all[0][sn], rv_all[0][si], c0))
+            _b.faces.new((rv_all[-1][si], rv_all[-1][sn], c1))
+
+    def _ell(center, rx, ry, rz):
+        ret = _bm.ops.create_uvsphere(_b, u_segments=16, v_segments=12, radius=1.0)
+        for v in ret["verts"]:
+            v.co = _Vec((center[0] + v.co.x * rx, center[1] + v.co.y * ry, center[2] + v.co.z * rz))
+
+    _ell((0, 0, 0.89 * _H), 0.092 * _H, 0.098 * _H, 0.11 * _H)
+    _cap((0, 0, 0.73 * _H), (0, 0, 0.79 * _H), 0.025 * _H, 0.023 * _H)
+    _ell((0, 0, 0.69 * _H), 0.075 * _H, 0.055 * _H, 0.055 * _H)
+    _cap((0, 0, 0.56 * _H), (0, 0, 0.68 * _H), 0.048 * _H, 0.068 * _H)
+    _ell((0, 0, 0.49 * _H), 0.092 * _H, 0.068 * _H, 0.078 * _H)
+    for _sgn in (1.0, -1.0):
+        _cap((_sgn * 0.048 * _H, 0, 0.45 * _H), (_sgn * 0.044 * _H, 0, 0.25 * _H), 0.044 * _H, 0.029 * _H)
+        _cap((_sgn * 0.044 * _H, 0, 0.25 * _H), (_sgn * 0.038 * _H, 0, 0.05 * _H), 0.028 * _H, 0.017 * _H)
+        _ell((_sgn * 0.042 * _H, -0.025 * _H, 0.018 * _H), 0.022 * _H, 0.055 * _H, 0.018 * _H)
+        _sh = _Vec((_sgn * 0.075 * _H, 0.0, 0.71 * _H))
+        _el = _Vec((_sgn * 0.145 * _H, 0.008 * _H, 0.59 * _H))
+        _wr = _Vec((_sgn * 0.215 * _H, -0.005 * _H, 0.48 * _H))
+        _hp = _Vec((_sgn * 0.255 * _H, -0.010 * _H, 0.45 * _H))
+        _cap(_sh, _el, 0.028 * _H, 0.021 * _H)
+        _cap(_el, _wr, 0.020 * _H, 0.014 * _H)
+        _cap(_wr, _hp, 0.022 * _H, 0.020 * _H)
+        for _dy in (-0.022, -0.011, 0.0, 0.011, 0.020):
+            _f0 = _hp + _Vec((0, _dy * _H, 0))
+            _f1 = _f0 + _Vec((_sgn * 0.038 * _H, _dy * 0.25 * _H, -0.026 * _H))
+            _cap(_f0, _f1, 0.0045 * _H, 0.003 * _H, segs=6, rings=3)
+
+    _smesh = bpy.data.meshes.new("QA_StylizedGirl")
+    _b.to_mesh(_smesh)
+    _b.free()
+    # Link parts into one connected island (matching single body mesh topology)
+    _b2 = _bm.new()
+    _b2.from_mesh(_smesh)
+    _b2.verts.ensure_lookup_table()
+    _vis, _comps = set(), []
+    for _v in _b2.verts:
+        if _v.index in _vis:
+            continue
+        _stk, _cmp = [_v], []
+        _vis.add(_v.index)
+        while _stk:
+            _cur = _stk.pop()
+            _cmp.append(_cur)
+            for _e in _cur.link_edges:
+                _ov = _e.other_vert(_cur)
+                if _ov.index not in _vis:
+                    _vis.add(_ov.index)
+                    _stk.append(_ov)
+        _comps.append(_cmp)
+    for _ci in range(1, len(_comps)):
+        _b2.edges.new((_comps[0][0], _comps[_ci][0]))
+    _b2.to_mesh(_smesh)
+    _b2.free()
+
+    _sobj = bpy.data.objects.new("QA_StylizedGirl", _smesh)
+    scene.collection.objects.link(_sobj)
+    bpy.context.view_layer.update()
+
+    _old_body = props.body_mesh
+    _old_eye_mode = props.eye_mode
+    _old_teeth_mode = props.teeth_mode
+    _old_tongue = props.tongue_mesh
+    try:
+        props.body_mesh = _sobj
+        props.eye_mode = "NONE"
+        props.teeth_mode = "NONE"
+        props.tongue_mesh = None
+        markers.clear_all_markers()
+        ok_sty, msg_sty = markers.auto_place_all_markers(bpy.context)
+        check(ok_sty, f"Stylized A-Pose Auto-Place All succeeded: {msg_sty}")
+
+        _stree = markers.build_world_bvhtree(_sobj)
+        _interior_keys = ("neck", "spine_root", "shoulder_l", "elbow_l", "wrist_l", "hip_l", "knee_l", "ankle_l")
+        _outside_joints = []
+        for _jk in _interior_keys:
+            _jp = markers.get_marker_pos(_jk)
+            if _jp is None:
+                _outside_joints.append(f"{_jk}=None")
+                continue
+            _yp, _, _, _ = _stree.ray_cast(_jp, _Vec((0, 1, 0)), 0.5)
+            _yn, _, _, _ = _stree.ray_cast(_jp, _Vec((0, -1, 0)), 0.5)
+            _xp, _, _, _ = _stree.ray_cast(_jp, _Vec((1, 0, 0)), 0.5)
+            _xn, _, _, _ = _stree.ray_cast(_jp, _Vec((-1, 0, 0)), 0.5)
+            if not ((_yp is not None and _yn is not None) or (_xp is not None and _xn is not None)):
+                _outside_joints.append(f"{_jk}=({_jp.x/_H:+.3f}H,{_jp.z/_H:.3f}H)")
+        check(len(_outside_joints) == 0, f"All 8 stylized A-pose interior joints strictly inside mesh (outside={_outside_joints})")
+
+        _sh_p = markers.get_marker_pos("shoulder_l")
+        _el_p = markers.get_marker_pos("elbow_l")
+        _hip_p = markers.get_marker_pos("hip_l")
+        check(
+            _sh_p is not None and 0.055 * _H <= _sh_p.x <= 0.100 * _H and 0.675 * _H <= _sh_p.z <= 0.745 * _H,
+            f"Stylized shoulder_l inside deltoid (NOT mid-bicep): ({_sh_p.x/_H:+.3f}H, {_sh_p.z/_H:.3f}H)",
+        )
+        check(
+            _el_p is not None and (_el_p - _Vec((0.145 * _H, 0.008 * _H, 0.59 * _H))).length < 0.045,
+            f"Stylized elbow_l accurate to elbow hinge: ({_el_p.x/_H:+.3f}H, {_el_p.z/_H:.3f}H)",
+        )
+        check(
+            _hip_p is not None and 0.025 * _H <= _hip_p.x <= 0.075 * _H,
+            f"Stylized hip_l inside upper thigh (NOT floating beside hip!): x={_hip_p.x/_H:+.3f}H",
+        )
+        # Verify marker_overlay & active selection helper work cleanly
+        from blendcap.autorig import marker_overlay
+        _sel_obj = markers.select_marker_by_key(bpy.context, "shoulder_l")
+        check(
+            _sel_obj is not None and markers.get_active_marker_key(bpy.context) == "shoulder_l"
+            and markers.get_marker_key_of(_sel_obj) == "shoulder_l"
+            and callable(marker_overlay.ensure_marker_overlay_registered),
+            "Active marker selection & overlay helpers work cleanly",
+        )
+    finally:
+        props.body_mesh = _old_body
+        props.eye_mode = _old_eye_mode
+        props.teeth_mode = _old_teeth_mode
+        props.tongue_mesh = _old_tongue
+        markers.clear_all_markers()
+        bpy.data.objects.remove(_sobj, do_unlink=True)
+        bpy.data.meshes.remove(_smesh, do_unlink=True)
+
     # Summary
     print("\n==========================================")
     if FAILURES:

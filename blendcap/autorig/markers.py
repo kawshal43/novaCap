@@ -145,16 +145,37 @@ def get_marker_obj(key: str, scene: Optional[bpy.types.Scene] = None) -> Optiona
     return obj
 
 
+def get_marker_key_of(obj: Optional[bpy.types.Object]) -> Optional[str]:
+    """Return marker key for any NC_MKR_* object (supports both custom property and legacy object name)."""
+    if obj is None:
+        return None
+    mk = obj.get("novacap_marker_key")
+    if mk:
+        return str(mk)
+    if obj.name.startswith(MARKER_PREFIX):
+        return obj.name[len(MARKER_PREFIX):]
+    return None
+
+
 def get_active_marker_key(context) -> Optional[str]:
-    """Return the marker_key of the currently active/selected Smart Marker in the 3D Viewport, or None."""
+    """Return the marker_key of the currently selected/active Smart Marker in the 3D Viewport, or None."""
     if context is None:
         return None
+    sel_objs = list(getattr(context, "selected_objects", ()))
+    sel_ptrs = {o.as_pointer() for o in sel_objs if o is not None}
     act = getattr(context, "active_object", None)
-    if act is not None and act.get("novacap_marker_key"):
-        return str(act["novacap_marker_key"])
-    for o in getattr(context, "selected_objects", ()):
-        if o is not None and o.get("novacap_marker_key"):
-            return str(o["novacap_marker_key"])
+    if act is not None:
+        mk = get_marker_key_of(act)
+        if mk and (not sel_ptrs or act.as_pointer() in sel_ptrs):
+            try:
+                if act.select_get():
+                    return mk
+            except Exception:
+                return mk
+    for o in sel_objs:
+        mk = get_marker_key_of(o)
+        if mk:
+            return mk
     return None
 
 
@@ -169,12 +190,11 @@ def select_marker_by_key(context, key: str) -> Optional[bpy.types.Object]:
     safe_deselect_all(context)
     obj.select_set(True)
     context.view_layer.objects.active = obj
-    # Redraw 3D viewports so highlight ring + floating name pill appear immediately
+    # Ensure 3D overlay is registered & redraw 3D viewports so highlight ring + floating name pill appear immediately
     try:
-        for win in context.window_manager.windows:
-            for area in win.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
+        from .marker_overlay import ensure_marker_overlay_registered, tag_view3d_redraw
+        ensure_marker_overlay_registered()
+        tag_view3d_redraw(context)
     except Exception:
         pass
     return obj
@@ -715,6 +735,76 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     def _slice_pts(z0: float, z1: float, x_lo: float = -1e9, x_hi: float = 1e9) -> List[Vector]:
         return [p for p in pts if z0 <= p.z <= z1 and x_lo <= p.x <= x_hi]
 
+    # --- Resolution-Independent 2D Front-Projection BVH Silhouette Helpers ---
+    # Casting opposing front/back Y-rays through the body BVH gives exact solid vs empty-air
+    # intervals at any (x, z) — 100% immune to mesh density, stylized proportions, A-pose arms,
+    # and hanging hands beside the hips/thighs!
+    y_front_ray = b_min.y - 0.15 * H
+    y_back_ray = b_max.y + 0.15 * H
+    y_ray_dist = max(0.4 * H, (b_max.y - b_min.y) + 0.35 * H)
+
+    def _bvh_solid_at(x: float, z: float) -> Tuple[bool, float, float, float]:
+        """Return (is_solid, y_center, y_front, y_back) along the front-to-back Y line at (x, z)."""
+        hf, _, _, _ = tree.ray_cast(Vector((x, y_front_ray, z)), Vector((0.0, 1.0, 0.0)), y_ray_dist)
+        if hf is None:
+            return False, 0.0, 0.0, 0.0
+        hb, _, _, _ = tree.ray_cast(Vector((x, y_back_ray, z)), Vector((0.0, -1.0, 0.0)), y_ray_dist)
+        if hb is None or hb.y < hf.y - 1e-4:
+            return False, 0.0, 0.0, 0.0
+        return True, 0.5 * (hf.y + hb.y), hf.y, hb.y
+
+    def _first_solid_interval_x(
+        z: float,
+        start_x: float,
+        max_x: float,
+        step_x: float,
+    ) -> Optional[Tuple[float, float, float]]:
+        """Walk outward in +X from start_x and return (x_in, x_out, y_center) of the FIRST solid interval.
+
+        Stops immediately at the VERY FIRST empty-air gap after entering solid mesh, making it
+        mathematically impossible for torso or leg measurements to ever jump across empty air to an arm or hand!
+        """
+        in_solid = False
+        x_in = start_x
+        x_out = start_x
+        y_sum = 0.0
+        y_cnt = 0
+        x = start_x
+        while x <= max_x + 1e-6:
+            solid, yc, _, _ = _bvh_solid_at(x, z)
+            if solid:
+                if not in_solid:
+                    in_solid = True
+                    x_in = x
+                x_out = x
+                y_sum += yc
+                y_cnt += 1
+            elif in_solid:
+                break
+            x += step_x
+        if y_cnt == 0:
+            return None
+        return x_in, x_out, y_sum / y_cnt
+
+    def _ensure_point_inside_mesh(p: Vector, inset: float = 0.014) -> Vector:
+        """Guarantee an interior joint marker NEVER floats in empty air outside the body mesh."""
+        solid, yc, yf, yb = _bvh_solid_at(p.x, p.z)
+        if solid:
+            # Keep point strictly inside front/back skin bounds
+            margin = min(0.004 * H, 0.20 * max(0.0, yb - yf))
+            if yf + margin <= p.y <= yb - margin:
+                return p
+            return Vector((p.x, yc, p.z))
+        # Point fell in empty air -> pull directly onto nearest mesh surface and push inward!
+        loc, norm, _, _ = tree.find_nearest(p)
+        if loc is None:
+            return p
+        inward = loc - norm.normalized() * (inset * H) if norm is not None and norm.length > 1e-6 else loc
+        solid2, yc2, _, _ = _bvh_solid_at(inward.x, inward.z)
+        if solid2:
+            return Vector((inward.x, yc2, inward.z))
+        return center_point_in_mesh_y(tree, inward, span=0.20 * H)
+
     # --- 1. Head Top, Eyes, Chin, Neck ---
     eye_l, eye_r = compute_eye_centers_from_meshes(props, mid_x)
     split_z, up_teeth_c, lo_teeth_c = compute_teeth_split_z(props)
@@ -728,34 +818,49 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
             max(p.z for p in top_slice),
         ))
 
-    # Find narrowest X-width band in upper 68%..90% height (works for BOTH realistic 8-head AND stylized big-head characters!)
-    neck_z_lo = base_z + 0.68 * H
+    # Find narrowest continuous neck band in upper 66%..90% height (works for BOTH realistic 8-head AND stylized big-head!)
+    neck_z_lo = base_z + 0.66 * H
     neck_z_hi = base_z + 0.90 * H
     if eye_l is not None:
         neck_z_hi = min(neck_z_hi, eye_l.z - 0.035 * H)
     if neck_z_hi <= neck_z_lo + 0.03 * H:
-        neck_z_lo = base_z + 0.64 * H
+        neck_z_lo = base_z + 0.62 * H
         neck_z_hi = base_z + 0.89 * H
 
-    best_neck_z = base_z + 0.82 * H
-    best_neck_w = 1e9
-    best_neck_y = head_top_p.y
-    for k in range(30):
-        zk = neck_z_lo + (neck_z_hi - neck_z_lo) * (k / 29.0)
-        sl = _slice_pts(zk - 0.008 * H, zk + 0.008 * H, mid_x - 0.14 * H, mid_x + 0.14 * H)
-        if len(sl) >= 6:
-            w = max(p.x for p in sl) - min(p.x for p in sl)
-            if w < best_neck_w:
-                best_neck_w = w
-                best_neck_z = zk
-                best_neck_y = sum(p.y for p in sl) / len(sl)
+    neck_samples: List[Tuple[float, float, float]] = []  # (z, half_w, y_center)
+    for k in range(32):
+        zk = neck_z_lo + (neck_z_hi - neck_z_lo) * (k / 31.0)
+        iv = _first_solid_interval_x(zk, mid_x, mid_x + 0.14 * H, step_x=0.003 * H)
+        if iv is not None:
+            neck_samples.append((zk, iv[1] - mid_x, iv[2]))
+    if neck_samples:
+        min_nw = min(s[1] for s in neck_samples)
+        # Collect the full narrow neck cylinder (within 14% of narrowest neck radius) and place neck
+        # cleanly at its lower-middle (base of neck above collarbones, never colliding with the chin!)
+        narrow_band = [s for s in neck_samples if s[1] <= min_nw * 1.14 + 0.003 * H]
+        # Keep the longest contiguous Z run containing the narrowest slice
+        min_idx = min(range(len(neck_samples)), key=lambda i: neck_samples[i][1])
+        z_min_w = neck_samples[min_idx][0]
+        # Filter narrow_band to slices within 0.07*H of the narrowest slice
+        near_narrow = [s for s in narrow_band if abs(s[0] - z_min_w) <= 0.07 * H]
+        if near_narrow:
+            nz_bot = min(s[0] for s in near_narrow)
+            nz_top = max(s[0] for s in near_narrow)
+            best_neck_z = nz_bot + 0.38 * (nz_top - nz_bot)
+            best_neck_y = sum(s[2] for s in near_narrow) / len(near_narrow)
+        else:
+            best_neck_z = neck_samples[min_idx][0]
+            best_neck_y = neck_samples[min_idx][2]
+    else:
+        best_neck_z = base_z + 0.82 * H
+        best_neck_y = head_top_p.y
     neck_p = center_point_in_mesh_y(tree, Vector((mid_x, best_neck_y, best_neck_z)), span=0.25 * H)
 
     # Chin: lowest forward (-Y) point on face just above neck
-    chin_z_est = best_neck_z + 0.025 * H
+    chin_z_est = best_neck_z + 0.028 * H
     if lo_teeth_c is not None:
         chin_z_est = lo_teeth_c.z - 0.025 * H
-    chin_band = _slice_pts(best_neck_z - 0.005 * H, chin_z_est + 0.028 * H, mid_x - 0.025 * H, mid_x + 0.025 * H)
+    chin_band = _slice_pts(best_neck_z + 0.005 * H, chin_z_est + 0.028 * H, mid_x - 0.025 * H, mid_x + 0.025 * H)
     if chin_band:
         front_pt = min(chin_band, key=lambda p: p.y)
         chin_p = Vector((mid_x, front_pt.y, min(front_pt.z, chin_z_est + 0.008 * H)))
@@ -784,120 +889,85 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     if crotch_hits:
         crotch_z = min(crotch_hits)
     else:
-        # Fallback slice scan (tight centerline tolerance to ignore inner thighs)
         crotch_z = base_z + 0.47 * H
         for k in range(34):
             zk = base_z + (0.34 + 0.24 * k / 33.0) * H
-            center_hits = _slice_pts(zk - 0.008 * H, zk + 0.008 * H, mid_x - 0.008 * H, mid_x + 0.008 * H)
-            if len(center_hits) >= 10:
+            solid_c, _, _, _ = _bvh_solid_at(mid_x, zk)
+            if solid_c:
                 crotch_z = zk
                 break
-    pelvis_z = crotch_z + 0.042 * H
-    pelvis_sl = _slice_pts(pelvis_z - 0.02 * H, pelvis_z + 0.02 * H, mid_x - 0.12 * H, mid_x + 0.12 * H)
-    pelvis_y = sum(p.y for p in pelvis_sl) / len(pelvis_sl) if pelvis_sl else neck_p.y
-    spine_root_p = center_point_in_mesh_y(tree, Vector((mid_x, pelvis_y, pelvis_z)), span=0.35 * H)
+    pelvis_z = crotch_z + 0.052 * H
+    pelvis_iv = _first_solid_interval_x(pelvis_z, mid_x, mid_x + 0.16 * H, step_x=0.004 * H)
+    pelvis_y = pelvis_iv[2] if pelvis_iv is not None else neck_p.y
+    spine_root_p = _ensure_point_inside_mesh(
+        center_point_in_mesh_y(tree, Vector((mid_x, pelvis_y, pelvis_z)), span=0.35 * H)
+    )
 
-    # --- Contiguous Bottom-Up Left Leg Isolation (100% Immune to Hanging A-Pose Hands & Forearms!) ---
-    # Hands/arms NEVER sit at the ankle, so we start at the foot/ankle and walk UPWARD slice-by-slice,
-    # splitting off any separate outer X cluster (hanging forearm/hand) across empty air gaps!
-    def _keep_inner_leg_cluster(slice_pts: List[Vector], prev_cx: float, max_gap: float) -> List[Vector]:
-        if len(slice_pts) < 4:
-            return slice_pts
-        xs_sorted = sorted(slice_pts, key=lambda p: p.x)
-        clusters: List[List[Vector]] = [[xs_sorted[0]]]
-        for p in xs_sorted[1:]:
-            if p.x - clusters[-1][-1].x > max_gap:
-                clusters.append([p])
-            else:
-                clusters[-1].append(p)
-        if len(clusters) == 1:
-            return clusters[0]
-        # Pick the cluster whose X-center is closest to the continuous leg track (never jumps to outer hand!)
-        return min(
-            clusters,
-            key=lambda cl: abs(0.5 * (cl[0].x + cl[-1].x) - prev_cx),
-        )
+    # --- 2b. BVH Silhouette-Isolated Left Leg (Hip, Knee, Ankle, Toe) ---
+    # Because `_first_solid_interval_x` walks outward from mid_x and STOPS at the VERY FIRST
+    # empty-air gap after the pelvis/leg, hanging hands/wrists/forearms beside the hips can
+    # NEVER hijack hip_l, knee_l, or ankle_l!
+    hip_z = crotch_z + 0.022 * H
+    hip_pelvis_iv = _first_solid_interval_x(hip_z, mid_x, mid_x + 0.16 * H, step_x=0.003 * H)
+    hip_outer_x = hip_pelvis_iv[1] if hip_pelvis_iv is not None else (mid_x + 0.095 * H)
 
-    foot_seed = [
-        p for p in pts
-        if mid_x + 0.002 * H < p.x <= mid_x + 0.18 * H
-        and p.z <= base_z + 0.14 * H
-    ]
-    if foot_seed:
-        leg_x_lo = min(p.x for p in foot_seed)
-        leg_x_hi = max(p.x for p in foot_seed)
-        leg_cx = 0.5 * (leg_x_lo + leg_x_hi)
+    # Also measure exact upper-thigh cross-section just below crotch for anatomical femur centerline
+    thigh_iv = _first_solid_interval_x(crotch_z - 0.032 * H, mid_x + 0.002 * H, mid_x + 0.16 * H, step_x=0.003 * H)
+    if thigh_iv is not None:
+        thigh_cx = 0.5 * (thigh_iv[0] + thigh_iv[1])
+        hip_y_seed = thigh_iv[2]
+        leg_max_x_seen = max(hip_outer_x, thigh_iv[1])
     else:
-        leg_x_lo = mid_x + 0.015 * H
-        leg_x_hi = mid_x + 0.10 * H
-        leg_cx = mid_x + 0.055 * H
-
-    leg_pts: List[Vector] = list(foot_seed)
-    n_leg_steps = 22
-    z_leg_bot = base_z + 0.14 * H
-    z_leg_top = crotch_z + 0.035 * H
-    dz_leg = max(0.008 * H, (z_leg_top - z_leg_bot) / n_leg_steps)
-    cur_x_lo, cur_x_hi, cur_cx = leg_x_lo, leg_x_hi, leg_cx
-    leg_max_x_seen = leg_x_hi
-
-    for si in range(n_leg_steps):
-        za = z_leg_bot + si * dz_leg
-        zb = za + dz_leg
-        # Corridor tightly tracks the continuous leg upward (capped well inside hanging A-pose arms!)
-        band = [
-            p for p in pts
-            if za <= p.z <= zb
-            and max(mid_x + 0.002 * H, cur_x_lo - 0.035 * H) <= p.x <= min(mid_x + 0.165 * H, cur_x_hi + 0.045 * H)
-        ]
-        if band:
-            band = _keep_inner_leg_cluster(band, cur_cx, max_gap=0.022 * H)
-            leg_pts.extend(band)
-            cur_x_lo = min(p.x for p in band)
-            cur_x_hi = max(p.x for p in band)
-            cur_cx = 0.5 * (cur_x_lo + cur_x_hi)
-            if cur_x_hi > leg_max_x_seen:
-                leg_max_x_seen = cur_x_hi
-
-    # Hip (L): centered inside upper thigh just below crotch (NEVER pulled outward by forearms!)
-    hip_x = min(mid_x + 0.11 * H, max(mid_x + 0.028 * H, leg_cx))
-    upper_thigh = [p for p in leg_pts if crotch_z - 0.06 * H <= p.z <= crotch_z + 0.015 * H]
-    if upper_thigh:
-        hip_x = 0.5 * (min(p.x for p in upper_thigh) + max(p.x for p in upper_thigh))
-        hip_y_seed = 0.5 * (min(p.y for p in upper_thigh) + max(p.y for p in upper_thigh))
-    else:
+        thigh_cx = mid_x + 0.52 * (hip_outer_x - mid_x)
         hip_y_seed = spine_root_p.y
-    hip_l_p = center_point_in_mesh_y(tree, Vector((hip_x, hip_y_seed, crotch_z + 0.020 * H)), span=0.25 * H)
+        leg_max_x_seen = hip_outer_x
 
-    # Ankle: narrowest band of isolated +X leg between 3.5% and 8.5% height
-    ankle_z = base_z + 0.046 * H
+    # Clamp hip_x cleanly inside the pelvis/upper thigh (never floating in empty space!)
+    hip_x = min(hip_outer_x - 0.018 * H, max(mid_x + 0.026 * H, thigh_cx))
+    if hip_x <= mid_x + 0.015 * H:
+        hip_x = mid_x + 0.50 * (hip_outer_x - mid_x)
+    hip_l_p = _ensure_point_inside_mesh(
+        center_point_in_mesh_y(tree, Vector((hip_x, hip_y_seed, hip_z)), span=0.25 * H)
+    )
+
+    # Ankle: narrowest FIRST-solid leg interval in 4.5%..11.5% height (cleanly above the wider foot!)
+    ankle_z = base_z + 0.052 * H
     best_ank_w = 1e9
-    ankle_x = hip_x
-    ankle_y = spine_root_p.y
-    for k in range(14):
-        zk = base_z + (0.035 + 0.050 * k / 13.0) * H
-        sl = [p for p in leg_pts if zk - 0.007 * H <= p.z <= zk + 0.007 * H]
-        if len(sl) >= 6:
-            w = max(p.x for p in sl) - min(p.x for p in sl)
-            if w < best_ank_w:
+    ankle_x = hip_l_p.x
+    ankle_y = hip_l_p.y
+    for k in range(18):
+        zk = base_z + (0.044 + 0.072 * k / 17.0) * H
+        iv = _first_solid_interval_x(zk, mid_x + 0.002 * H, mid_x + 0.18 * H, step_x=0.003 * H)
+        if iv is not None:
+            w = iv[1] - iv[0]
+            if w >= 0.010 * H and w < best_ank_w:
                 best_ank_w = w
                 ankle_z = zk
-                ankle_x = 0.5 * (min(p.x for p in sl) + max(p.x for p in sl))
-                ankle_y = 0.5 * (min(p.y for p in sl) + max(p.y for p in sl))
-    ankle_l_p = Vector((ankle_x, ankle_y, ankle_z))
+                ankle_x = 0.5 * (iv[0] + iv[1])
+                ankle_y = iv[2]
+                if iv[1] > leg_max_x_seen:
+                    leg_max_x_seen = iv[1]
+    ankle_l_p = _ensure_point_inside_mesh(Vector((ankle_x, ankle_y, ankle_z)))
 
-    # Knee: midpoint between hip and ankle + slight upward patella offset, strictly inside isolated leg!
-    knee_z = 0.50 * (hip_l_p.z + ankle_l_p.z) + 0.022 * H
-    knee_sl = [p for p in leg_pts if knee_z - 0.022 * H <= p.z <= knee_z + 0.022 * H]
-    if knee_sl:
-        kx = 0.5 * (min(p.x for p in knee_sl) + max(p.x for p in knee_sl))
-        ky = 0.5 * (min(p.y for p in knee_sl) + max(p.y for p in knee_sl)) - 0.005 * H
+    # Knee: midpoint between hip and ankle + slight upward patella offset, strictly inside FIRST-solid leg!
+    knee_z = 0.50 * (hip_l_p.z + ankle_l_p.z) + 0.020 * H
+    knee_iv = _first_solid_interval_x(knee_z, mid_x + 0.002 * H, mid_x + 0.18 * H, step_x=0.003 * H)
+    if knee_iv is not None:
+        kx = 0.5 * (knee_iv[0] + knee_iv[1])
+        ky = knee_iv[2] - 0.004 * H
+        if knee_iv[1] > leg_max_x_seen:
+            leg_max_x_seen = knee_iv[1]
     else:
-        kx, ky = 0.5 * (hip_l_p.x + ankle_l_p.x), ankle_l_p.y - 0.005 * H
-    knee_l_p = center_point_in_mesh_y(tree, Vector((kx, ky, knee_z)), span=0.18 * H)
+        kx, ky = 0.5 * (hip_l_p.x + ankle_l_p.x), ankle_l_p.y - 0.004 * H
+    knee_l_p = _ensure_point_inside_mesh(center_point_in_mesh_y(tree, Vector((kx, ky, knee_z)), span=0.18 * H))
     knee_l_p.y -= 0.004 * H
 
-    # Toe: forward-most (-Y) foot points near floor
-    foot_sl = [p for p in leg_pts if p.z <= ankle_z + 0.01 * H]
+    # Toe: forward-most (-Y) foot points near floor around ankle_x
+    foot_sl = [
+        p for p in pts
+        if p.z <= ankle_z + 0.012 * H
+        and max(mid_x + 0.002 * H, ankle_l_p.x - 0.06 * H) <= p.x <= ankle_l_p.x + 0.07 * H
+    ]
     if foot_sl:
         min_fy = min(p.y for p in foot_sl)
         toe_pts = [p for p in foot_sl if p.y <= min_fy + 0.045 * H]
@@ -909,31 +979,107 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     else:
         toe_l_p = Vector((ankle_l_p.x, ankle_l_p.y - 0.08 * H, base_z + 0.012 * H))
 
-    # --- 3. Arms: Shoulder (L), Elbow (L), Wrist (L) & 5 Fingers (L) ---
-    # Works accurately for T-pose, A-pose, Arms-Down AND stylized big-head characters with zero torso/thigh leakage!
+    # --- 3. Arms: Armpit-Detected Shoulder (L), Elbow (L), Wrist (L) & 5 Fingers (L) ---
+    # Works accurately for T-pose, A-pose, Steep-A-pose, Arms-Down, AND stylized slim-torso characters!
     max_arm_x = b_max.x
     arm_span_x = max_arm_x - mid_x
     torso_h = max(0.14 * H, neck_p.z - crotch_z)
 
-    # Measure ribcage half-width cleanly in the true torso band (relative to crotch->neck, not fixed % of H!)
-    chest_sl = _slice_pts(
-        crotch_z + 0.45 * torso_h,
-        crotch_z + 0.72 * torso_h,
-        mid_x,
-        mid_x + 0.16 * H,
-    )
-    torso_half_w = max((p.x - mid_x for p in chest_sl), default=0.085 * H)
-    shoulder_x = mid_x + min(max(torso_half_w * 0.96, 0.065 * H), 0.130 * H)
+    # Scan continuous torso outer edge from waist up to neck base (stops at the underarm air gap!)
+    torso_profile: List[Tuple[float, float, float]] = []  # (z, edge_x_rel, y_center)
+    z_scan_lo = crotch_z + 0.25 * torso_h
+    z_scan_hi = neck_p.z - 0.01 * torso_h
+    n_tscan = 30
+    for k in range(n_tscan):
+        zk = z_scan_lo + (z_scan_hi - z_scan_lo) * (k / max(1, n_tscan - 1))
+        iv = _first_solid_interval_x(zk, mid_x, mid_x + 0.28 * H, step_x=0.003 * H)
+        if iv is not None:
+            torso_profile.append((zk, iv[1] - mid_x, iv[2]))
 
-    # Shoulder joint sits inside upper deltoid near shoulder_x (strictly upper-chest Z band!)
-    sh_band = _slice_pts(neck_p.z - 0.30 * torso_h, neck_p.z + 0.04 * torso_h, shoulder_x - 0.020 * H, shoulder_x + 0.022 * H)
-    if sh_band:
-        sh_z = max(p.z for p in sh_band) - 0.026 * H
-        sh_y = sum(p.y for p in sh_band) / len(sh_band)
+    # Walk UPWARD from the narrowest waist slice along the ribcage wall until the exact ARMPIT JUMP
+    # (where the underarm air gap closes and the continuous silhouette suddenly jumps outward onto the arm!).
+    rib_half_w: Optional[float] = None
+    armpit_z: Optional[float] = None
+    if len(torso_profile) >= 6:
+        # Find narrowest waist slice in the lower-middle 25%..65% of torso height
+        waist_cands = [
+            i for i, (z, _, _) in enumerate(torso_profile)
+            if crotch_z + 0.25 * torso_h <= z <= crotch_z + 0.65 * torso_h
+        ]
+        waist_idx = min(waist_cands, key=lambda i: torso_profile[i][1]) if waist_cands else 0
+        for i in range(max(1, waist_idx + 1), len(torso_profile)):
+            z_cur, e_cur, _ = torso_profile[i]
+            z_prev, e_prev, _ = torso_profile[i - 1]
+            # Stop searching once we enter the narrow neck taper above 92% torso height
+            if z_cur > crotch_z + 0.92 * torso_h:
+                break
+            if (e_cur - e_prev) >= 0.018 * H and e_cur >= e_prev * 1.20:
+                rib_half_w = e_prev
+                armpit_z = 0.5 * (z_prev + z_cur)
+                break
+
+    if rib_half_w is None:
+        # Fallback if arms are fused flush with torso: 80th percentile of mid-ribcage width
+        mid_rib = [e for z, e, _ in torso_profile if crotch_z + 0.45 * torso_h <= z <= crotch_z + 0.72 * torso_h]
+        if mid_rib:
+            mid_rib.sort()
+            rib_half_w = mid_rib[min(len(mid_rib) - 1, int(0.80 * len(mid_rib)))]
+        else:
+            rib_half_w = 0.075 * H
+    rib_half_w = min(max(rib_half_w, 0.048 * H), 0.115 * H)
+    rib_outer_x = mid_x + rib_half_w
+
+    # Cross-check / refine armpit Z via upward vertical BVH rays just outside the ribcage wall!
+    armpit_ray_hits: List[float] = []
+    for dx_frac in (0.012, 0.020, 0.028):
+        rx = rib_outer_x + dx_frac * H
+        for dy_frac in (-0.012, 0.0, 0.012):
+            hit, _, _, _ = tree.ray_cast(
+                Vector((rx, neck_p.y + dy_frac * H, crotch_z + 0.35 * torso_h)),
+                Vector((0.0, 0.0, 1.0)),
+                torso_h * 0.78,
+            )
+            if hit is not None and crotch_z + 0.50 * torso_h <= hit.z <= neck_p.z - 0.04 * torso_h:
+                armpit_ray_hits.append(hit.z)
+    if armpit_ray_hits:
+        ray_armpit_z = max(armpit_ray_hits)  # highest roof of the underarm arch = true axilla apex!
+        armpit_z = ray_armpit_z if armpit_z is None else 0.5 * (armpit_z + ray_armpit_z)
+    if armpit_z is None:
+        armpit_z = neck_p.z - 0.24 * torso_h
+
+    # Anatomical shoulder ball joint (glenohumeral pivot) sits right outside the ribcage wall inside the deltoid cap!
+    shoulder_x = rib_outer_x + 0.014 * H
+    # Raycast downward onto the top of the shoulder/deltoid at shoulder_x to find exact shoulder_top_z
+    sh_top_hits: List[float] = []
+    for dy_frac in (-0.015, 0.0, 0.015):
+        hit, _, _, _ = tree.ray_cast(
+            Vector((shoulder_x, neck_p.y + dy_frac * H, neck_p.z + 0.06 * H)),
+            Vector((0.0, 0.0, -1.0)),
+            0.35 * torso_h + 0.12 * H,
+        )
+        if hit is not None and hit.z > armpit_z + 0.012 * H:
+            sh_top_hits.append(hit.z)
+    if sh_top_hits:
+        shoulder_top_z = max(sh_top_hits)
     else:
-        sh_z = neck_p.z - 0.14 * torso_h
-        sh_y = neck_p.y
-    shoulder_l_p = center_point_in_mesh_y(tree, Vector((shoulder_x, sh_y, sh_z)), span=0.22 * H)
+        shoulder_top_z = neck_p.z - 0.05 * torso_h
+
+    # Center shoulder vertically between armpit apex and deltoid top surface (works for T-pose, A-pose & Arms-Down!)
+    sh_z = 0.50 * (armpit_z + shoulder_top_z)
+    sh_z = min(shoulder_top_z - 0.015 * H, max(armpit_z + 0.012 * H, sh_z))
+    sh_solid, sh_yc, _, _ = _bvh_solid_at(shoulder_x, sh_z)
+    if not sh_solid:
+        # On very steeply sloped stylized shoulders, step slightly inward toward the ribcage wall
+        for pull in (0.005, 0.010, 0.016):
+            cand_x = shoulder_x - pull * H
+            ok_s, yc_s, _, _ = _bvh_solid_at(cand_x, sh_z)
+            if ok_s:
+                shoulder_x, sh_yc, sh_solid = cand_x, yc_s, True
+                break
+    sh_y = sh_yc if sh_solid else neck_p.y
+    shoulder_l_p = _ensure_point_inside_mesh(
+        center_point_in_mesh_y(tree, Vector((shoulder_x, sh_y, sh_z)), span=0.22 * H)
+    )
 
     # Find actual fingertip (for T/A-pose: max +X point outside leg width -> NEVER touches thigh!)
     if arm_span_x > 0.22 * H:
@@ -958,25 +1104,27 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
     arm_len = max(0.18 * H, arm_vec.length)
     arm_dir = arm_vec.normalized()
 
-    # Strictly isolate ONLY vertices inside the arm tube (cylinder around shoulder -> fingertip)!
+    # Strictly isolate ONLY vertices inside the arm tube (cylinder around true shoulder -> fingertip)!
     arm_pts = []
-    tube_r = 0.095 * H
+    tube_r = 0.072 * H
     for p in pts:
-        if p.x < shoulder_x - 0.015 * H:
+        if p.x < shoulder_x - 0.010 * H:
             continue
         rel = p - shoulder_l_p
         t = rel.dot(arm_dir)
+        if t > 0.14 * arm_len and p.x < rib_outer_x + 0.008 * H:
+            continue
         if -0.01 * H <= t <= arm_len + 0.01 * H:
             perp = (rel - arm_dir * t).length
             if perp <= tube_r:
                 arm_pts.append(p)
 
-    # Hand is ~23%..26% of shoulder->fingertip length; scan narrowest wrist constriction in 68%..79%!
+    # Hand is ~23%..26% of shoulder->fingertip length; scan narrowest wrist constriction in 68%..80%!
     wrist_t = 0.74 * arm_len
     best_wrist_rad = 1e9
     best_wrist_c = shoulder_l_p + arm_dir * wrist_t
-    for k in range(14):
-        tk = (0.68 + 0.11 * k / 13.0) * arm_len
+    for k in range(15):
+        tk = (0.68 + 0.12 * k / 14.0) * arm_len
         sl = [p for p in arm_pts if abs((p - shoulder_l_p).dot(arm_dir) - tk) <= 0.010 * H]
         if len(sl) >= 6:
             c = sum(sl, Vector((0, 0, 0))) / len(sl)
@@ -985,19 +1133,20 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
                 best_wrist_rad = rad
                 wrist_t = tk
                 best_wrist_c = c
-    wrist_l_p = best_wrist_c
+    wrist_l_p = _ensure_point_inside_mesh(best_wrist_c, inset=0.008)
 
-    # Refine arm axis strictly along shoulder -> wrist for clean elbow placement
+    # Refine arm axis strictly along true shoulder -> wrist for clean anatomical elbow placement!
     sw_vec = wrist_l_p - shoulder_l_p
     sw_len = max(0.12 * H, sw_vec.length)
     sw_dir = sw_vec.normalized()
-    elbow_t = 0.49 * sw_len
+    elbow_t = 0.48 * sw_len
     elbow_sl = [p for p in arm_pts if abs((p - shoulder_l_p).dot(sw_dir) - elbow_t) <= 0.016 * H]
     if elbow_sl:
         elbow_l_p = sum(elbow_sl, Vector((0, 0, 0))) / len(elbow_sl)
         elbow_l_p.y += 0.004 * H
     else:
-        elbow_l_p = shoulder_l_p.lerp(wrist_l_p, 0.49) + Vector((0, 0.004 * H, 0))
+        elbow_l_p = shoulder_l_p.lerp(wrist_l_p, 0.48) + Vector((0, 0.004 * H, 0))
+    elbow_l_p = _ensure_point_inside_mesh(elbow_l_p, inset=0.010)
 
     # --- 4. 5 Fingers on Left Hand (Topological Tube Separation + Mesh Snap!) ---
     # Recompute hand axis from wrist to fingertip for exact palm alignment!
@@ -1304,6 +1453,13 @@ def auto_place_all_markers(context) -> Tuple[bool, str]:
         set_marker(scene, "eye_r", eye_r, char_height=H, mirror=False, mid_x=mid_x)
 
     props.status_message = f"Placed {count_markers()} Smart Markers (H={H:.2f}m). Adjust any marker or click Generate Rig."
+    # Ensure 3D overlay is registered & redraw all 3D viewports immediately!
+    try:
+        from .marker_overlay import ensure_marker_overlay_registered, tag_view3d_redraw
+        ensure_marker_overlay_registered()
+        tag_view3d_redraw(context)
+    except Exception:
+        pass
     return True, props.status_message
 
 
