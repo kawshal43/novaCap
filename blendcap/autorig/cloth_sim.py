@@ -54,6 +54,8 @@ _CLOTH_EXCLUDE_KEYWORDS = (
     "eye", "eyeball", "cornea", "iris", "pupil", "sclera", "tear", "occlusion", "oem3d",
     "lash", "eyelash", "brow", "eyebrow", "teeth", "tooth", "dental", "gum", "tongue",
     "hair", "bang", "ponytail", "pigtail", "braid", "strand", "scalp", "beard", "mustache",
+    "bra", "underwear", "panties", "briefs", "boxer", "thong", "lingerie", "bikini", "swimsuit",
+    "sock", "socks", "stocking", "tights", "glove", "gloves", "hat", "helmet", "belt",
     "shoe", "boot", "sneaker", "heel", "sandal", "sole", "glass", "earring", "necklace",
     "ring", "watch", "bracelet", "nail", "rig", "armature", "wgt-", "nc_mkr_", "nc_hmkr_",
     "nc_hcurve_", "nc_clothproxy_",
@@ -70,7 +72,7 @@ _GARMENT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 
 _ALL_CLOTH_KEYWORDS: Tuple[str, ...] = tuple(
     kw for kws in _GARMENT_KEYWORDS.values() for kw in kws
-) + ("cloth", "outfit", "garment", "sleeve", "suit", "uniform", "swim", "bikini", "bra", "panties", "underwear")
+) + ("cloth", "outfit", "garment", "sleeve", "suit", "uniform")
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +262,22 @@ def _smoothstep(edge0: float, edge1: float, x: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
+def _match_keywords(name: str, keywords: Sequence[str]) -> bool:
+    """CamelCase + word-token safe keyword match so short words like 'top'/'bra' never false-match 'Retopo'/'Vibrant'."""
+    import re
+    split_cc = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+    nl = name.lower()
+    tokens = set(re.split(r"[^a-z0-9]+", split_cc))
+    for kw in keywords:
+        if len(kw) <= 4:
+            if kw in tokens:
+                return True
+        else:
+            if kw in nl or kw in tokens:
+                return True
+    return False
+
+
 def classify_garment_object(
     obj: bpy.types.Object,
     body_obj: Optional[bpy.types.Object] = None,
@@ -268,7 +286,7 @@ def classify_garment_object(
     nl = obj.name.lower()
     g_type = None
     for gt, kws in _GARMENT_KEYWORDS.items():
-        if any(k in nl for k in kws):
+        if _match_keywords(obj.name, kws):
             g_type = gt
             break
 
@@ -386,8 +404,7 @@ def auto_detect_cloth_objects(context) -> List[bpy.types.Object]:
             continue
         if not obj.visible_get():
             continue
-        nl = obj.name.lower()
-        if any(ek in nl for ek in _CLOTH_EXCLUDE_KEYWORDS):
+        if _match_keywords(obj.name, _CLOTH_EXCLUDE_KEYWORDS):
             continue
         if b_min is not None:
             mn, mx = get_world_bbox(obj)
@@ -399,7 +416,7 @@ def auto_detect_cloth_objects(context) -> List[bpy.types.Object]:
                 continue
             # Skip tiny accessories sitting solely on head/feet unless explicitly named as cloth
             H = max(0.2, b_max.z - b_min.z)
-            is_named_cloth = any(ck in nl for ck in _ALL_CLOTH_KEYWORDS)
+            is_named_cloth = _match_keywords(obj.name, _ALL_CLOTH_KEYWORDS)
             if not is_named_cloth:
                 if (mx.z - mn.z) < 0.08 * H or mn.z > b_min.z + 0.85 * H or mx.z < b_min.z + 0.12 * H:
                     continue
@@ -462,125 +479,178 @@ def auto_paint_cloth_pin_mask(
         return False, "Assign a Body Mesh in Step 1 first.", {}
 
     arm_obj = _resolve_rig(props)
-    lm = _get_rig_landmarks(arm_obj, body_obj)
-    H = lm["H"]
-    waist_z = lm["waist_z"] + float(props.cloth_waist_offset) * H
-    chest_z = lm["chest_z"]
-    crotch_z = lm["crotch_z"]
-    mid_x = lm["mid_x"]
-    mid_y = lm["mid_y"]
+    # CRITICAL: Evaluate body BVH, waist landmarks & dress vertices strictly in REST pose!
+    # (Prevents wrong waist/skin-distance masks when user paints pins while viewing an animated mocap frame!)
+    saved_pose_pos = arm_obj.data.pose_position if (arm_obj and arm_obj.type == "ARMATURE") else None
+    if arm_obj is not None and arm_obj.type == "ARMATURE" and saved_pose_pos != "REST":
+        arm_obj.data.pose_position = "REST"
+        try:
+            context.view_layer.update()
+        except Exception:
+            pass
 
-    # Build BVH of body_mesh (in current world space) to measure exact skin clearance per garment vertex
-    tree = build_world_bvhtree(body_obj)
-    mw = garment_obj.matrix_world
-    verts = garment_obj.data.vertices
-    n_verts = len(verts)
-    if n_verts == 0:
-        return False, f"'{garment_obj.name}' has no vertices.", {}
+    try:
+        lm = _get_rig_landmarks(arm_obj, body_obj)
+        H = lm["H"]
+        waist_z = lm["waist_z"] + float(props.cloth_waist_offset) * H
+        chest_z = lm["chest_z"]
+        crotch_z = lm["crotch_z"]
+        mid_x = lm["mid_x"]
+        mid_y = lm["mid_y"]
 
-    world_pts = [mw @ v.co for v in verts]
-    g_min_z = min(p.z for p in world_pts)
-    g_max_z = max(p.z for p in world_pts)
-    g_h = max(0.04, g_max_z - g_min_z)
+        # Build BVH of body_mesh (in REST world space) to measure exact skin clearance per garment vertex
+        tree = build_world_bvhtree(body_obj)
+        mw = garment_obj.matrix_world
+        verts = garment_obj.data.vertices
+        n_verts = len(verts)
+        if n_verts == 0:
+            return False, f"'{garment_obj.name}' has no vertices.", {}
 
-    # Pin transition band & skin proximity threshold scaled to character height
-    trans_h = max(0.025 * H, float(props.cloth_pin_transition) * 0.14 * H)
-    tight_d = 0.022 * H  # ~3.5 cm on 1.6m character = clearly fitted to skin
-    loose_d = 0.048 * H  # ~7.7 cm = clearly flaring away into open air
+        world_pts = [mw @ v.co for v in verts]
+        g_min_z = min(p.z for p in world_pts)
+        g_max_z = max(p.z for p in world_pts)
+        g_h = max(0.04, g_max_z - g_min_z)
 
-    g_type = item.garment_type
-    weights: List[float] = [0.0] * n_verts
+        # Detect sleeve vertices via rig arm bone groups so fitted long sleeves stay pinned even when
+        # wrists hang below waist height in A-pose!
+        arm_vg_idxs = {
+            g.index for g in garment_obj.vertex_groups
+            if any(k in g.name.lower() for k in ("shoulder", "arm", "forearm", "hand"))
+        }
+        leg_vg_idxs = {
+            g.index for g in garment_obj.vertex_groups
+            if any(k in g.name.lower() for k in ("upleg", "thigh", "leg", "shin", "foot", "knee"))
+        }
 
-    for i, p in enumerate(world_pts):
-        loc, _, _, dist = tree.find_nearest(p)
-        d_skin = float(dist) if loc is not None else 0.05 * H
-        # Skin proximity factor: 1.0 when hugging skin, fades to 0.0 when flaring into air
-        prox = 1.0 - _smoothstep(tight_d, loose_d, d_skin)
+        # Pin transition band & skin proximity threshold scaled to character height
+        trans_h = max(0.022 * H, float(props.cloth_pin_transition) * 0.11 * H)
+        tight_d = 0.024 * H
+        loose_d = 0.050 * H
 
-        if g_type == "DRESS":
-            # Bodice/shoulders/upper sleeves above waist pinned; flared skirt below waist 100% free!
-            # Clamp waist cutoff so even a short/long dress always pins its upper bodice cleanly
-            eff_waist = max(g_min_z + 0.35 * g_h, min(g_max_z - 0.14 * g_h, waist_z))
-            z_pin = _smoothstep(eff_waist - trans_h, eff_waist + 0.015 * H, p.z)
-            # Top shoulder/neckline area stays anchored even if collar has slight volume
-            collar_pin = _smoothstep(g_max_z - 0.12 * g_h, g_max_z - 0.03 * g_h, p.z)
-            w = max(z_pin * (0.25 + 0.75 * prox), collar_pin * (0.65 + 0.35 * prox))
-        elif g_type == "SKIRT":
-            # Only top waistband ring pinned; full skirt below is 100% free!
-            wb_lo = g_max_z - max(0.06 * g_h, 0.025 * H) - trans_h
-            wb_hi = g_max_z - max(0.04 * g_h, 0.015 * H)
-            w = _smoothstep(wb_lo, wb_hi, p.z) * (0.35 + 0.65 * prox)
-        elif g_type == "CAPE":
-            # Collar / shoulder clasp at top of cape pinned; entire drape below is 100% free!
-            clasp_lo = g_max_z - max(0.08 * g_h, 0.035 * H) - trans_h
-            clasp_hi = g_max_z - max(0.04 * g_h, 0.018 * H)
-            w = _smoothstep(clasp_lo, clasp_hi, p.z) * (0.45 + 0.55 * prox)
-        elif g_type == "JACKET":
-            # Shoulders, collar, upper back & armholes pinned; open front lapels & coat tails flow!
-            sh_pin = _smoothstep(chest_z - 0.04 * H, chest_z + 0.04 * H, p.z)
-            top_pin = _smoothstep(g_max_z - 0.18 * g_h, g_max_z - 0.05 * g_h, p.z)
-            # Release open front lapels below chest for natural jacket swing
-            front_open = (1.0 - _smoothstep(mid_y - 0.015 * H, mid_y + 0.02 * H, p.y)) * (
-                1.0 - _smoothstep(0.03 * H, 0.08 * H, abs(p.x - mid_x))
-            )
-            w = max(sh_pin, top_pin) * (0.35 + 0.65 * prox) * (1.0 - 0.55 * front_open * (1.0 - top_pin))
-        elif g_type == "SHIRT":
-            # Collar & shoulders pinned tightly; soft mid-torso support; free lower hem for wrinkles!
-            top_pin = _smoothstep(chest_z - 0.02 * H, chest_z + 0.05 * H, p.z)
-            hem_pin = _smoothstep(g_min_z + 0.12 * g_h, g_min_z + 0.38 * g_h, p.z)
-            w = max(top_pin * (0.55 + 0.45 * prox), 0.35 * hem_pin * prox)
-        elif g_type == "PANTS":
-            # Waistband pinned (1.0), gentle hip guidance above crotch, legs & cuffs 100% free!
-            wb_pin = _smoothstep(g_max_z - 0.10 * g_h - trans_h * 0.5, g_max_z - 0.04 * g_h, p.z)
-            hip_guide = 0.45 * _smoothstep(crotch_z - 0.01 * H, crotch_z + 0.05 * H, p.z) * prox
-            w = max(wb_pin * (0.50 + 0.50 * prox), hip_guide)
-        else:
-            # CUSTOM: pure skin-distance pinning
-            w = prox
+        g_type = item.garment_type
+        weights: List[float] = [0.0] * n_verts
 
-        weights[i] = max(0.0, min(1.0, w))
+        # For DRESS/SKIRT: keep waistline cleanly driven by Hips/Spine instead of yanking up with thigh kicks!
+        vg_hips = garment_obj.vertex_groups.get("Hips")
+        if g_type in {"DRESS", "SKIRT"} and vg_hips is not None and leg_vg_idxs:
+            waist_guard_z = waist_z - 0.025 * H
+            for i, v in enumerate(verts):
+                if world_pts[i].z < waist_guard_z:
+                    continue
+                leg_w = sum(g.weight for g in v.groups if g.group in leg_vg_idxs)
+                if leg_w > 0.02:
+                    for g in list(v.groups):
+                        if g.group in leg_vg_idxs:
+                            garment_obj.vertex_groups[g.group].remove([i])
+                    cur_h = 0.0
+                    for g in v.groups:
+                        if g.group == vg_hips.index:
+                            cur_h = g.weight
+                            break
+                    vg_hips.add([i], min(1.0, cur_h + leg_w), "REPLACE")
 
-    # Safety guarantee: every garment MUST have a solid pinned anchor so it never falls off the character!
-    if max(weights) < 0.75:
-        top_cut = g_max_z - max(0.06 * g_h, 0.025 * H)
         for i, p in enumerate(world_pts):
-            if p.z >= top_cut:
-                weights[i] = max(weights[i], _smoothstep(top_cut, g_max_z, p.z))
+            loc, _, _, dist = tree.find_nearest(p)
+            d_skin = float(dist) if loc is not None else 0.05 * H
+            prox = 1.0 - _smoothstep(tight_d, loose_d, d_skin)
+            arm_w = sum(g.weight for g in verts[i].groups if g.group in arm_vg_idxs) if arm_vg_idxs else 0.0
+            is_sleeve = arm_w >= 0.25
 
-    # 2-pass topological Laplacian smoothing along mesh edges -> buttery-smooth transitions (zero crease ridges!)
-    adj: List[List[int]] = [[] for _ in range(n_verts)]
-    for e in garment_obj.data.edges:
-        a, b = e.vertices[0], e.vertices[1]
-        adj[a].append(b)
-        adj[b].append(a)
-    for _ in range(3):
-        nxt = list(weights)
-        for i in range(n_verts):
-            nbs = adj[i]
-            if not nbs:
-                continue
-            avg = sum(weights[j] for j in nbs) / len(nbs)
-            nxt[i] = 0.60 * weights[i] + 0.40 * avg
-        weights = nxt
+            if g_type == "DRESS":
+                if is_sleeve:
+                    # Fitted long sleeves follow the arms cleanly even below waist height!
+                    sleeve_prox = 1.0 - _smoothstep(0.022 * H, 0.048 * H, d_skin)
+                    w = 0.35 + 0.65 * sleeve_prox
+                else:
+                    # Bodice/shoulders above waist pinned; flared skirt below waist 100% free cloth!
+                    eff_waist = max(g_min_z + 0.35 * g_h, min(g_max_z - 0.14 * g_h, waist_z))
+                    z_pin = _smoothstep(eff_waist - trans_h, eff_waist + 0.015 * H, p.z)
+                    collar_pin = _smoothstep(g_max_z - 0.12 * g_h, g_max_z - 0.03 * g_h, p.z)
+                    w = max(z_pin * (0.28 + 0.72 * prox), collar_pin * (0.65 + 0.35 * prox))
+            elif g_type == "SKIRT":
+                wb_lo = g_max_z - max(0.06 * g_h, 0.025 * H) - trans_h
+                wb_hi = g_max_z - max(0.04 * g_h, 0.015 * H)
+                w = _smoothstep(wb_lo, wb_hi, p.z) * (0.35 + 0.65 * prox)
+            elif g_type == "CAPE":
+                clasp_lo = g_max_z - max(0.08 * g_h, 0.035 * H) - trans_h
+                clasp_hi = g_max_z - max(0.04 * g_h, 0.018 * H)
+                w = _smoothstep(clasp_lo, clasp_hi, p.z) * (0.45 + 0.55 * prox)
+            elif g_type == "JACKET":
+                if is_sleeve:
+                    sleeve_prox = 1.0 - _smoothstep(0.024 * H, 0.055 * H, d_skin)
+                    w = 0.25 + 0.75 * sleeve_prox
+                else:
+                    sh_pin = _smoothstep(chest_z - 0.04 * H, chest_z + 0.04 * H, p.z)
+                    top_pin = _smoothstep(g_max_z - 0.18 * g_h, g_max_z - 0.05 * g_h, p.z)
+                    front_open = (1.0 - _smoothstep(mid_y - 0.015 * H, mid_y + 0.02 * H, p.y)) * (
+                        1.0 - _smoothstep(0.03 * H, 0.08 * H, abs(p.x - mid_x))
+                    )
+                    w = max(sh_pin, top_pin) * (0.35 + 0.65 * prox) * (1.0 - 0.55 * front_open * (1.0 - top_pin))
+            elif g_type == "SHIRT":
+                if is_sleeve:
+                    sleeve_prox = 1.0 - _smoothstep(0.024 * H, 0.055 * H, d_skin)
+                    w = 0.30 + 0.70 * sleeve_prox
+                else:
+                    top_pin = _smoothstep(chest_z - 0.02 * H, chest_z + 0.05 * H, p.z)
+                    hem_pin = _smoothstep(g_min_z + 0.12 * g_h, g_min_z + 0.38 * g_h, p.z)
+                    w = max(top_pin * (0.55 + 0.45 * prox), 0.35 * hem_pin * prox)
+            elif g_type == "PANTS":
+                wb_pin = _smoothstep(g_max_z - 0.10 * g_h - trans_h * 0.5, g_max_z - 0.04 * g_h, p.z)
+                hip_guide = 0.45 * _smoothstep(crotch_z - 0.01 * H, crotch_z + 0.05 * H, p.z) * prox
+                w = max(wb_pin * (0.50 + 0.50 * prox), hip_guide)
+            else:
+                w = prox
 
-    # Write cleanly into NC_Cloth_Pin vertex group
-    vg = garment_obj.vertex_groups.get(CLOTH_PIN_VG)
-    if vg is None:
-        vg = garment_obj.vertex_groups.new(name=CLOTH_PIN_VG)
-    for i, w in enumerate(weights):
-        if w > 0.002:
-            vg.add([i], float(w), "REPLACE")
-        else:
+            weights[i] = max(0.0, min(1.0, w))
+
+        # Safety guarantee: every garment MUST have a solid pinned anchor so it never falls off the character!
+        if max(weights) < 0.75:
+            top_cut = g_max_z - max(0.06 * g_h, 0.025 * H)
+            for i, p in enumerate(world_pts):
+                if p.z >= top_cut:
+                    weights[i] = max(weights[i], _smoothstep(top_cut, g_max_z, p.z))
+
+        # 3-pass topological Laplacian smoothing along mesh edges -> buttery-smooth transitions (zero crease ridges!)
+        adj: List[List[int]] = [[] for _ in range(n_verts)]
+        for e in garment_obj.data.edges:
+            a, b = e.vertices[0], e.vertices[1]
+            adj[a].append(b)
+            adj[b].append(a)
+        for _ in range(3):
+            nxt = list(weights)
+            for i in range(n_verts):
+                nbs = adj[i]
+                if not nbs:
+                    continue
+                avg = sum(weights[j] for j in nbs) / len(nbs)
+                nxt[i] = 0.60 * weights[i] + 0.40 * avg
+            weights = nxt
+
+        # Write cleanly into NC_Cloth_Pin vertex group
+        vg = garment_obj.vertex_groups.get(CLOTH_PIN_VG)
+        if vg is None:
+            vg = garment_obj.vertex_groups.new(name=CLOTH_PIN_VG)
+        for i, w in enumerate(weights):
+            if w > 0.002:
+                vg.add([i], float(w), "REPLACE")
+            else:
+                try:
+                    vg.remove([i])
+                except RuntimeError:
+                    pass
+
+        n_pinned = sum(1 for w in weights if w >= 0.5)
+        n_free = n_verts - n_pinned
+        pct_free = 100.0 * n_free / max(1, n_verts)
+        stats = {"total": n_verts, "pinned": n_pinned, "free": n_free, "pct_free": pct_free}
+        return True, f"Painted '{garment_obj.name}' ({g_type}): {n_pinned} pinned, {n_free} free ({pct_free:.0f}% cloth)", stats
+    finally:
+        if arm_obj is not None and saved_pose_pos is not None and saved_pose_pos != "REST":
+            arm_obj.data.pose_position = saved_pose_pos
             try:
-                vg.remove([i])
-            except RuntimeError:
+                context.view_layer.update()
+            except Exception:
                 pass
-
-    n_pinned = sum(1 for w in weights if w >= 0.5)
-    n_free = n_verts - n_pinned
-    pct_free = 100.0 * n_free / max(1, n_verts)
-    stats = {"total": n_verts, "pinned": n_pinned, "free": n_free, "pct_free": pct_free}
-    return True, f"Painted '{garment_obj.name}' ({g_type}): {n_pinned} pinned, {n_free} free ({pct_free:.0f}% cloth)", stats
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +667,7 @@ def _detect_needs_proxy(garment_obj: bpy.types.Object) -> Tuple[bool, str]:
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
     visited = set()
     island_sizes: List[int] = []
     for v in bm.verts:
@@ -961,12 +1032,22 @@ def configure_cloth_setup(
     q_steps, col_qual = QUALITY_PRESETS.get(props.cloth_quality, (10, 4))
     wind_col = _ensure_wind_force_field(context, props)
 
+    # Scale-invariant collision clearances (works identically on 0.90m Pixar dolls AND 1.80m humans!)
+    _bmin_s, _bmax_s = get_world_bbox(body)
+    _body_h_s = max(0.30, _bmax_s.z - _bmin_s.z)
+    char_scale = max(0.45, min(2.0, _body_h_s / 1.65))
+
     # Sort garments strictly Inner (0) -> Middle (1) -> Outer (2)
     ordered_items = sorted(items, key=lambda it: int(getattr(it, "layer_order", 0)))
 
     # Configure body mesh collider (legs, torso, arms, hands!)
     if props.cloth_body_collision:
-        _ensure_collider_on_object(body, friction=16.0, outer=0.006, inner=0.028)
+        _ensure_collider_on_object(
+            body,
+            friction=16.0,
+            outer=max(0.002, 0.005 * char_scale),
+            inner=max(0.012, 0.028 * char_scale),
+        )
 
     sim_targets_by_layer: Dict[int, List[bpy.types.Object]] = {0: [], 1: [], 2: []}
     configured: List[Tuple[int, bpy.types.Object, bpy.types.Object]] = []
@@ -1034,13 +1115,13 @@ def configure_cloth_setup(
             cs.effector_weights.gravity = float(props.cloth_gravity_scale)
             cs.effector_weights.collection = wind_col
 
-        # Collision settings
+        # Collision settings (scale-invariant -> tight natural drape with zero puffy gap!)
         cc.use_collision = bool(props.cloth_body_collision)
         cc.collision_quality = col_qual
-        cc.distance_min = 0.006
+        cc.distance_min = max(0.002, 0.005 * char_scale)
         cc.friction = float(preset["friction"])
         cc.use_self_collision = bool(props.cloth_self_collision)
-        cc.self_distance_min = 0.004
+        cc.self_distance_min = max(0.0015, 0.0035 * char_scale)
         cc.self_friction = float(preset["self_friction"])
         cc.self_impulse_clamp = 0.5
 
@@ -1063,7 +1144,8 @@ def configure_cloth_setup(
         elif sm_mod is not None:
             garment_obj.modifiers.remove(sm_mod)
 
-        # 0%-Clip Safety Shield (Shrinkwrap OUTSIDE ONLY, placed AFTER Smooth so 0% vertices ever dip back inside!)
+        # 0%-Clip Safety Shield (Shrinkwrap OUTSIDE ONLY, placed AFTER Smooth AND Subsurf so
+        # Catmull-Clark Subdivision can NEVER shrink back/shoulder/knee quads inward into the skin!)
         sh_mod = garment_obj.modifiers.get(CLOTH_SHIELD_MOD_NAME)
         if props.cloth_safety_shield:
             if sh_mod is None:
@@ -1071,9 +1153,21 @@ def configure_cloth_setup(
             sh_mod.target = body
             sh_mod.wrap_method = "NEAREST_SURFACEPOINT"
             sh_mod.wrap_mode = "OUTSIDE"
-            sh_mod.offset = max(0.001, float(props.cloth_shield_offset))
-            shield_anchor = CLOTH_SMOOTH_MOD_NAME if sm_iters > 0 else cloth_anchor
-            _place_modifier_after(garment_obj, sh_mod.name, shield_anchor)
+            sh_mod.offset = max(0.003, float(props.cloth_shield_offset) * max(0.75, char_scale))
+            # Place AFTER Subdivision / CorrectiveSmooth / Cloth (and right BEFORE Solidify if any!)
+            mods = garment_obj.modifiers
+            names = list(mods.keys())
+            cur_idx = names.index(sh_mod.name)
+            solid_idxs = [idx for idx, m in enumerate(mods) if m.type == "SOLIDIFY"]
+            if solid_idxs:
+                target_idx = solid_idxs[0] if cur_idx > solid_idxs[0] else max(0, solid_idxs[0] - 1)
+            else:
+                target_idx = len(mods) - 1
+            if cur_idx != target_idx:
+                try:
+                    mods.move(cur_idx, target_idx)
+                except Exception:
+                    pass
         elif sh_mod is not None:
             garment_obj.modifiers.remove(sh_mod)
 

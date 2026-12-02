@@ -1271,6 +1271,184 @@ def run_all():
         bpy.data.objects.remove(_c_obj, do_unlink=True)
         bpy.data.meshes.remove(_c_mesh, do_unlink=True)
 
+    # ── TEST 11: v3.15 Film-Grade Welded UV Hair Curtain + Cloth Sleeve/Subsurf/Token Guards ──
+    print("\n=== [11] Film-Grade Welded Hair Curtain (Zero-Tear C1 Skinning) & Cloth Guards ===")
+    from blendcap.autorig import hair_wizard as _hw11, hair_rig as _hr11, hair_physics as _hp11
+    import numpy as _np11
+
+    # 11A. Build a synthetic welded multi-card 360-deg hair curtain (16 UV-separated strips welded at top crown!)
+    _hd_b = arm_obj.data.bones["Head"]
+    _hc = arm_obj.matrix_world @ (0.5 * (_hd_b.head_local + _hd_b.tail_local))
+    _hr = max(0.08, (arm_obj.matrix_world @ _hd_b.tail_local - arm_obj.matrix_world @ _hd_b.head_local).length * 0.55)
+    _bm_wh = _bm.new()
+    _uv_l = _bm_wh.loops.layers.uv.new("UVMap")
+    _crown_v = _bm_wh.verts.new(_Vec((_hc.x, _hc.y, _hc.z + _hr * 1.05)))
+    _n_strips = 16
+    _n_rows = 8
+    for _si in range(_n_strips):
+        _ang = 2.0 * math.pi * _si / float(_n_strips)
+        _nx, _ny = math.cos(_ang), math.sin(_ang)
+        _tx, _ty = -_ny, _nx
+        _strip_rows = []
+        for _ri in range(_n_rows):
+            _t = (_ri + 1) / float(_n_rows)
+            _rad = _hr * (0.35 + 0.90 * min(1.0, _t * 1.6))
+            _z = _hc.z + _hr * (1.02 - 2.6 * _t)
+            _w_half = 0.014
+            _vL = _bm_wh.verts.new(_Vec((_hc.x + _nx * _rad - _tx * _w_half, _hc.y + _ny * _rad - _ty * _w_half, _z)))
+            _vR = _bm_wh.verts.new(_Vec((_hc.x + _nx * _rad + _tx * _w_half, _hc.y + _ny * _rad + _ty * _w_half, _z)))
+            _strip_rows.append((_vL, _vR))
+        # Weld every strip's top triangle to the shared crown vertex -> 1 giant welded component!
+        _f0 = _bm_wh.faces.new((_crown_v, _strip_rows[0][0], _strip_rows[0][1]))
+        _u_off = _si * 0.06
+        for _lp, _uvc in zip(_f0.loops, ((_u_off + 0.02, 1.0), (_u_off, 0.9), (_u_off + 0.04, 0.9))):
+            _lp[_uv_l].uv = _uvc
+        for _ri in range(_n_rows - 1):
+            _aL, _aR = _strip_rows[_ri]
+            _bL, _bR = _strip_rows[_ri + 1]
+            _fq = _bm_wh.faces.new((_aL, _bL, _bR, _aR))
+            _v0 = 0.9 - 0.1 * _ri
+            _v1 = 0.9 - 0.1 * (_ri + 1)
+            for _lp, _uvc in zip(_fq.loops, ((_u_off, _v0), (_u_off, _v1), (_u_off + 0.04, _v1), (_u_off + 0.04, _v0))):
+                _lp[_uv_l].uv = _uvc
+    _wh_mesh = bpy.data.meshes.new("QA_WeldedHairCurtain")
+    _bm_wh.to_mesh(_wh_mesh)
+    _bm_wh.free()
+    _wh_obj = bpy.data.objects.new("QA_WeldedHairCurtain", _wh_mesh)
+    scene.collection.objects.link(_wh_obj)
+    bpy.context.view_layer.update()
+
+    # Animate lively head shake + tilt on frames 1..16
+    arm_obj.animation_data_clear()
+    for _pb in arm_obj.pose.bones:
+        _pb.location = (0, 0, 0)
+        _pb.rotation_quaternion = (1, 0, 0, 0)
+        _pb.rotation_euler = (0, 0, 0)
+    _hpb = arm_obj.pose.bones.get("Head")
+    if _hpb is not None:
+        _hpb.rotation_mode = "XYZ"
+        for _fr, _eul in ((1, (0.0, 0.0, 0.0)), (6, (0.35, 0.45, 0.20)), (12, (-0.25, -0.45, -0.18)), (16, (0.10, 0.15, 0.0))):
+            _hpb.rotation_euler = _eul
+            _hpb.keyframe_insert("rotation_euler", frame=_fr)
+
+    try:
+        _isl11, _is_w11 = _hw11.find_hair_cards_smart(_wh_mesh)
+        check(_is_w11 and len(_isl11) >= 12, f"find_hair_cards_smart decomposed welded UV curtain: welded={_is_w11}, cards={len(_isl11)}")
+
+        props.hair_meshes.clear()
+        props.hair_meshes.add().mesh = _wh_obj
+        props.hair_target_chains = 12
+        props.hair_chain_segments = 6
+        props.hair_use_bbones = True
+        props.hair_bbone_segments = 6
+        props.hair_outside_surface_shield = True
+
+        _ok_m11, _msg_m11, _ = _hw11.auto_paint_hair_mobility_mask(bpy.context, explicit_targets=[_wh_obj], enter_weight_paint=False)
+        check(_ok_m11, f"Welded hair mobility mask painted cleanly: {_msg_m11}")
+
+        _ok_d11, _msg_d11, _ch11, _nc11 = _hw11.detect_hair_cards_and_build_guide_curves(bpy.context, explicit_targets=[_wh_obj])
+        _hcol11 = bpy.data.collections.get(_hw11.HAIR_CURVE_COLLECTION)
+        _curves_hidden_render = bool(_hcol11 and _hcol11.hide_render and all(o.hide_render for o in _hcol11.objects))
+        check(_ok_d11 and len(_ch11) >= 6 and _curves_hidden_render, f"Full-curtain guide curves built & hidden from render: chains={len(_ch11)}")
+
+        _ok_g11, _msg_g11, _hb11 = _hr11.generate_hair_bones_on_armature(bpy.context, arm_obj)
+        _skin11 = _hr11.skin_all_hair_objects(bpy.context, arm_obj)
+        _arm_m11 = next((m for m in _wh_obj.modifiers if m.type == "ARMATURE"), None)
+        _bb_ease_ok = all(abs(arm_obj.data.bones[bn].bbone_easein - 0.55) < 0.05 for bn in _hb11)
+        check(
+            _ok_g11 and len(_hb11) >= 18 and _arm_m11 is not None and _arm_m11.use_deform_preserve_volume and _bb_ease_ok,
+            f"Hair rig C1-skinned with DQ preserve_volume & smooth B-Bone ease ({_skin11})",
+        )
+
+        _ok_p11, _msg_p11 = _hp11.simulate_and_bake_hair_physics(bpy.context, arm_obj, frame_start=1, frame_end=16)
+        check(_ok_p11, f"Baked welded hair physics: {_msg_p11}")
+
+        # Measure peak-frame edge stretch & max hair bone rotation (zero ribbon tearing & zero kinks!)
+        arm_obj.data.pose_position = "REST"
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        _dp_r11 = bpy.context.evaluated_depsgraph_get()
+        _ev_r11 = _wh_obj.evaluated_get(_dp_r11)
+        _mr11 = _ev_r11.to_mesh()
+        _mw11 = _wh_obj.matrix_world.copy()
+        _vr11 = _np11.array([list(_mw11 @ v.co) for v in _mr11.vertices], dtype=_np11.float64)
+        _ed11 = _np11.array([[e.vertices[0], e.vertices[1]] for e in _mr11.edges], dtype=_np11.int32)
+        _lr11 = _np11.linalg.norm(_vr11[_ed11[:, 1]] - _vr11[_ed11[:, 0]], axis=1)
+        _ev_r11.to_mesh_clear()
+
+        arm_obj.data.pose_position = "POSE"
+        scene.frame_set(10)
+        bpy.context.view_layer.update()
+        _dp_p11 = bpy.context.evaluated_depsgraph_get()
+        _ev_p11 = _wh_obj.evaluated_get(_dp_p11)
+        _mp11 = _ev_p11.to_mesh()
+        _vp11 = _np11.array([list(_mw11 @ v.co) for v in _mp11.vertices], dtype=_np11.float64)
+        _lp11 = _np11.linalg.norm(_vp11[_ed11[:, 1]] - _vp11[_ed11[:, 0]], axis=1)
+        _ev_p11.to_mesh_clear()
+        _rat11 = _lp11 / _np11.maximum(_lr11, 1e-6)
+        _p99_11 = float(_np11.percentile(_rat11, 99))
+        _over2_11 = int((_rat11 > 2.0).sum())
+        _max_rot_11 = max(
+            (math.degrees(arm_obj.pose.bones[bn].rotation_quaternion.angle) for bn in _hb11),
+            default=0.0,
+        )
+        check(
+            _p99_11 < 1.40 and _over2_11 == 0 and _max_rot_11 <= 42.0,
+            f"Zero ribbon tearing & zero kinks on animated frame 10 (p99={_p99_11:.3f}x, >2x={_over2_11}, max_rot={_max_rot_11:.1f} deg)",
+        )
+
+        # 11B. Cloth Guards: token-safe classification ("Retopo" != "top"), undergarment exclusion & post-Subsurf shield!
+        check(
+            not cloth_sim._match_keywords("Retopo_tripo_node_529d7a05", ("top",)),
+            "Token-safe cloth matching does not false-match 'top' inside 'Retopo_tripo_node'",
+        )
+        _bra_m = bpy.data.meshes.new("Bra_QA")
+        _bra_m.from_pydata([(0, 0, 1.0), (0.1, 0, 1.0), (0, 0.1, 1.1)], [], [(0, 1, 2)])
+        _bra_o = bpy.data.objects.new("Bra", _bra_m)
+        scene.collection.objects.link(_bra_o)
+        try:
+            props.cloth_meshes.clear()
+            _det_u = cloth_sim.auto_detect_cloth_objects(bpy.context)
+            check(_bra_o not in _det_u, "Fitted undergarment 'Bra' excluded from cloth auto-detection")
+        finally:
+            bpy.data.objects.remove(_bra_o, do_unlink=True)
+            bpy.data.meshes.remove(_bra_m, do_unlink=True)
+
+        # Verify NovaCap_ClothShield is placed strictly AFTER Subsurf modifier!
+        _ss_m = bpy.data.meshes.new("QA_SubsurfDress")
+        _ss_m.from_pydata(
+            [(0.1, 0, 0.6), (-0.1, 0, 0.6), (-0.1, 0, 1.2), (0.1, 0, 1.2)],
+            [],
+            [(0, 1, 2, 3)],
+        )
+        _ss_o = bpy.data.objects.new("QA_SubsurfDress", _ss_m)
+        scene.collection.objects.link(_ss_o)
+        try:
+            _ss_o.modifiers.new(name="Subdivision", type="SUBSURF")
+            props.cloth_meshes.clear()
+            _it_ss = props.cloth_meshes.add()
+            _it_ss.obj = _ss_o
+            _it_ss.garment_type = "DRESS"
+            props.cloth_proxy_mode = "DIRECT"
+            props.cloth_safety_shield = True
+            cloth_sim.configure_cloth_setup(bpy.context, items=[_it_ss], auto_paint_missing_pins=False)
+            _m_names = [m.name for m in _ss_o.modifiers]
+            _idx_sub = _m_names.index("Subdivision")
+            _idx_sh = _m_names.index(cloth_sim.CLOTH_SHIELD_MOD_NAME)
+            check(_idx_sh > _idx_sub, f"NovaCap_ClothShield placed AFTER Subdivision ({_m_names})")
+            cloth_sim.remove_all_cloth_setup(bpy.context)
+            props.cloth_meshes.clear()
+        finally:
+            bpy.data.objects.remove(_ss_o, do_unlink=True)
+            bpy.data.meshes.remove(_ss_m, do_unlink=True)
+    finally:
+        _hw11.clear_hair_guide_curves()
+        _hr11.clear_hair_bones_on_armature(bpy.context, arm_obj)
+        props.hair_meshes.clear()
+        arm_obj.animation_data_clear()
+        bpy.data.objects.remove(_wh_obj, do_unlink=True)
+        bpy.data.meshes.remove(_wh_mesh, do_unlink=True)
+
     # Summary
     print("\n==========================================")
     if FAILURES:

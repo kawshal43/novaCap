@@ -1020,9 +1020,17 @@ def generate_hair_bones_on_armature(
     chain_meta: Dict[str, List[str]] = {}
     head_eb = eb["Head"]
 
+    from .hair_wizard import _resample_polyline
+
     for cname, pts in chains.items():
         if len(pts) < 2:
             continue
+        # Guard against microscopic <1.8cm bones on short hair strands/bangs (prevents B-Bone curvature overshoot!)
+        total_c_len = sum((pts[i + 1] - pts[i]).length for i in range(len(pts) - 1))
+        n_segs_orig = len(pts) - 1
+        max_sane_segs = max(2, int(round(total_c_len / 0.018)))
+        if n_segs_orig > max_sane_segs:
+            pts = _resample_polyline(pts, max_sane_segs + 1)
         prev_eb = head_eb
         c_bones: List[str] = []
         n_segs = len(pts) - 1
@@ -1045,8 +1053,9 @@ def generate_hair_bones_on_armature(
                 b.bbone_z = 0.0045
                 b.bbone_handle_type_start = "TANGENT" if idx == 0 else "AUTO"
                 b.bbone_handle_type_end = "TANGENT" if idx == n_segs - 1 else "AUTO"
-                b.bbone_easein = 1.0
-                b.bbone_easeout = 1.0
+                # 0.55 ease prevents wide off-axis hair cards from ballooning on B-Bone bends!
+                b.bbone_easein = 0.55
+                b.bbone_easeout = 0.55
             else:
                 b.bbone_segments = 1
             prev_eb = b
@@ -1147,9 +1156,26 @@ def skin_hair_object(
         _clean_armature_modifiers(hair_obj, arm_obj, clean_old=clean_old)
         return f"{hair_obj.name}(100% Head)"
 
-    # Case 3: Dynamic Hair_* bone chains -> Mobility-Mask Card-Pure Skinning (or Skull-Lock Fallback)!
+    # Case 3: Dynamic Hair_* bone chains -> Mobility-Mask Smart Card Skinning (or Skull-Lock Fallback)!
     import json as _json
-    from .hair_wizard import find_mesh_islands_fast, read_hair_mobility_weights
+    from .hair_wizard import find_hair_cards_smart, read_hair_mobility_weights
+
+    # CRITICAL: Always evaluate rest bones & hair vertices in REST pose so skinning is 100% accurate on animated rigs!
+    saved_pose_pos = arm_obj.data.pose_position if (arm_obj and arm_obj.type == "ARMATURE") else None
+    if arm_obj is not None and arm_obj.type == "ARMATURE" and saved_pose_pos != "REST":
+        arm_obj.data.pose_position = "REST"
+        try:
+            bpy.context.view_layer.update()
+        except Exception:
+            pass
+
+    def _restore_pose():
+        if arm_obj is not None and saved_pose_pos is not None and saved_pose_pos != "REST":
+            arm_obj.data.pose_position = saved_pose_pos
+            try:
+                bpy.context.view_layer.update()
+            except Exception:
+                pass
 
     amw = arm_obj.matrix_world
     skull_c, skull_r = _estimate_skull_ellipsoid(arm_obj)
@@ -1237,27 +1263,27 @@ def skin_hair_object(
         slen2_sub = seg_ab_len2[allowed_segs]
         scid_sub = seg_cid_arr[allowed_segs]
 
-        islands = find_mesh_islands_fast(hair_obj.data)
+        islands, is_welded_cards = find_hair_cards_smart(hair_obj.data)
         is_card_mesh = len(islands) >= 2
 
-        if is_card_mesh:
-            # Card-Pure Assignment: every hair card island binds to ONE single winning chain (ZERO tearing!)
+        if is_card_mesh and not is_welded_cards:
+            # Disconnected Hair Cards: 100% Card-Pure assignment with smooth along-chain
+            # bone interpolation & Kinematic Zero-Tear root-only Head handoff!
             for v_idxs in islands:
                 m_i = mob[v_idxs]
                 if float(m_i.max()) <= 0.015:
                     vg_head.add(v_idxs.tolist(), 1.0, "REPLACE")
                     continue
 
-                # Pick the winning chain for the entire card using its active vertices
                 act_local = v_idxs[m_i >= 0.05]
                 if len(act_local) == 0:
                     act_local = v_idxs
                 step = max(1, len(act_local) // 16)
-                sample_pts = wco[act_local[::step]]              # (P, 3)
+                sample_pts = wco[act_local[::step]]
                 ap_s = sample_pts[:, None, :] - sa_sub[None, :, :]
                 tl_s = np.clip(np.sum(ap_s * sab_sub[None, :, :], axis=2) / slen2_sub[None, :], 0.0, 1.0)
                 cl_s = sa_sub[None, :, :] + tl_s[:, :, None] * sab_sub[None, :, :]
-                d_s = np.linalg.norm(sample_pts[:, None, :] - cl_s, axis=2)  # (P, S_sub)
+                d_s = np.linalg.norm(sample_pts[:, None, :] - cl_s, axis=2)
 
                 best_cid = allowed_cids[0]
                 best_score = 1e9
@@ -1270,17 +1296,26 @@ def skin_hair_object(
                         best_score = score
                         best_cid = cid
 
-                # Compute exact distance of every card vertex to ONLY the winning chain's segments
                 win_segs = chain_segs_map[best_cid]
+                nb_c = len(win_segs)
                 pts_i = wco[v_idxs]
                 ap_i = pts_i[:, None, :] - seg_a[win_segs][None, :, :]
                 tl_i = np.clip(np.sum(ap_i * seg_ab[win_segs][None, :, :], axis=2) / seg_ab_len2[win_segs][None, :], 0.0, 1.0)
                 cl_i = seg_a[win_segs][None, :, :] + tl_i[:, :, None] * seg_ab[win_segs][None, :, :]
-                d_i = np.linalg.norm(pts_i[:, None, :] - cl_i, axis=2)       # (M, S_win)
+                d_i = np.linalg.norm(pts_i[:, None, :] - cl_i, axis=2)
 
+                best_bi = np.argmin(d_i, axis=1)
+                rows_i = np.arange(len(v_idxs))
+                tl_best = tl_i[rows_i, best_bi]
+                s_pos = np.clip(best_bi.astype(np.float32) + tl_best - 0.5, 0.0, float(max(0, nb_c - 1)))
+
+                # Smooth root-only Head handoff across Bone 01 (s_pos in [0, 0.90]) + full-chain
+                # Gaussian along-chain weights (ZERO `top_k` cliff & ZERO sharp jump on short segments!)
+                t_h = np.clip(s_pos / 0.90, 0.0, 1.0)
+                root_env = 1.0 - (t_h * t_h * (3.0 - 2.0 * t_h))
                 is_bg = bool(seg_bang_arr[win_segs[0]])
                 avg_seg_len = float(np.mean(np.sqrt(seg_ab_len2[win_segs])))
-                sigma = max(0.016, min(0.045, avg_seg_len * (0.85 if is_bg else 1.15)))
+                sigma = max(0.026, min(0.055, avg_seg_len * (1.10 if is_bg else 1.35)))
 
                 for li in range(len(v_idxs)):
                     vi = int(v_idxs[li])
@@ -1288,70 +1323,226 @@ def skin_hair_object(
                     if mv <= 0.01:
                         vg_head.add([vi], 1.0, "REPLACE")
                         continue
-                    w_head = max(0.0, min(1.0, 1.0 - mv))
+                    # Smoothly honor Blue Weight Paint (mv <= 0.08) while preventing distal Green/Red verts from fighting Head!
+                    t_bl = max(0.0, min(1.0, (0.08 - mv) / 0.07))
+                    blue_lock = t_bl * t_bl * (3.0 - 2.0 * t_bl)
+                    eff_env = max(float(root_env[li]), blue_lock)
+                    w_head = max(0.0, min(1.0, (1.0 - mv) * eff_env))
+                    w_hair = 1.0 - w_head
+                    if w_hair <= 0.004:
+                        vg_head.add([vi], 1.0, "REPLACE")
+                        continue
                     cdists = d_i[li]
                     raw_w = np.exp(-0.5 * ((cdists - cdists.min()) / sigma) ** 2)
-                    sel = win_segs
-                    if len(raw_w) > 3:
-                        top_k = np.argsort(raw_w)[-3:]
-                        sel = win_segs[top_k]
-                        raw_w = raw_w[top_k]
                     w_sum = float(raw_w.sum())
                     if w_sum <= 1e-8:
                         vg_head.add([vi], 1.0, "REPLACE")
                         continue
                     if w_head > 0.004:
                         vg_head.add([vi], w_head, "REPLACE")
-                    scale = (1.0 - w_head) / w_sum
-                    for si_idx, rw in zip(sel, raw_w):
+                    scale = w_hair / w_sum
+                    for si_idx, rw in zip(win_segs, raw_w):
                         bw = float(rw) * scale
-                        if bw > 0.002:
+                        if bw > 0.003:
                             vg_hair[seg_bones[int(si_idx)]].add([vi], bw, "REPLACE")
         else:
-            # Single welded sculpted hair mesh with Mobility Mask
-            chunk = 4096
+            # Continuous / Welded UV Hair Cards OR Sculpted Single Hair Mesh:
+            # 1. Exact C1-Continuous Adaptive-Radius Wendland Chain-First Skinning:
+            #    Every vertex smoothly blends the top K=3 nearest chains using
+            #    W(u) = (1 - u)^2 * (1 + 2u) where u = (d_j - d_0) / (d_K - d_0) -> hits EXACT 0.000
+            #    with zero derivative at rank cutoff (MATHEMATICALLY ZERO Voronoi jump/tearing!).
+            # 2. Smoothstep along-chain bone interpolation (continuous arc-length parameter s in [0, B-1]).
+            # 3. 6-pass Vectorized Mesh-Edge Laplacian Weight Diffusion across connected edges so NO
+            #    two adjacent vertices can ever disagree sharply on weights (eliminates ribbon shearing 100%!).
+            avg_skull_r = float(np.mean(sr_np))
+            min_sigma = max(0.022, min(0.055, avg_skull_r * 0.42))
+
+            # Build per-chain segment groupings & azimuth direction around skull
+            n_c = len(allowed_cids)
+            c_seg_lists: List[np.ndarray] = [chain_segs_map[cid] for cid in allowed_cids]
+            # Per-chain median azimuth around skull center (for clean Left/Right/Front/Back separation)
+            c_az_vecs = np.zeros((n_c, 2), dtype=np.float32)
+            for ci_l, segs_c in enumerate(c_seg_lists):
+                mids_c = 0.5 * (seg_a[segs_c] + seg_b[segs_c])
+                rel_xy = np.mean(mids_c[:, :2], axis=0) - sc_np[:2]
+                ln_xy = float(np.linalg.norm(rel_xy))
+                if ln_xy > 1e-5:
+                    c_az_vecs[ci_l] = rel_xy / ln_xy
+
+            # Compact bone table: col 0 = Head, cols 1..n_sb = allowed_segs
+            n_sb = len(allowed_segs)
+            seg_to_col = {int(si): (col_i + 1) for col_i, si in enumerate(allowed_segs)}
+            c_cols_list: List[np.ndarray] = [
+                np.array([seg_to_col[int(si)] for si in segs_c], dtype=np.int32)
+                for segs_c in c_seg_lists
+            ]
+
+            # Dense float32 weight matrix W (n_verts, 1 + n_sb): ~22 MB for 45k verts x 127 bones
+            W = np.zeros((n_verts, 1 + n_sb), dtype=np.float32)
+            W[:, 0] = 1.0  # default Head
+
+            chunk = 2048
+            k_blend = min(3, n_c)
             for s0 in range(0, n_verts, chunk):
                 s1 = min(n_verts, s0 + chunk)
+                m_chunk = s1 - s0
                 pts = wco[s0:s1]
                 mv_arr = mob[s0:s1]
-                ap = pts[:, None, :] - sa_sub[None, :, :]
-                tl = np.clip(np.sum(ap * sab_sub[None, :, :], axis=2) / slen2_sub[None, :], 0.0, 1.0)
-                cl = sa_sub[None, :, :] + tl[:, :, None] * sab_sub[None, :, :]
-                dist = np.linalg.norm(pts[:, None, :] - cl, axis=2)
-                best_local = np.argmin(dist, axis=1)
-                best_cids = scid_sub[best_local]
-                for li in range(s1 - s0):
-                    vi = s0 + li
-                    mv = float(mv_arr[li])
-                    if mv <= 0.01:
-                        vg_head.add([vi], 1.0, "REPLACE")
-                        continue
-                    cid = int(best_cids[li])
-                    win_segs = chain_segs_map[cid]
-                    sub_pos = np.where(scid_sub == cid)[0]
-                    cdists = dist[li, sub_pos]
-                    is_bg = bool(seg_bang_arr[win_segs[0]])
-                    sigma = 0.025 if is_bg else 0.040
-                    raw_w = np.exp(-0.5 * ((cdists - cdists.min()) / sigma) ** 2)
-                    sel = win_segs
-                    if len(raw_w) > 3:
-                        top_k = np.argsort(raw_w)[-3:]
-                        sel = win_segs[top_k]
-                        raw_w = raw_w[top_k]
-                    w_sum = float(raw_w.sum())
-                    w_head = max(0.0, min(1.0, 1.0 - mv))
-                    if w_sum <= 1e-8:
-                        vg_head.add([vi], 1.0, "REPLACE")
-                        continue
-                    if w_head > 0.004:
-                        vg_head.add([vi], w_head, "REPLACE")
-                    scale = (1.0 - w_head) / w_sum
-                    for si_idx, rw in zip(sel, raw_w):
-                        bw = float(rw) * scale
-                        if bw > 0.002:
-                            vg_hair[seg_bones[int(si_idx)]].add([vi], bw, "REPLACE")
+
+                # Azimuth around skull for clean same-side hair separation (disabled near crown pole)
+                paz = pts[:, :2] - sc_np[None, :2]
+                paz_len = np.linalg.norm(paz, axis=1, keepdims=True)
+                paz_n = paz / np.maximum(1e-5, paz_len)
+                cos_c = np.clip(paz_n @ c_az_vecs.T, -1.0, 1.0)  # (M, n_c)
+                ang_pen_c = np.where((paz_len > 0.025) & (cos_c < 0.25), (0.25 - cos_c) * 0.16, 0.0)
+
+                # Compute per-chain closest 3D distance AND continuous along-chain bone param s_c in [0, B_c - 1]
+                d_chain = np.full((m_chunk, n_c), 1e6, dtype=np.float32)
+                s_chain = np.zeros((m_chunk, n_c), dtype=np.float32)
+
+                for ci_l, segs_c in enumerate(c_seg_lists):
+                    sa_c = seg_a[segs_c]
+                    sab_c = seg_ab[segs_c]
+                    sl2_c = seg_ab_len2[segs_c]
+                    ap_c = pts[:, None, :] - sa_c[None, :, :]
+                    tl_c = np.clip(np.sum(ap_c * sab_c[None, :, :], axis=2) / sl2_c[None, :], 0.0, 1.0)
+                    cl_c = sa_c[None, :, :] + tl_c[:, :, None] * sab_c[None, :, :]
+                    dist_c = np.linalg.norm(pts[:, None, :] - cl_c, axis=2)  # (M, B_c)
+                    best_bi = np.argmin(dist_c, axis=1)
+                    rows = np.arange(m_chunk)
+                    d_min_c = dist_c[rows, best_bi]
+                    tl_best = tl_c[rows, best_bi]
+                    nb_c = len(segs_c)
+                    # Continuous bone coordinate along chain (center of bone k is at k, boundary k..k+1 at k+0.5)
+                    s_pos = np.clip(best_bi.astype(np.float32) + tl_best - 0.5, 0.0, float(max(0, nb_c - 1)))
+                    d_chain[:, ci_l] = d_min_c + ang_pen_c[:, ci_l]
+                    s_chain[:, ci_l] = s_pos
+
+                # Exact C1-continuous Wendland weights across the top k_blend chains (ZERO rank cutoff cliffs!)
+                order_c = np.argsort(d_chain, axis=1)
+                rows = np.arange(m_chunk)
+                d0 = d_chain[rows, order_c[:, 0]]
+                if n_c > k_blend:
+                    d_cut = np.maximum(d_chain[rows, order_c[:, k_blend]], d0 + min_sigma)
+                else:
+                    d_cut = d_chain[rows, order_c[:, -1]] + min_sigma
+                denom = np.maximum(1e-5, d_cut - d0)
+
+                top_c = order_c[:, :k_blend]  # (M, k_blend)
+                d_top = np.take_along_axis(d_chain, top_c, axis=1)
+                u_top = np.clip((d_top - d0[:, None]) / denom[:, None], 0.0, 1.0)
+                # Cubic smoothstep Wendland bump: W(0)=1, W(1)=0, W'(0)=0, W'(1)=0!
+                w_top = ((1.0 - u_top) ** 2) * (1.0 + 2.0 * u_top)
+                w_top_sum = np.maximum(1e-8, np.sum(w_top, axis=1, keepdims=True))
+                w_top = w_top / w_top_sum
+
+                # Scatter smooth chain & along-chain bone weights into W[s0:s1]
+                # KINEMATIC ZERO-TEAR LAW: NO hard `mob > 0.01` boolean step cutoff!
+                # `Head` ONLY transitions smoothly across Bone 01 (s_eff in [0, 0.90]) OR far from all
+                # hair chains (e.g. shaved scalp away from a ponytail), so distal inner hair layers resting
+                # near the ears/neck NEVER fight rigid `Head` against distal bones (`Bone 02..06`)!
+                mv_all = np.clip(mv_arr, 0.0, 1.0)
+                s_top = np.take_along_axis(s_chain, top_c, axis=1)  # (M, k_blend)
+                s_eff_all = np.sum(w_top * s_top, axis=1)
+                t_h = np.clip(s_eff_all / 0.90, 0.0, 1.0)
+                root_env = 1.0 - (t_h * t_h * (3.0 - 2.0 * t_h))
+                # Smooth distance-away-from-chains envelope (keeps blue scalp far from a ponytail 100% locked!)
+                skull_sc_loc = max(0.45, min(2.0, avg_skull_r / 0.105))
+                t_far = np.clip((d0 - 0.032 * skull_sc_loc) / max(1e-4, 0.042 * skull_sc_loc), 0.0, 1.0)
+                far_env = t_far * t_far * (3.0 - 2.0 * t_far)
+                head_env = np.maximum(root_env, far_env)
+                w_head_all = np.clip((1.0 - mv_all) * head_env, 0.0, 1.0)
+                w_hair_tot_all = 1.0 - w_head_all
+                W[s0:s1, 0] = w_head_all
+
+                active_m = w_hair_tot_all > 0.004
+                if np.any(active_m):
+                    act_rows = np.nonzero(active_m)[0]
+                    act_glob = s0 + act_rows
+                    w_hair_tot = w_hair_tot_all[act_rows]
+
+                    for j in range(k_blend):
+                        cj_arr = top_c[act_rows, j]
+                        wj_arr = w_top[act_rows, j] * w_hair_tot
+                        for li_k in range(len(act_rows)):
+                            wv = float(wj_arr[li_k])
+                            if wv <= 1e-4:
+                                continue
+                            ci_l = int(cj_arr[li_k])
+                            cols_c = c_cols_list[ci_l]
+                            nb_c = len(cols_c)
+                            sc_v = float(s_chain[act_rows[li_k], ci_l])
+                            k0 = int(math.floor(sc_v))
+                            k0 = max(0, min(nb_c - 1, k0))
+                            k1 = min(nb_c - 1, k0 + 1)
+                            frac = max(0.0, min(1.0, sc_v - k0))
+                            # Smoothstep along bone boundary for silky curvature across B-bone joints
+                            fs = frac * frac * (3.0 - 2.0 * frac)
+                            g_v = int(act_glob[li_k])
+                            if k0 == k1:
+                                W[g_v, int(cols_c[k0])] += wv
+                            else:
+                                W[g_v, int(cols_c[k0])] += wv * (1.0 - fs)
+                                W[g_v, int(cols_c[k1])] += wv * fs
+
+            # Vectorized Mesh-Edge Laplacian Weight Diffusion (chunked over bone cols for low RAM & <0.25s speed!)
+            # Guarantees every connected hair quad edge has ultra-smooth bone weights -> ZERO ribbon shearing!
+            if len(hair_obj.data.edges) > 0:
+                ev_arr = np.empty(len(hair_obj.data.edges) * 2, dtype=np.int32)
+                hair_obj.data.edges.foreach_get("vertices", ev_arr)
+                ev_arr = ev_arr.reshape(-1, 2)
+                ea_w, eb_w = ev_arr[:, 0], ev_arr[:, 1]
+                e_lens = np.linalg.norm(wco[eb_w] - wco[ea_w], axis=1)
+                e_wt = (1.0 / np.maximum(0.002, e_lens)).astype(np.float32)
+                v_deg = np.zeros(n_verts, dtype=np.float32)
+                np.add.at(v_deg, ea_w, e_wt)
+                np.add.at(v_deg, eb_w, e_wt)
+                inv_deg = np.where(v_deg > 1e-6, 1.0 / np.maximum(1e-6, v_deg), 0.0).astype(np.float32)
+                has_nb = v_deg > 1e-6
+                scalp_locked = W[:, 0] >= 0.995
+
+                n_cols = W.shape[1]
+                col_step = 16
+                for it_w in range(6):
+                    for c0 in range(0, n_cols, col_step):
+                        c1 = min(n_cols, c0 + col_step)
+                        blk = W[:, c0:c1]
+                        acc = np.zeros_like(blk)
+                        np.add.at(acc, ea_w, blk[eb_w] * e_wt[:, None])
+                        np.add.at(acc, eb_w, blk[ea_w] * e_wt[:, None])
+                        avg = acc * inv_deg[:, None]
+                        W[has_nb, c0:c1] = 0.45 * blk[has_nb] + 0.55 * avg[has_nb]
+                    if it_w < 2 and np.any(scalp_locked):
+                        W[scalp_locked, 0] = 1.0
+                        W[scalp_locked, 1:] = 0.0
+
+                # Clean prune tiny weights (< 0.004) and re-normalize every vertex to exact 1.0
+                W[W < 0.004] = 0.0
+                row_sums = np.sum(W, axis=1, keepdims=True)
+                zero_rows = (row_sums[:, 0] <= 1e-6)
+                if np.any(zero_rows):
+                    W[zero_rows, 0] = 1.0
+                    row_sums[zero_rows, 0] = 1.0
+                W /= row_sums
+
+            # Batch-write normalized weights cleanly per vertex group (fast Blender API path!)
+            head_nz = np.nonzero(W[:, 0] > 0.003)[0]
+            for vi in head_nz.tolist():
+                vg_head.add([vi], float(W[vi, 0]), "REPLACE")
+            for col_i, si_idx in enumerate(allowed_segs):
+                col_w = W[:, col_i + 1]
+                nz = np.nonzero(col_w > 0.003)[0]
+                if len(nz) > 0:
+                    vg_b = vg_hair[seg_bones[int(si_idx)]]
+                    for vi in nz.tolist():
+                        vg_b.add([vi], float(col_w[vi]), "REPLACE")
 
         _clean_armature_modifiers(hair_obj, arm_obj, clean_old=clean_old)
+        # Enable Dual-Quaternion Preserve Volume -> eliminates candy-wrapper ribbon pinching on hair bends!
+        for m in hair_obj.modifiers:
+            if m.type == "ARMATURE":
+                m.use_deform_preserve_volume = True
+        _restore_pose()
         return f"{hair_obj.name}({len(allowed_cids)} chains, mask-bound, {n_verts}v)"
 
     # --- PATH B: Legacy Auto Skull-Ellipsoid Skinning (when no NC_Hair_Mobility mask exists) ---
@@ -1432,6 +1623,10 @@ def skin_hair_object(
                     vg_hair[seg_bones[int(si_idx)]].add([vi], bw, "REPLACE")
 
     _clean_armature_modifiers(hair_obj, arm_obj, clean_old=clean_old)
+    for m in hair_obj.modifiers:
+        if m.type == "ARMATURE":
+            m.use_deform_preserve_volume = True
+    _restore_pose()
     return f"{hair_obj.name}({len(chains)} chains, {n_verts}v)"
 
 

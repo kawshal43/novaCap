@@ -432,7 +432,7 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
     )
     hair_shield_offset: bpy.props.FloatProperty(  # type: ignore
         name="Shield Gap",
-        default=0.002,
+        default=0.003,
         min=0.0005,
         max=0.02,
         subtype="DISTANCE",
