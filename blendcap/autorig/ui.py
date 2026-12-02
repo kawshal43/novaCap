@@ -407,7 +407,7 @@ class VIEW3D_PT_novacap_hair_modify(bpy.types.Panel):
 
         # --- 2. SIMULATION RANGE, BEND LIMITS & WIND ---
         box_t = layout.box()
-        box_t.label(text="2. Physics Limits, Range & Wind", icon="MOD_WIND")
+        box_t.label(text="2. Physics Limits, Range & Wind", icon="FORCE_WIND")
 
         box_t.prop(props, "hair_use_custom_range", text="Custom Simulation Frame Range")
         if props.hair_use_custom_range:

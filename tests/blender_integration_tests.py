@@ -87,6 +87,33 @@ def run_all():
     check(hasattr(bpy.types, "VIEW3D_PT_novacap_hair_modify"), "Panel VIEW3D_PT_novacap_hair_modify registered")
     check(hasattr(bpy.types, "NOVACAP_UL_hair_chains"), "UIList NOVACAP_UL_hair_chains registered")
 
+    # Verify EVERY icon="..." literal across blendcap/ & bridge/ exists in Blender 5.2's live icon enum!
+    import ast as _ast
+    import pathlib as _pl
+    _valid_icons = {
+        it.identifier
+        for it in bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items
+    }
+    def _str_lits(node):
+        if isinstance(node, _ast.Constant) and isinstance(node.value, str):
+            yield node.value
+        elif isinstance(node, _ast.IfExp):
+            yield from _str_lits(node.body)
+            yield from _str_lits(node.orelse)
+    _bad_icons = []
+    _checked_icons = 0
+    for _p in list((_pl.Path(ROOT) / "blendcap").rglob("*.py")) + list((_pl.Path(ROOT) / "bridge").rglob("*.py")):
+        _tree = _ast.parse(_p.read_text(encoding="utf-8", errors="ignore"), filename=str(_p))
+        for _node in _ast.walk(_tree):
+            if isinstance(_node, _ast.Call):
+                for _kw in _node.keywords:
+                    if _kw.arg == "icon":
+                        for _s in _str_lits(_kw.value):
+                            _checked_icons += 1
+                            if _s not in _valid_icons:
+                                _bad_icons.append((_p.name, _node.lineno, _s))
+    check(len(_bad_icons) == 0, f"All {_checked_icons} UI icon literals valid in Blender 5.2 (bad={_bad_icons})")
+
     # ── TEST 2: Clean Character Setup + Smart Auto-Rig + Studio Facial Skinning ──
     print("\n=== [2] Smart Auto-Rig & Studio 2-Pass Facial Skinning ===")
     keep_meshes = {
