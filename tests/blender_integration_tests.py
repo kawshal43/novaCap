@@ -93,6 +93,11 @@ def run_all():
         "novacap.cloth_clear_bake",
         "novacap.cloth_remove_setup",
         "novacap.cloth_toggle_preview",
+        "novacap.bodycol_toggle_preview",
+        "novacap.bodycol_clear_preview",
+        "novacap.bodycol_scan",
+        "novacap.bodycol_fix",
+        "novacap.bodycol_restore",
         "blendcap.retarget_apply",
         "blendcap.import_bvh",
     ):
@@ -103,6 +108,7 @@ def run_all():
     check(hasattr(bpy.types, "NOVACAP_UL_hair_chains"), "UIList NOVACAP_UL_hair_chains registered")
     check(hasattr(bpy.types, "VIEW3D_PT_novacap_cloth"), "Panel VIEW3D_PT_novacap_cloth registered")
     check(hasattr(bpy.types, "NOVACAP_UL_cloth_meshes"), "UIList NOVACAP_UL_cloth_meshes registered")
+    check(hasattr(bpy.types, "VIEW3D_PT_novacap_body_collision"), "Panel VIEW3D_PT_novacap_body_collision registered")
 
     # Verify EVERY icon="..." literal across blendcap/ & bridge/ exists in Blender 5.2's live icon enum!
     import ast as _ast
@@ -1448,6 +1454,126 @@ def run_all():
         arm_obj.animation_data_clear()
         bpy.data.objects.remove(_wh_obj, do_unlink=True)
         bpy.data.meshes.remove(_wh_mesh, do_unlink=True)
+
+    # ── TEST 12: Standalone Studio Body Self-Collision Cleaner (Hand-in-Head, Chest, Legs, Preview & Backup Restore) ──
+    print("\n=== [12] Studio Body Self-Collision Cleaner (Head/Torso/Legs + Preview + Backup Restore) ===")
+    from blendcap.autorig import body_collision as _bc12
+    from mathutils import Matrix as _Mat12
+
+    arm_obj.animation_data_clear()
+    if _bc12.BACKUP_ACTION_PROP in arm_obj:
+        del arm_obj[_bc12.BACKUP_ACTION_PROP]
+    for _pb in arm_obj.pose.bones:
+        _pb.location = (0, 0, 0)
+        _pb.rotation_quaternion = (1, 0, 0, 0)
+        _pb.rotation_euler = (0, 0, 0)
+    bpy.context.view_layer.update()
+
+    try:
+        props.bodycol_rig = None
+        props.bodycol_body_mesh = None
+        props.bodycol_head = True
+        props.bodycol_torso = True
+        props.bodycol_arms = True
+        props.bodycol_legs = True
+        props.bodycol_include_hair = False
+        props.bodycol_margin = 0.015
+        props.bodycol_head_pad = 0.020
+        props.bodycol_smooth_frames = 4
+
+        _cols12 = _bc12.build_body_colliders(bpy.context, arm_obj, body_obj, props=props)
+        check(
+            "Head" in _cols12 and "Spine2" in _cols12 and "RightHand" in _cols12 and "LeftUpLeg" in _cols12,
+            f"Auto-measured body colliders on {arm_obj.name} ({len(_cols12) - 1} colliders, H={_cols12['_meta']['H']:.2f}m)",
+        )
+
+        # Verify wireframe collider preview spawn & cleanup (and hide_render=True)
+        _np12 = _bc12.build_collider_preview(bpy.context, arm_obj, _cols12)
+        _pcol12 = bpy.data.collections.get(_bc12.COL_PREVIEW_COLLECTION)
+        check(
+            _np12 >= 10 and _bc12.has_collider_preview(scene) and _pcol12 is not None and _pcol12.hide_render,
+            f"Collider preview spawned {_np12} render-hidden wireframe bubbles",
+        )
+        _bc12.clear_collider_preview()
+        check(not _bc12.has_collider_preview(scene), "Collider preview cleared cleanly")
+
+        # Synthesize 30-frame animation driving RightHand deep INSIDE Head + Legs crossing at f=12 (plus outer keys at f=28!)
+        _amw12 = arm_obj.matrix_world.copy()
+        _hc12 = _amw12 @ (arm_obj.pose.bones["Head"].matrix @ _cols12["Head"]["center_l"])
+        _rsh = _amw12 @ arm_obj.pose.bones["RightArm"].head
+        _rel = _amw12 @ arm_obj.pose.bones["RightForeArm"].head
+        _rwr = _amw12 @ arm_obj.pose.bones["RightHand"].head
+        _ru0 = (_amw12 @ arm_obj.pose.bones["RightArm"].matrix).to_3x3().normalized()
+        _rl0 = (_amw12 @ arm_obj.pose.bones["RightForeArm"].matrix).to_3x3().normalized()
+        _rp0 = (_amw12 @ arm_obj.pose.bones["RightArm"].parent.matrix).copy()
+
+        for _f in range(1, 31):
+            _t = math.sin(math.pi * max(0.0, min(1.0, (_f - 1) / 22.0))) ** 1.4 if _f <= 23 else 0.0
+            _rtgt = _rwr.lerp(_hc12 + _Vec((-0.02, -0.01, 0.0)), _t)
+            _el_n, _wr_n = _bc12._solve_two_bone_ik_world(_rsh, _rel, _rwr, _rtgt, _Vec((-0.05, -0.10, -0.05)), _Vec((-0.5, -0.8, 0.0)))
+            _qu = (_rel - _rsh).normalized().rotation_difference((_el_n - _rsh).normalized())
+            _un = _qu.to_matrix() @ _ru0
+            _ql = (_qu @ (_rwr - _rel).normalized()).rotation_difference((_wr_n - _el_n).normalized())
+            _ln = _ql.to_matrix() @ (_qu.to_matrix() @ _rl0)
+            arm_obj.pose.bones["RightArm"].rotation_mode = "QUATERNION"
+            arm_obj.pose.bones["RightForeArm"].rotation_mode = "QUATERNION"
+            arm_obj.pose.bones["RightArm"].rotation_quaternion = _bc12._world_rot_to_basis_quat(arm_obj.data.bones["RightArm"], _rp0, _amw12, _un)
+            arm_obj.pose.bones["RightForeArm"].rotation_quaternion = _bc12._world_rot_to_basis_quat(arm_obj.data.bones["RightForeArm"], _Mat12.Translation(_rsh) @ _un.to_4x4(), _amw12, _ln)
+            arm_obj.pose.bones["RightArm"].keyframe_insert("rotation_quaternion", frame=_f)
+            arm_obj.pose.bones["RightForeArm"].keyframe_insert("rotation_quaternion", frame=_f)
+            _lu = arm_obj.pose.bones["LeftUpLeg"]
+            _ru = arm_obj.pose.bones["RightUpLeg"]
+            _lu.rotation_mode = "XYZ"; _ru.rotation_mode = "XYZ"
+            _lu.rotation_euler = (-0.20 * _t, 0.0, -0.22 * _t)
+            _ru.rotation_euler = (-0.20 * _t, 0.0, 0.22 * _t)
+            _lu.keyframe_insert("rotation_euler", frame=_f)
+            _ru.keyframe_insert("rotation_euler", frame=_f)
+
+        # Record outer keyframe at f=28 to verify custom sub-range [1..24] preserves keys outside range!
+        scene.frame_set(28)
+        bpy.context.view_layer.update()
+        _outer_q_before = arm_obj.pose.bones["RightArm"].matrix_basis.to_quaternion().copy()
+
+        _ok_sc12, _msg_sc12, _st_sc12 = _bc12.scan_self_collisions(bpy.context, arm_obj, body_obj, 1, 24)
+        check(
+            _ok_sc12 and _st_sc12.get("clip_frames", 0) >= 8 and _st_sc12.get("worst_pen_cm", 0.0) > 4.0,
+            f"Scanner detected deep head + leg collisions: {_msg_sc12}",
+        )
+
+        props.bodycol_use_custom_range = True
+        props.bodycol_frame_start = 1
+        props.bodycol_frame_end = 24
+        _ok_fx12, _msg_fx12, _st_fx12 = _bc12.solve_and_bake_self_collisions(bpy.context, arm_obj, body_obj, 1, 24)
+        check(
+            _ok_fx12 and _st_fx12.get("post_worst_pen_cm", 99.0) < 0.8,
+            f"Self-Collision solver resolved deep penetrations smoothly: {_msg_fx12}",
+        )
+
+        # Verify keys outside custom sub-range (f=28) were preserved untouched!
+        scene.frame_set(28)
+        bpy.context.view_layer.update()
+        _outer_q_after = arm_obj.pose.bones["RightArm"].matrix_basis.to_quaternion().copy()
+        check(
+            abs(_outer_q_before.dot(_outer_q_after)) > 0.999,
+            "Custom frame range [1..24] preserved outer keyframes at f=28 untouched",
+        )
+
+        # Verify 1-click Restore Original brings back the exact pre-fix clip count!
+        _ok_rs12, _msg_rs12 = _bc12.restore_backup_action(bpy.context, arm_obj)
+        _ok_sc_after, _, _st_sc_after = _bc12.scan_self_collisions(bpy.context, arm_obj, body_obj, 1, 24)
+        check(
+            _ok_rs12 and _ok_sc_after and _st_sc_after.get("clip_frames") == _st_sc12.get("clip_frames"),
+            f"1-Click Restore Original recovered exact pre-fix animation ({_msg_rs12})",
+        )
+    finally:
+        _bc12.clear_collider_preview()
+        props.bodycol_use_custom_range = False
+        if _bc12.BACKUP_ACTION_PROP in arm_obj:
+            _bk_n12 = str(arm_obj.get(_bc12.BACKUP_ACTION_PROP) or "")
+            if _bk_n12 and _bk_n12 in bpy.data.actions:
+                bpy.data.actions.remove(bpy.data.actions[_bk_n12])
+            del arm_obj[_bc12.BACKUP_ACTION_PROP]
+        arm_obj.animation_data_clear()
 
     # Summary
     print("\n==========================================")

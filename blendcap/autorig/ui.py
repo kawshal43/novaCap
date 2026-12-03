@@ -729,3 +729,93 @@ class VIEW3D_PT_novacap_cloth(bpy.types.Panel):
                 n_baked += 1
         if n_baked > 0:
             box_c.label(text=f"Baked cache active on {n_baked}/{len(enabled_items)} garment(s).", icon="CHECKMARK")
+
+
+class VIEW3D_PT_novacap_body_collision(bpy.types.Panel):
+    """Standalone Studio Body Self-Collision Cleaner — works on any animated humanoid rig."""
+
+    bl_label = "Body Self-Collision Fix"
+    bl_idname = "VIEW3D_PT_novacap_body_collision"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Nova Cap"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        from .body_collision import (
+            BACKUP_ACTION_PROP,
+            has_collider_preview,
+            resolve_collision_targets,
+        )
+
+        layout = self.layout
+        props = context.scene.novacap_autorig
+        arm, body = resolve_collision_targets(context)
+
+        # --- 1. TARGETS (WORKS ON ANY RIG — STANDALONE EXTERNAL TOOL) ---
+        box_t = layout.box()
+        box_t.label(text="1. Character Targets (Any Rig)", icon="OUTLINER_OB_ARMATURE")
+        box_t.prop(props, "bodycol_rig", text="Rig")
+        box_t.prop(props, "bodycol_body_mesh", text="Body")
+        if arm is not None:
+            b_lbl = body.name if body is not None else "Auto (Bone Estimate)"
+            box_t.label(text=f"Active: {arm.name} · Mesh: {b_lbl}", icon="CHECKMARK")
+        else:
+            box_t.label(text="Select an animated Armature or pick Rig above.", icon="INFO")
+
+        # --- 2. COLLISION ZONES & CLEARANCE ---
+        box_z = layout.box()
+        box_z.label(text="2. Safety Bubbles & Clearance", icon="MOD_PHYSICS")
+        grid = box_z.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        grid.prop(props, "bodycol_head")
+        grid.prop(props, "bodycol_torso")
+        grid.prop(props, "bodycol_arms")
+        grid.prop(props, "bodycol_legs")
+        grid.prop(props, "bodycol_include_hair")
+        grid.prop(props, "bodycol_floor")
+        if props.bodycol_floor:
+            box_z.prop(props, "bodycol_floor_z")
+
+        row_m = box_z.row(align=True)
+        row_m.prop(props, "bodycol_margin", text="Margin")
+        row_m.prop(props, "bodycol_head_pad", text="Head Pad")
+
+        row_s = box_z.row(align=True)
+        row_s.prop(props, "bodycol_smooth_frames")
+        row_s.prop(props, "bodycol_clavicle_assist", text="Clavicle", toggle=True)
+        row_s.prop(props, "bodycol_keep_hand_orient", text="Hand Pose", toggle=True)
+
+        prev_on = has_collider_preview(context.scene)
+        row_pv = box_z.row(align=True)
+        row_pv.operator(
+            "novacap.bodycol_toggle_preview",
+            text="Hide Collider Bubbles" if prev_on else "Preview Collider Bubbles",
+            icon="HIDE_ON" if prev_on else "MESH_UVSPHERE",
+            depress=prev_on,
+        )
+
+        # --- 3. SCAN & FIX ---
+        box_f = layout.box()
+        box_f.label(text="3. Scan & Clean Animation", icon="SHADERFX")
+        box_f.prop(props, "bodycol_use_custom_range", text="Custom Frame Range")
+        if props.bodycol_use_custom_range:
+            row_fr = box_f.row(align=True)
+            row_fr.prop(props, "bodycol_frame_start")
+            row_fr.prop(props, "bodycol_frame_end")
+
+        row_sc = box_f.row(align=True)
+        row_sc.operator("novacap.bodycol_scan", text="Scan Clips", icon="VIEWZOOM")
+        has_bk = bool(arm is not None and arm.get(BACKUP_ACTION_PROP) and bpy.data.actions.get(str(arm.get(BACKUP_ACTION_PROP))))
+        sub_rb = row_sc.row(align=True)
+        sub_rb.enabled = has_bk
+        sub_rb.operator("novacap.bodycol_restore", text="Restore Original", icon="LOOP_BACK")
+
+        row_go = box_f.row(align=True)
+        row_go.scale_y = 1.35
+        row_go.operator("novacap.bodycol_fix", text="Fix Self-Collisions", icon="PLAY")
+
+        if props.bodycol_last_scan:
+            info_b = box_f.box()
+            info_b.label(text=props.bodycol_last_scan[:72], icon="INFO")
+            if len(props.bodycol_last_scan) > 72:
+                info_b.label(text=props.bodycol_last_scan[72:144])

@@ -70,6 +70,25 @@ def _on_cloth_polish_update(self, context):
         pass
 
 
+def _on_bodycol_preview_update(self, context):
+    """Live-refresh wireframe body collider preview bubbles when margin/head padding changes."""
+    try:
+        from .body_collision import (
+            build_body_colliders,
+            build_collider_preview,
+            has_collider_preview,
+            resolve_collision_targets,
+        )
+        if not has_collider_preview(context.scene):
+            return
+        arm, body = resolve_collision_targets(context)
+        if arm is not None:
+            cols = build_body_colliders(context, arm, body, props=self)
+            build_collider_preview(context, arm, cols)
+    except Exception:
+        pass
+
+
 class NovaCapClothItem(bpy.types.PropertyGroup):
     """One garment mesh configured for Studio Cloth Simulation."""
 
@@ -786,6 +805,104 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
     )
     cloth_frame_start: bpy.props.IntProperty(name="Start", default=1, min=0, max=100000)  # type: ignore
     cloth_frame_end: bpy.props.IntProperty(name="End", default=120, min=1, max=100000)  # type: ignore
+
+    # =====================================================================
+    # Studio Body Self-Collision Cleaner (Standalone External Feature)
+    # =====================================================================
+    bodycol_rig: bpy.props.PointerProperty(  # type: ignore
+        name="Target Rig",
+        type=bpy.types.Object,
+        poll=_poll_armature,
+        description="Optional override Armature to clean (leave blank to auto-use Nova Cap Rig / active rig)",
+    )
+    bodycol_body_mesh: bpy.props.PointerProperty(  # type: ignore
+        name="Body Mesh",
+        type=bpy.types.Object,
+        poll=_poll_mesh,
+        description="Optional override Body Mesh used to auto-measure stylized head/torso/limb volumes",
+    )
+    bodycol_head: bpy.props.BoolProperty(  # type: ignore
+        name="Head & Face",
+        default=True,
+        description="Prevent hands, wrists & forearms from penetrating the head, face, cheeks & neck",
+    )
+    bodycol_torso: bpy.props.BoolProperty(  # type: ignore
+        name="Torso & Hips",
+        default=True,
+        description="Prevent hands, forearms & elbows from clipping through chest, belly, hips & thighs",
+    )
+    bodycol_arms: bpy.props.BoolProperty(  # type: ignore
+        name="Arm vs Arm",
+        default=True,
+        description="Keep left and right hands/forearms from passing through each other",
+    )
+    bodycol_legs: bpy.props.BoolProperty(  # type: ignore
+        name="Leg vs Leg",
+        default=True,
+        description="Keep left and right thighs, knees & shins from intersecting during crosses/spins",
+    )
+    bodycol_include_hair: bpy.props.BoolProperty(  # type: ignore
+        name="Hair Volume",
+        default=True,
+        update=_on_bodycol_preview_update,
+        description="Expand the Head safety bubble to include surrounding hair crown/side volume",
+    )
+    bodycol_floor: bpy.props.BoolProperty(  # type: ignore
+        name="Floor Lock",
+        default=False,
+        description="Prevent feet and hands from dipping below Floor Z height",
+    )
+    bodycol_floor_z: bpy.props.FloatProperty(  # type: ignore
+        name="Floor Z",
+        default=0.0,
+        min=-10.0,
+        max=10.0,
+        subtype="DISTANCE",
+        description="Ground plane Z height enforced when Floor Lock is enabled",
+    )
+    bodycol_margin: bpy.props.FloatProperty(  # type: ignore
+        name="Skin Margin",
+        default=0.015,
+        min=0.0,
+        max=0.08,
+        subtype="DISTANCE",
+        update=_on_bodycol_preview_update,
+        description="Minimum skin clearance gap maintained outside body colliders (scaled to character height)",
+    )
+    bodycol_head_pad: bpy.props.FloatProperty(  # type: ignore
+        name="Head/Hair Pad",
+        default=0.020,
+        min=0.0,
+        max=0.10,
+        subtype="DISTANCE",
+        update=_on_bodycol_preview_update,
+        description="Extra cushion around big stylized heads & hair so hands arc gracefully around cheeks/curls",
+    )
+    bodycol_smooth_frames: bpy.props.IntProperty(  # type: ignore
+        name="Smooth Arc (f)",
+        default=5,
+        min=0,
+        max=16,
+        description="Anticipation & ease-out arc window in frames (prevents robotic snapping near contact)",
+    )
+    bodycol_clavicle_assist: bpy.props.BoolProperty(  # type: ignore
+        name="Clavicle Assist",
+        default=True,
+        description="Let shoulders shrug/rotate gently (<=11 deg) when arcing around a large stylized head",
+    )
+    bodycol_keep_hand_orient: bpy.props.BoolProperty(  # type: ignore
+        name="Keep Hand Pose",
+        default=True,
+        description="Preserve natural wrist/hand orientation while the arm routes around the body",
+    )
+    bodycol_use_custom_range: bpy.props.BoolProperty(  # type: ignore
+        name="Custom Frame Range",
+        default=False,
+        description="Clean self-collisions only within a custom Start/End range (preserves all keys outside range)",
+    )
+    bodycol_frame_start: bpy.props.IntProperty(name="Start", default=1, min=0, max=100000)  # type: ignore
+    bodycol_frame_end: bpy.props.IntProperty(name="End", default=200, min=1, max=100000)  # type: ignore
+    bodycol_last_scan: bpy.props.StringProperty(name="Last Scan", default="")  # type: ignore
 
     status_message: bpy.props.StringProperty(  # type: ignore
         name="Status",
