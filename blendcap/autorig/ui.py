@@ -819,3 +819,221 @@ class VIEW3D_PT_novacap_body_collision(bpy.types.Panel):
             info_b.label(text=props.bodycol_last_scan[:72], icon="INFO")
             if len(props.bodycol_last_scan) > 72:
                 info_b.label(text=props.bodycol_last_scan[72:144])
+
+
+class VIEW3D_PT_novacap_hair_groom(bpy.types.Panel):
+    """Standalone Film-Grade Hair Groom Studio — Native Hair Curves, Default Presets,
+    Cards-to-Strands Converter & Blender 5.2 XPBD Hair Dynamics."""
+
+    bl_label = "Hair Groom Studio"
+    bl_idname = "VIEW3D_PT_novacap_hair_groom"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Nova Cap"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        from .hair_groom import (
+            HAIRGROOM_SOURCE_PROP,
+            is_dynamics_enabled,
+            resolve_active_groom,
+            resolve_groom_targets,
+            resolve_source_hair_card,
+            supports_native_hair_dynamics,
+        )
+
+        layout = self.layout
+        props = context.scene.novacap_autorig
+        body, arm = resolve_groom_targets(context, props)
+        cobj = resolve_active_groom(context, props)
+        src_card = resolve_source_hair_card(context, props)
+
+        # --- 1. TARGET CHARACTER & SCALP ---
+        box_t = layout.box()
+        box_t.label(text="1. Character Scalp & Groom", icon="OUTLINER_OB_CURVES")
+        box_t.prop(props, "hairgroom_body_mesh", text="Body")
+        box_t.prop(props, "hairgroom_active_curves", text="Groom")
+        if body is not None:
+            rig_txt = arm.name if arm is not None else "Static Mesh"
+            box_t.label(text=f"Scalp: {body.name} · Rig: {rig_txt}", icon="CHECKMARK")
+        else:
+            box_t.label(text="Pick or select character Body mesh.", icon="INFO")
+
+        row_sc = box_t.row(align=True)
+        in_wp = context.mode == "PAINT_WEIGHT" and context.active_object == body
+        row_sc.operator(
+            "novacap.hairgroom_paint_scalp",
+            text="Done Scalp" if in_wp else "Inspect Scalp",
+            icon="WPAINT_HLT",
+            depress=in_wp,
+        )
+        in_sculpt = context.mode == "SCULPT_CURVES" and cobj is not None and context.active_object == cobj
+        sub_sc = row_sc.row(align=True)
+        sub_sc.enabled = cobj is not None
+        sub_sc.operator(
+            "novacap.hairgroom_toggle_sculpt",
+            text="Exit Sculpt" if in_sculpt else "Sculpt / Comb",
+            icon="SCULPTMODE_HLT",
+            depress=in_sculpt,
+        )
+
+        # --- 2. CREATE FILM HAIR (DEFAULT PRESETS / CARDS -> CURVES / EMPTY) ---
+        box_c = layout.box()
+        box_c.label(text="2. Add / Convert Film Hair", icon="STRANDS")
+        box_c.prop(props, "hairgroom_preset", text="Style")
+
+        row_pb = box_c.row(align=True)
+        row_pb.prop(props, "hairgroom_part", text="Part")
+        row_pb.prop(props, "hairgroom_bangs", text="Bangs")
+
+        row_lv = box_c.row(align=True)
+        row_lv.prop(props, "hairgroom_length_scale")
+        row_lv.prop(props, "hairgroom_volume")
+
+        row_gs = box_c.row(align=True)
+        row_gs.prop(props, "hairgroom_guide_count")
+        row_gs.prop(props, "hairgroom_seed")
+
+        row_opt = box_c.row(align=True)
+        row_opt.prop(props, "hairgroom_hide_original", toggle=True)
+        row_opt.prop(props, "hairgroom_add_ties", toggle=True)
+        row_opt.prop(props, "hairgroom_auto_dynamics", toggle=True)
+
+        row_gen = box_c.row(align=True)
+        row_gen.scale_y = 1.35
+        op_rep = row_gen.operator(
+            "novacap.hairgroom_generate_preset",
+            text="Replace Preset" if cobj is not None else "Generate Hairstyle",
+            icon="SHADERFX",
+        )
+        op_rep.preset = ""
+        op_rep.replace_existing = True
+        if cobj is not None:
+            op_add = row_gen.operator("novacap.hairgroom_generate_preset", text="", icon="ADD")
+            op_add.preset = ""
+            op_add.replace_existing = False
+
+        box_c.separator(factor=0.4)
+        box_c.prop(props, "hairgroom_source_card", text="Hair Cards")
+        row_cv = box_c.row(align=True)
+        sub_cv = row_cv.row(align=True)
+        sub_cv.enabled = src_card is not None
+        sub_cv.operator(
+            "novacap.hairgroom_convert_cards",
+            text="Cards -> Real Hair",
+            icon="MESH_DATA",
+        )
+        row_cv.operator("novacap.hairgroom_add_empty", text="Blank Groom", icon="ADD")
+
+        if cobj is not None:
+            row_ab = box_c.row(align=True)
+            has_src = bool(cobj.get(HAIRGROOM_SOURCE_PROP) and bpy.data.objects.get(str(cobj.get(HAIRGROOM_SOURCE_PROP))))
+            if has_src:
+                so = bpy.data.objects[str(cobj.get(HAIRGROOM_SOURCE_PROP))]
+                row_ab.operator(
+                    "novacap.hairgroom_toggle_source",
+                    text="Show Old Hair" if so.hide_viewport else "Hide Old Hair",
+                    icon="HIDE_OFF" if so.hide_viewport else "HIDE_ON",
+                )
+            row_ab.operator("novacap.hairgroom_remove", text="Remove Groom", icon="TRASH")
+
+        # --- 3. LIVE SHAPE, DENSITY & FILM SHADER ---
+        box_s = layout.box()
+        box_s.label(text="3. Live Groom & Film Shader", icon="MATERIAL")
+        if cobj is not None:
+            n_g = len(cobj.data.curves)
+            box_s.label(text=f"Active: {cobj.name} ({n_g} guides)", icon="OUTLINER_OB_CURVES")
+        col_s = box_s.column(align=True)
+        col_s.enabled = cobj is not None
+
+        r1 = col_s.row(align=True)
+        r1.prop(props, "hairgroom_density")
+        r1.prop(props, "hairgroom_viewport_ratio")
+
+        r2 = col_s.row(align=True)
+        r2.prop(props, "hairgroom_thickness_mm")
+        r2.prop(props, "hairgroom_tip_taper")
+
+        r3 = col_s.row(align=True)
+        r3.prop(props, "hairgroom_clump")
+        r3.prop(props, "hairgroom_spread")
+
+        r4 = col_s.row(align=True)
+        r4.prop(props, "hairgroom_curl")
+        r4.prop(props, "hairgroom_curl_freq")
+
+        r5 = col_s.row(align=True)
+        r5.prop(props, "hairgroom_noise")
+        r5.prop(props, "hairgroom_frizz")
+        r5.prop(props, "hairgroom_smooth")
+
+        box_s.separator(factor=0.4)
+        row_sh = box_s.row(align=True)
+        row_sh.prop(props, "hairgroom_shader", text="Color")
+        if props.hairgroom_shader == "CUSTOM":
+            row_sh.prop(props, "hairgroom_custom_color", text="")
+        row_sr = box_s.row(align=True)
+        row_sr.prop(props, "hairgroom_roughness")
+        sub_ap = row_sr.row(align=True)
+        sub_ap.enabled = cobj is not None
+        sub_ap.operator("novacap.hairgroom_apply_shader", text="Refresh", icon="FILE_REFRESH")
+
+        # --- 4. NATIVE BLENDER 5.2 XPBD HAIR DYNAMICS ---
+        box_d = layout.box()
+        box_d.label(text="4. Native 5.2 XPBD Hair Dynamics", icon="MOD_PHYSICS")
+        if not supports_native_hair_dynamics():
+            box_d.label(text="Requires Blender 5.0+ for XPBD Hair Dynamics.", icon="INFO")
+            return
+
+        dyn_on = is_dynamics_enabled(cobj)
+        row_d1 = box_d.row(align=True)
+        row_d1.prop(props, "hairgroom_dyn_substeps")
+        row_d1.prop(props, "hairgroom_dyn_constraint_steps")
+
+        row_d2 = box_d.row(align=True)
+        row_d2.prop(props, "hairgroom_dyn_bendiness")
+        row_d2.prop(props, "hairgroom_dyn_root_bend")
+
+        row_d3 = box_d.row(align=True)
+        row_d3.prop(props, "hairgroom_dyn_gravity")
+        row_d3.prop(props, "hairgroom_dyn_damping")
+
+        row_d4 = box_d.row(align=True)
+        row_d4.prop(props, "hairgroom_dyn_stretchiness")
+        row_d4.prop(props, "hairgroom_dyn_friction")
+
+        row_dc = box_d.row(align=True)
+        row_dc.prop(props, "hairgroom_dyn_surface_collision", text="Body", toggle=True)
+        row_dc.prop(props, "hairgroom_collide_clothes", text="Dress", toggle=True)
+        row_dc.prop(props, "hairgroom_dyn_clip_guard", text="0% Clip", toggle=True)
+
+        box_d.prop(props, "hairgroom_collider_mesh", text="Extra Coll.")
+        row_dw = box_d.row(align=True)
+        row_dw.prop(props, "hairgroom_dyn_wind", icon="FORCE_WIND")
+        if props.hairgroom_dyn_wind > 0.001:
+            box_d.prop(props, "hairgroom_dyn_wind_dir", text="")
+
+        box_d.prop(props, "hairgroom_dyn_use_custom_range", text="Custom Frame Range")
+        if props.hairgroom_dyn_use_custom_range:
+            rfr = box_d.row(align=True)
+            rfr.prop(props, "hairgroom_dyn_frame_start")
+            rfr.prop(props, "hairgroom_dyn_frame_end")
+
+        col_btn = box_d.column(align=True)
+        col_btn.enabled = cobj is not None
+        row_en = col_btn.row(align=True)
+        op_on = row_en.operator(
+            "novacap.hairgroom_setup_dynamics",
+            text="Update XPBD Physics" if dyn_on else "Enable XPBD Physics",
+            icon="CHECKMARK" if dyn_on else "MOD_WAVE",
+            depress=dyn_on,
+        )
+        op_on.enable = True
+        if dyn_on:
+            op_off = row_en.operator("novacap.hairgroom_setup_dynamics", text="Off", icon="PAUSE")
+            op_off.enable = False
+
+        row_bk = col_btn.row(align=True)
+        row_bk.scale_y = 1.30
+        row_bk.operator("novacap.hairgroom_bake_dynamics", text="Bake Physics Cache", icon="PLAY")
+        row_bk.operator("novacap.hairgroom_clear_bake", text="", icon="X")

@@ -73,6 +73,19 @@ from .body_collision import (
     NOVACAP_OT_bodycol_fix,
     NOVACAP_OT_bodycol_restore,
 )
+from .hair_groom import (
+    NOVACAP_OT_hairgroom_generate_preset,
+    NOVACAP_OT_hairgroom_convert_cards,
+    NOVACAP_OT_hairgroom_add_empty,
+    NOVACAP_OT_hairgroom_toggle_sculpt,
+    NOVACAP_OT_hairgroom_apply_shader,
+    NOVACAP_OT_hairgroom_setup_dynamics,
+    NOVACAP_OT_hairgroom_bake_dynamics,
+    NOVACAP_OT_hairgroom_clear_bake,
+    NOVACAP_OT_hairgroom_paint_scalp,
+    NOVACAP_OT_hairgroom_toggle_source,
+    NOVACAP_OT_hairgroom_remove,
+)
 from .ui import (
     NOVACAP_UL_hair_meshes,
     NOVACAP_UL_hair_chains,
@@ -81,6 +94,7 @@ from .ui import (
     VIEW3D_PT_novacap_hair_modify,
     VIEW3D_PT_novacap_cloth,
     VIEW3D_PT_novacap_body_collision,
+    VIEW3D_PT_novacap_hair_groom,
 )
 
 CLASSES = (
@@ -145,10 +159,22 @@ CLASSES = (
     NOVACAP_OT_bodycol_scan,
     NOVACAP_OT_bodycol_fix,
     NOVACAP_OT_bodycol_restore,
+    NOVACAP_OT_hairgroom_generate_preset,
+    NOVACAP_OT_hairgroom_convert_cards,
+    NOVACAP_OT_hairgroom_add_empty,
+    NOVACAP_OT_hairgroom_toggle_sculpt,
+    NOVACAP_OT_hairgroom_apply_shader,
+    NOVACAP_OT_hairgroom_setup_dynamics,
+    NOVACAP_OT_hairgroom_bake_dynamics,
+    NOVACAP_OT_hairgroom_clear_bake,
+    NOVACAP_OT_hairgroom_paint_scalp,
+    NOVACAP_OT_hairgroom_toggle_source,
+    NOVACAP_OT_hairgroom_remove,
     VIEW3D_PT_novacap_autorig,
     VIEW3D_PT_novacap_hair_modify,
     VIEW3D_PT_novacap_cloth,
     VIEW3D_PT_novacap_body_collision,
+    VIEW3D_PT_novacap_hair_groom,
 )
 
 

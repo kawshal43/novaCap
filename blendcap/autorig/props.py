@@ -14,6 +14,28 @@ def _poll_armature(self, obj):
     return obj is not None and obj.type == "ARMATURE"
 
 
+def _poll_curves(self, obj):
+    return obj is not None and obj.type == "CURVES"
+
+
+def _on_hairgroom_mod_update(self, context):
+    """Live-update procedural Hair Groom Geometry Nodes modifiers when a slider changes."""
+    try:
+        from .hair_groom import live_update_active_groom
+        live_update_active_groom(context, props=self)
+    except Exception:
+        pass
+
+
+def _on_hairgroom_shader_update(self, context):
+    """Live-update dual-output film hair material when shader preset, color, or roughness changes."""
+    try:
+        from .hair_groom import live_update_active_shader
+        live_update_active_shader(context, props=self)
+    except Exception:
+        pass
+
+
 _HAIR_PHYSICS_PRESETS = {
     "PONYTAIL":   {"gravity": 1.00, "stiffness": 0.42, "damping": 0.22, "wind": 0.12},
     "LONG_SILKY": {"gravity": 1.10, "stiffness": 0.22, "damping": 0.18, "wind": 0.20},
@@ -903,6 +925,347 @@ class NovaCapAutoRigProperties(bpy.types.PropertyGroup):
     bodycol_frame_start: bpy.props.IntProperty(name="Start", default=1, min=0, max=100000)  # type: ignore
     bodycol_frame_end: bpy.props.IntProperty(name="End", default=200, min=1, max=100000)  # type: ignore
     bodycol_last_scan: bpy.props.StringProperty(name="Last Scan", default="")  # type: ignore
+
+    # =====================================================================
+    # Hair Groom Studio Properties (Standalone Native Hair Curves + XPBD)
+    # =====================================================================
+    hairgroom_body_mesh: bpy.props.PointerProperty(  # type: ignore
+        name="Body / Scalp",
+        type=bpy.types.Object,
+        poll=_poll_mesh,
+        description="Optional override character Body/Head mesh (leave blank to auto-detect)",
+    )
+    hairgroom_active_curves: bpy.props.PointerProperty(  # type: ignore
+        name="Active Groom",
+        type=bpy.types.Object,
+        poll=_poll_curves,
+        description="Active Hair Curves groom edited by live sliders, shader & XPBD dynamics",
+    )
+    hairgroom_source_card: bpy.props.PointerProperty(  # type: ignore
+        name="Source Hair Cards",
+        type=bpy.types.Object,
+        poll=_poll_mesh,
+        description="Existing hair-card mesh to hide or convert into real film Hair Curves",
+    )
+    hairgroom_collider_mesh: bpy.props.PointerProperty(  # type: ignore
+        name="Extra Collider",
+        type=bpy.types.Object,
+        poll=_poll_mesh,
+        description="Optional specific dress/garment mesh for XPBD hair collision (blank = auto-detect clothes)",
+    )
+    hairgroom_preset: bpy.props.EnumProperty(  # type: ignore
+        name="Hairstyle",
+        items=[
+            ("LONG_WAVY", "Long Wavy (Hero)", "Voluminous cascading S-waves past chest/mid-back with natural parting & tendrils"),
+            ("LONG_STRAIGHT", "Long Silky Straight", "Sleek glossy straight curtain reaching mid-back with feathered tips"),
+            ("SHOULDER_BOB", "Shoulder Bob", "Chic layered chin-to-shoulder curved bob gently framing the jawline"),
+            ("HIGH_PONYTAIL", "High Ponytail", "Smoothly gathered radial crown wrap with hair tie & bouncy wavy tail"),
+            ("LOW_PONYTAIL", "Low Ponytail", "Soft parted sides gathered gracefully at the nape with flowing tail"),
+            ("TWIN_TAILS", "Twin-Tails", "Center-parted symmetric radial wraps with hair ties & wavy pigtails"),
+            ("LONG_BRAID", "Long Braid", "Sleek gathered scalp feeding into a lush intertwined 3-strand back braid"),
+            ("CURLY_VOLUMINOUS", "Voluminous Curls", "Rich bouncy spiral ringlets forming a soft layered halo silhouette"),
+            ("SHORT_PIXIE", "Short Layered / Pixie", "Modern textured layered short cut tapering around temples, ears & nape"),
+        ],
+        default="LONG_WAVY",
+        description="Built-in sculpted hairstyle preset auto-fitted to the character's anatomical scalp",
+    )
+    hairgroom_part: bpy.props.EnumProperty(  # type: ignore
+        name="Part",
+        items=[
+            ("CENTER", "Center", "Classic balanced center crown part"),
+            ("LEFT", "Left", "Asymmetric part shifted toward character's left"),
+            ("RIGHT", "Right", "Asymmetric part shifted toward character's right"),
+            ("NONE", "Swept Back", "Smooth continuous backward flow with no hard part line"),
+        ],
+        default="CENTER",
+        description="Crown hair parting line",
+    )
+    hairgroom_bangs: bpy.props.EnumProperty(  # type: ignore
+        name="Bangs",
+        items=[
+            ("CURTAIN", "Curtain", "Soft center-parted swooping bangs framing the cheekbones (clears eyes)"),
+            ("WISPY", "Wispy", "Airy feathered forehead wisps grazing right above the eyebrows"),
+            ("FULL_STRAIGHT", "Full Rounded", "Classic soft rounded brow-skimming fringe hugging the forehead"),
+            ("SIDE_SWEPT", "Side-Swept", "Elegant diagonal fringe sweeping across upper forehead into side locks"),
+            ("NONE", "None", "Clean open forehead hairline"),
+        ],
+        default="CURTAIN",
+        description="Front bangs / fringe overlay combined cleanly with any hairstyle preset",
+    )
+    hairgroom_length_scale: bpy.props.FloatProperty(  # type: ignore
+        name="Length",
+        default=1.0,
+        min=0.45,
+        max=1.75,
+        description="Overall hairstyle length multiplier (applied when generating preset)",
+    )
+    hairgroom_volume: bpy.props.FloatProperty(  # type: ignore
+        name="Volume",
+        default=1.0,
+        min=0.50,
+        max=1.75,
+        description="Crown root lift & layered 3D shell fullness (applied when generating preset)",
+    )
+    hairgroom_guide_count: bpy.props.IntProperty(  # type: ignore
+        name="Guides",
+        default=360,
+        min=80,
+        max=650,
+        description="Number of scalp guide curves simulated by XPBD dynamics (320-420 recommended for film quality)",
+    )
+    hairgroom_seed: bpy.props.IntProperty(  # type: ignore
+        name="Seed",
+        default=42,
+        min=0,
+        max=9999,
+        description="Random variation seed for scalp guide placement & organic waves",
+    )
+    hairgroom_hide_original: bpy.props.BoolProperty(  # type: ignore
+        name="Hide Old Hair",
+        default=True,
+        description="Non-destructively hide the character's original hair-card mesh when adding real Hair Curves",
+    )
+    hairgroom_add_ties: bpy.props.BoolProperty(  # type: ignore
+        name="Hair Ties",
+        default=True,
+        description="Add matching fabric scrunchy/hair-tie rings for Ponytail, Twin-Tails & Braid presets",
+    )
+    hairgroom_auto_dynamics: bpy.props.BoolProperty(  # type: ignore
+        name="Auto Dynamics",
+        default=False,
+        description="Automatically enable Blender 5.2 XPBD Hair Dynamics right after generating hair",
+    )
+
+    # Live non-destructive groom sliders
+    hairgroom_density: bpy.props.FloatProperty(  # type: ignore
+        name="Render Density",
+        default=1.0,
+        min=0.15,
+        max=2.0,
+        update=_on_hairgroom_mod_update,
+        description="Render strand count multiplier (~35k strands at 1.0x; stays lightweight in viewport)",
+    )
+    hairgroom_viewport_ratio: bpy.props.FloatProperty(  # type: ignore
+        name="Viewport %",
+        default=0.35,
+        min=0.05,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_hairgroom_mod_update,
+        description="Fraction of render strands shown in 3D viewport for fast interactive playback (F12 always renders 100%)",
+    )
+    hairgroom_spread: bpy.props.FloatProperty(  # type: ignore
+        name="Lock Spread",
+        default=1.0,
+        min=0.30,
+        max=2.0,
+        update=_on_hairgroom_mod_update,
+        description="Root bundle spread radius around each guide curve",
+    )
+    hairgroom_thickness_mm: bpy.props.FloatProperty(  # type: ignore
+        name="Thick (mm)",
+        default=0.46,
+        min=0.12,
+        max=2.50,
+        update=_on_hairgroom_mod_update,
+        description="Strand root radius in millimeters (auto-scaled to character head size)",
+    )
+    hairgroom_tip_taper: bpy.props.FloatProperty(  # type: ignore
+        name="Tip Taper",
+        default=0.10,
+        min=0.02,
+        max=0.80,
+        subtype="FACTOR",
+        update=_on_hairgroom_mod_update,
+        description="Tip radius fraction relative to root (lower = softer wispy salon ends)",
+    )
+    hairgroom_clump: bpy.props.FloatProperty(  # type: ignore
+        name="Clump",
+        default=0.42,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_hairgroom_mod_update,
+        description="Macro & micro lock clumping strength (gives rich Pixar lock definition)",
+    )
+    hairgroom_curl: bpy.props.FloatProperty(  # type: ignore
+        name="Curl / Wave",
+        default=0.22,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_hairgroom_mod_update,
+        description="Spiral curl / wave intensity starting softly below the roots",
+    )
+    hairgroom_curl_freq: bpy.props.FloatProperty(  # type: ignore
+        name="Wave Freq",
+        default=2.4,
+        min=0.3,
+        max=10.0,
+        update=_on_hairgroom_mod_update,
+        description="Number of wave/curl turns along the strand length",
+    )
+    hairgroom_noise: bpy.props.FloatProperty(  # type: ignore
+        name="Flow Noise",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_hairgroom_mod_update,
+        description="Organic 3D noise variation breaking up uniform strands",
+    )
+    hairgroom_frizz: bpy.props.FloatProperty(  # type: ignore
+        name="Flyaways",
+        default=0.35,
+        min=0.0,
+        max=2.0,
+        update=_on_hairgroom_mod_update,
+        description="Fine natural flyaway frizz that catches cinematic rim lighting",
+    )
+    hairgroom_smooth: bpy.props.IntProperty(  # type: ignore
+        name="Smooth",
+        default=2,
+        min=0,
+        max=10,
+        update=_on_hairgroom_mod_update,
+        description="Gentle length-preserving curve smoothing iterations",
+    )
+
+    # Dual-output Film Hair Shader properties
+    hairgroom_shader: bpy.props.EnumProperty(  # type: ignore
+        name="Hair Color",
+        items=[
+            ("GOLDEN_BLONDE", "Golden Blonde", "Warm sunlit Pixar blonde with soft honey roots"),
+            ("HONEY_BROWN", "Honey Brown", "Warm caramel-chestnut brown with golden highlights"),
+            ("CHOCOLATE_BROWN", "Chocolate Brown", "Rich glossy medium-dark brown"),
+            ("DARK_ESPRESSO", "Dark Espresso", "Deep natural near-black brown with warm sheen"),
+            ("JET_BLACK", "Jet Black", "Silk raven black with crisp reflection"),
+            ("AUBURN_GINGER", "Auburn / Ginger", "Warm natural redhead with copper-gold glow"),
+            ("COPPER_RED", "Copper Red", "Vibrant cinematic fiery copper-red"),
+            ("PLATINUM_SILVER", "Platinum Silver", "Luminous cool icy silver-blonde"),
+            ("STRAWBERRY_BLONDE", "Strawberry Blonde", "Delicate peach-gold blonde"),
+            ("ROSE_PASTEL", "Rose Pastel", "Soft stylized dusty rose-pink tint"),
+            ("AUTO_SAMPLE", "Auto-Sample Card", "Sample hair color directly from source hair card texture"),
+            ("CUSTOM", "Custom Color", "Use custom color picker below"),
+        ],
+        default="GOLDEN_BLONDE",
+        update=_on_hairgroom_shader_update,
+        description="Dual-output film hair material (Principled Hair BSDF in Cycles + glossy strand shader in EEVEE)",
+    )
+    hairgroom_custom_color: bpy.props.FloatVectorProperty(  # type: ignore
+        name="Tint",
+        subtype="COLOR",
+        default=(0.64, 0.49, 0.27),
+        min=0.0,
+        max=1.0,
+        update=_on_hairgroom_shader_update,
+        description="Custom hair mid-tone color (auto-generates darker roots & sun-kissed tips)",
+    )
+    hairgroom_roughness: bpy.props.FloatProperty(  # type: ignore
+        name="Roughness",
+        default=0.29,
+        min=0.10,
+        max=0.75,
+        subtype="FACTOR",
+        update=_on_hairgroom_shader_update,
+        description="Hair sheen roughness (lower = silkier specular band)",
+    )
+
+    # Native Blender 5.2 XPBD Hair Dynamics properties
+    hairgroom_dyn_substeps: bpy.props.IntProperty(  # type: ignore
+        name="Substeps",
+        default=8,
+        min=2,
+        max=24,
+        description="XPBD solver substeps per frame (8 = fast & stable, 12-16 = fast dance whips)",
+    )
+    hairgroom_dyn_constraint_steps: bpy.props.IntProperty(  # type: ignore
+        name="Constraints",
+        default=12,
+        min=4,
+        max=32,
+        description="XPBD constraint iterations per substep (higher = less stretch & crisper shape)",
+    )
+    hairgroom_dyn_bendiness: bpy.props.FloatProperty(  # type: ignore
+        name="Bendiness",
+        default=0.44,
+        min=0.02,
+        max=1.0,
+        subtype="FACTOR",
+        description="Mid-to-tip flexibility (0.2 = stiff styled cut, 0.44 = balanced Pixar flow, 0.7 = ultra-silky)",
+    )
+    hairgroom_dyn_root_bend: bpy.props.FloatProperty(  # type: ignore
+        name="Root Flex",
+        default=0.11,
+        min=0.0,
+        max=0.80,
+        subtype="FACTOR",
+        description="Root stiffness near scalp (keep low 0.08-0.18 to preserve lush crown volume & clear eyes!)",
+    )
+    hairgroom_dyn_stretchiness: bpy.props.FloatProperty(  # type: ignore
+        name="Stretch",
+        default=0.02,
+        min=0.0,
+        max=0.35,
+        subtype="FACTOR",
+        description="Strand stretch allowance (0.0-0.03 recommended for realistic inextensible hair)",
+    )
+    hairgroom_dyn_damping: bpy.props.FloatProperty(  # type: ignore
+        name="Air Drag",
+        default=4.0,
+        min=0.2,
+        max=14.0,
+        description="Linear & angular air damping (prevents jittery oscillations after rapid head turns)",
+    )
+    hairgroom_dyn_gravity: bpy.props.FloatProperty(  # type: ignore
+        name="Gravity",
+        default=0.45,
+        min=0.0,
+        max=2.0,
+        description="Gravity multiplier (0.40-0.65 preserves sculpted wave volume while flowing naturally)",
+    )
+    hairgroom_dyn_friction: bpy.props.FloatProperty(  # type: ignore
+        name="Friction",
+        default=0.28,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="Collision surface sliding friction against skin & garments",
+    )
+    hairgroom_dyn_surface_collision: bpy.props.BoolProperty(  # type: ignore
+        name="Body Collision",
+        default=True,
+        description="Collide simulated guides against the animated deforming body mesh",
+    )
+    hairgroom_collide_clothes: bpy.props.BoolProperty(  # type: ignore
+        name="Dress / Cloth",
+        default=True,
+        description="Also collide simulated guides against rigged character dress/garments",
+    )
+    hairgroom_dyn_clip_guard: bpy.props.BoolProperty(  # type: ignore
+        name="0% Clip Guard",
+        default=True,
+        description="Gentle post-sim Shrinkwrap guard ensuring zero guide tips poke inside skin during violent spins",
+    )
+    hairgroom_dyn_wind: bpy.props.FloatProperty(  # type: ignore
+        name="Wind",
+        default=0.0,
+        min=0.0,
+        max=25.0,
+        description="Gusty sinusoidal cinema breeze acceleration (0 = calm studio)",
+    )
+    hairgroom_dyn_wind_dir: bpy.props.FloatVectorProperty(  # type: ignore
+        name="Wind Dir",
+        default=(1.0, 0.25, 0.05),
+        size=3,
+        description="World-space breeze direction vector",
+    )
+    hairgroom_dyn_use_custom_range: bpy.props.BoolProperty(  # type: ignore
+        name="Custom Frame Range",
+        default=False,
+        description="Bake XPBD hair physics over a custom Start/End range instead of Scene Timeline",
+    )
+    hairgroom_dyn_frame_start: bpy.props.IntProperty(name="Start", default=1, min=0, max=100000)  # type: ignore
+    hairgroom_dyn_frame_end: bpy.props.IntProperty(name="End", default=120, min=1, max=100000)  # type: ignore
 
     status_message: bpy.props.StringProperty(  # type: ignore
         name="Status",

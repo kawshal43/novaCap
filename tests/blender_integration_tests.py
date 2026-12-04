@@ -1575,6 +1575,198 @@ def run_all():
             del arm_obj[_bc12.BACKUP_ACTION_PROP]
         arm_obj.animation_data_clear()
 
+    # ── TEST 13: Hair Groom Studio (Presets, Cards->Curves, Dual Shader & 5.2 XPBD Dynamics) ──
+    print("\n=== [13] Hair Groom Studio (Native Hair Curves + Presets + Cards->Curves + 5.2 XPBD) ===")
+    from blendcap.autorig import hair_groom as _hg13
+    import numpy as _np13
+    from mathutils.bvhtree import BVHTree as _BVH13
+
+    _hg_ops = (
+        "hairgroom_generate_preset",
+        "hairgroom_convert_cards",
+        "hairgroom_add_empty",
+        "hairgroom_toggle_sculpt",
+        "hairgroom_apply_shader",
+        "hairgroom_setup_dynamics",
+        "hairgroom_bake_dynamics",
+        "hairgroom_clear_bake",
+        "hairgroom_paint_scalp",
+        "hairgroom_toggle_source",
+        "hairgroom_remove",
+    )
+    for _opn in _hg_ops:
+        check(hasattr(bpy.ops.novacap, _opn), f"Operator novacap.{_opn} registered")
+    check(hasattr(bpy.types, "VIEW3D_PT_novacap_hair_groom"), "Panel VIEW3D_PT_novacap_hair_groom registered")
+
+    _prev_hg_body = props.hairgroom_body_mesh
+    _prev_hg_src = props.hairgroom_source_card
+    _prev_hg_vp = props.hairgroom_viewport_ratio
+    _prev_hg_gc = props.hairgroom_guide_count
+    _created_hg = None
+    try:
+        props.hairgroom_body_mesh = body_obj
+        props.hairgroom_viewport_ratio = 0.25
+        props.hairgroom_guide_count = 180
+        props.hairgroom_shader = "GOLDEN_BLONDE"
+        props.hairgroom_hide_original = True
+
+        # 13a. Generate LONG_WAVY preset with Curtain Bangs & verify scalp mask, curves, shader, zero NaNs/warnings
+        _c_wavy, _msg_w = _hg13.generate_hair_preset(
+            bpy.context, preset_key="LONG_WAVY", part_style="CENTER", bangs_style="CURTAIN", props=props
+        )
+        _created_hg = _c_wavy
+        check(
+            _c_wavy is not None and _c_wavy.type == "CURVES" and len(_c_wavy.data.curves) >= 150,
+            f"LONG_WAVY preset created valid Curves object: {_msg_w}",
+        )
+        _vg_sc = body_obj.vertex_groups.get(_hg13.HAIRGROOM_SCALP_VG)
+        _sc_pos = 0
+        _sc_leg_hit = 0
+        if _vg_sc is not None:
+            _bmw = body_obj.matrix_world
+            _zs_all = [(_bmw @ v.co).z for v in body_obj.data.vertices]
+            _z_mid = 0.5 * (min(_zs_all) + max(_zs_all))
+            for _v in body_obj.data.vertices:
+                try:
+                    _wt = _vg_sc.weight(_v.index)
+                except RuntimeError:
+                    _wt = 0.0
+                if _wt > 0.01:
+                    _sc_pos += 1
+                    if (_bmw @ _v.co).z < _z_mid:
+                        _sc_leg_hit += 1
+        check(_sc_pos >= 20 and _sc_leg_hit == 0, f"NC_Hair_Scalp mask covers {_sc_pos} head verts, {_sc_leg_hit} lower-body leaks")
+
+        # Verify evaluated child strands > 2,000, zero NaNs, zero modifier node_warnings
+        _dg13 = bpy.context.evaluated_depsgraph_get()
+        _ev_w = _c_wavy.evaluated_get(_dg13)
+        _n_ev_c = len(_ev_w.data.curves)
+        _pos_w = _np13.empty(len(_ev_w.data.points) * 3, dtype=_np13.float32)
+        _ev_w.data.attributes["position"].data.foreach_get("vector", _pos_w)
+        _n_nan_w = int(_np13.count_nonzero(~_np13.isfinite(_pos_w)))
+        _warns_w = [
+            f"{m.name}:{w.message}"
+            for m in _c_wavy.modifiers
+            if m.type == "NODES" and m.show_viewport
+            for w in m.node_warnings
+        ]
+        check(
+            _n_ev_c >= 2000 and _n_nan_w == 0 and len(_warns_w) == 0,
+            f"LONG_WAVY evaluated {_n_ev_c} curves, nan={_n_nan_w}, warnings={len(_warns_w)}",
+        )
+
+        # Verify dual-output film shader (Cycles Principled Hair BSDF + EEVEE Principled BSDF)
+        _mat13 = _c_wavy.data.materials[0] if len(_c_wavy.data.materials) else None
+        _nt13 = _mat13.node_tree if _mat13 else None
+        _outs13 = {n.target for n in _nt13.nodes if n.bl_idname == "ShaderNodeOutputMaterial"} if _nt13 else set()
+        _has_ph = any(n.bl_idname == "ShaderNodeBsdfHairPrincipled" for n in _nt13.nodes) if _nt13 else False
+        check(
+            _has_ph and "CYCLES" in _outs13 and "EEVEE" in _outs13,
+            f"Dual-output film hair material valid (PrincipledHair={_has_ph}, targets={sorted(_outs13)})",
+        )
+
+        # Verify COLOR-parametrized shader preset works without KeyError ("Random Color")
+        props.hairgroom_shader = "COPPER_RED"
+        _hg13.apply_shader_to_groom(bpy.context, _c_wavy, props=props)
+        check(True, "COLOR-parametrized shader preset (COPPER_RED) applied cleanly")
+
+        # 13b. Verify gathered presets (HIGH_PONYTAIL + LONG_BRAID) create Hair Tie accessories cleanly
+        for _gpk in ("HIGH_PONYTAIL", "LONG_BRAID"):
+            _cg, _msgg = _hg13.generate_hair_preset(
+                bpy.context, preset_key=_gpk, part_style="CENTER", bangs_style="CURTAIN", props=props
+            )
+            _created_hg = _cg
+            _ties_n = sum(1 for o in bpy.data.objects if o.get(_hg13.HAIRGROOM_TIES_TAG) and o.get("nc_tie_owner") == _cg.name)
+            check(_cg is not None and len(_cg.data.curves) >= 120 and _ties_n >= 1, f"{_gpk} built cleanly with {_ties_n} hair tie(s)")
+
+        # 13c. Verify Deform Curves on Surface tracks animated Head bone (< 3 mm root error!)
+        arm_obj.animation_data_clear()
+        arm_obj.data.pose_position = "POSE"
+        _pb_h13 = arm_obj.pose.bones["Head"]
+        _pb_h13.rotation_mode = "XYZ"
+        for _fr, _ang in ((1, 0.0), (6, 0.55), (12, -0.45)):
+            _pb_h13.rotation_euler = (0.12 * _ang, 0.0, _ang)
+            _pb_h13.keyframe_insert("rotation_euler", frame=_fr)
+        scene.frame_set(6)
+        _dg13 = bpy.context.evaluated_depsgraph_get()
+        _ev_b6 = body_obj.evaluated_get(_dg13)
+        _bm6 = _bm.new(); _bm6.from_mesh(_ev_b6.data); _bm6.transform(body_obj.matrix_world)
+        _bm.ops.triangulate(_bm6, faces=_bm6.faces)
+        _bvh6 = _BVH13.FromBMesh(_bm6); _bm6.free()
+        _ev_c6 = _created_hg.evaluated_get(_dg13)
+        _p6 = _np13.empty(len(_ev_c6.data.points) * 3, dtype=_np13.float32)
+        _ev_c6.data.attributes["position"].data.foreach_get("vector", _p6)
+        _p6 = _p6.reshape(-1, 3)
+        _r_errs13 = []
+        for _ci in range(0, len(_ev_c6.data.curves), max(1, len(_ev_c6.data.curves) // 25)):
+            _rw6 = _created_hg.matrix_world @ _Vec(_p6[_ev_c6.data.curves[_ci].first_point_index])
+            _, _, _, _d6 = _bvh6.find_nearest(_rw6)
+            _r_errs13.append(_d6)
+        check(max(_r_errs13) < 0.003, f"Deform-on-Surface animated root error max={max(_r_errs13)*1000:.2f}mm (<3mm)")
+
+        # 13d. Verify Native Blender 5.2 XPBD Hair Dynamics attaches, bakes 1..10 cleanly, 0 NaN, < 3mm root error
+        if _hg13.supports_native_hair_dynamics():
+            props.hairgroom_dyn_substeps = 4
+            props.hairgroom_dyn_constraint_steps = 8
+            props.hairgroom_dyn_wind = 2.0
+            _msg_d13 = _hg13.setup_hair_dynamics(bpy.context, _created_hg, enable=True, props=props)
+            check(
+                _hg13.is_dynamics_enabled(_created_hg) and not _created_hg.modifiers[_hg13.MOD_DEFORM_SURF].show_viewport,
+                f"XPBD Dynamics enabled & DeformSurface auto-disabled (no double-deform): {_msg_d13}",
+            )
+            _msg_bk13 = _hg13.bake_hair_dynamics_cache(bpy.context, _created_hg, frame_start=1, frame_end=10, props=props)
+            scene.frame_set(10)
+            _ev_cd = _created_hg.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            _pd = _np13.empty(len(_ev_cd.data.points) * 3, dtype=_np13.float32)
+            _ev_cd.data.attributes["position"].data.foreach_get("vector", _pd)
+            _nan_d = int(_np13.count_nonzero(~_np13.isfinite(_pd)))
+            _max_ext_d = float(_np13.max(_np13.linalg.norm(_pd.reshape(-1, 3), axis=1)))
+            check(
+                _nan_d == 0 and _max_ext_d < 3.0,
+                f"XPBD 10f bake stable (nan={_nan_d}, max_r={_max_ext_d:.2f}m): {_msg_bk13}",
+            )
+            _hg13.clear_hair_dynamics_cache(bpy.context, _created_hg)
+
+        # 13e. Verify Hair Cards -> Real Hair Curves converter on disconnected card mesh (Air_bangs.006 if present)
+        _src_bang = bpy.data.objects.get("Air_bangs.006")
+        if _src_bang is not None and _src_bang.type == "MESH":
+            _src_was_hidden = bool(_src_bang.hide_viewport)
+            _src_bang.hide_viewport = False
+            _src_bang.hide_render = False
+            _c_cv13, _msg_cv13 = _hg13.convert_hair_cards_to_curves(
+                bpy.context, source_mesh=_src_bang, max_guides=120, props=props
+            )
+            _created_hg = _c_cv13
+            check(
+                _c_cv13 is not None and len(_c_cv13.data.curves) >= 30 and _src_bang.hide_viewport,
+                f"Cards->Curves converted Air_bangs.006 non-destructively: {_msg_cv13}",
+            )
+            # Verify Remove Groom cleanly deletes curves & restores original Air_bangs.006 visibility!
+            _msg_rm13 = _hg13.remove_hair_groom(bpy.context, _c_cv13, restore_source=True, props=props)
+            _created_hg = None
+            check(
+                not _src_bang.hide_viewport and _src_bang.name in bpy.data.objects,
+                f"Remove Groom cleaned up & restored source card visibility: {_msg_rm13}",
+            )
+            _src_bang.hide_viewport = _src_was_hidden
+            _src_bang.hide_render = _src_was_hidden
+        else:
+            _hg13.remove_hair_groom(bpy.context, _created_hg, restore_source=True, props=props)
+            _created_hg = None
+
+        # 13f. Verify Blank Scalp Groom starter
+        _c_emp, _ = _hg13.add_empty_hair_groom(bpy.context, props=props)
+        check(_c_emp is not None and _c_emp.type == "CURVES" and _c_emp.data.surface == body_obj, "Blank scalp groom attached to body")
+        _hg13.remove_hair_groom(bpy.context, _c_emp, restore_source=False, props=props)
+    finally:
+        if _created_hg is not None and _created_hg.name in bpy.data.objects:
+            _hg13.remove_hair_groom(bpy.context, _created_hg, restore_source=True, props=props)
+        props.hairgroom_body_mesh = _prev_hg_body
+        props.hairgroom_source_card = _prev_hg_src
+        props.hairgroom_viewport_ratio = _prev_hg_vp
+        props.hairgroom_guide_count = _prev_hg_gc
+        arm_obj.animation_data_clear()
+
     # Summary
     print("\n==========================================")
     if FAILURES:
