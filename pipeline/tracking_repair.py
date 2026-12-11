@@ -51,14 +51,22 @@ def _detect_bad_frames(global_rots, joint_coords, parents, R0):
         bone_lens[:, k] = np.linalg.norm(joint_coords[:, c] - joint_coords[:, p],
                                          axis=1)
 
-    bone_med = np.maximum(np.median(bone_lens, axis=0), 1e-6)            # (n_bones,)
-    rel_dev = np.abs(bone_lens - bone_med[None, :]) / bone_med[None, :]  # (N, n_bones)
-    mean_dev = rel_dev.mean(axis=1)                                       # (N,)
+    # Use nanmedian/nanmean so a single NaN dropout frame never turns the whole
+    # clip's baseline into NaN and blinds limb-anomaly detection!
+    with np.errstate(all="ignore"):
+        bone_med = np.nanmedian(bone_lens, axis=0)
+        bone_med = np.where(np.isfinite(bone_med), np.maximum(bone_med, 1e-6), 1.0)
+        rel_dev = np.abs(bone_lens - bone_med[None, :]) / bone_med[None, :]
+        mean_dev = np.nanmean(rel_dev, axis=1)
 
-    dev_med = float(np.median(mean_dev))
-    dev_mad = float(np.median(np.abs(mean_dev - dev_med)))
-    dev_threshold = max(dev_med + 6.0 * dev_mad, 0.10)
-    limb_bad = mean_dev > dev_threshold
+    fin_dev = mean_dev[np.isfinite(mean_dev)]
+    if len(fin_dev) >= 3:
+        dev_med = float(np.median(fin_dev))
+        dev_mad = float(np.median(np.abs(fin_dev - dev_med)))
+        dev_threshold = max(dev_med + 6.0 * dev_mad, 0.10)
+        limb_bad = np.isfinite(mean_dev) & (mean_dev > dev_threshold)
+    else:
+        limb_bad = np.zeros(N, dtype=bool)
 
     # --- Signal B: pose-head regression to rest pose ---
     # Per-joint angular distance from rest: angle(R0[j]^T @ G[f, j]).
@@ -66,20 +74,23 @@ def _detect_bad_frames(global_rots, joint_coords, parents, R0):
     # collapses across most joints simultaneously — caught by a sharp
     # local-minimum vs. a 7-frame median baseline.
     R0_T = R0.transpose(0, 2, 1)
-    delta = np.einsum('jab,fjbc->fjac', R0_T, global_rots)
-    traces = delta[:, :, 0, 0] + delta[:, :, 1, 1] + delta[:, :, 2, 2]
-    cos_a = np.clip((traces - 1.0) / 2.0, -1.0, 1.0)
-    angles = np.arccos(cos_a)
-    mean_angle = angles.mean(axis=1)
+    with np.errstate(all="ignore"):
+        delta = np.einsum('jab,fjbc->fjac', R0_T, global_rots)
+        traces = delta[:, :, 0, 0] + delta[:, :, 1, 1] + delta[:, :, 2, 2]
+        cos_a = np.clip((traces - 1.0) / 2.0, -1.0, 1.0)
+        angles = np.arccos(cos_a)
+        mean_angle = np.nanmean(angles, axis=1)
 
     if N >= 7:
-        # 7-frame rolling median, edge-padded
+        # 7-frame rolling nanmedian, edge-padded
         baseline = np.empty(N, dtype=np.float64)
         for f in range(N):
             lo = max(0, f - 3); hi = min(N, f + 4)
-            baseline[f] = np.median(mean_angle[lo:hi])
+            win = mean_angle[lo:hi]
+            fin_win = win[np.isfinite(win)]
+            baseline[f] = float(np.median(fin_win)) if len(fin_win) else np.nan
         rel_drop = (baseline - mean_angle) / np.maximum(baseline, 1e-3)
-        tpose_bad = rel_drop > 0.40
+        tpose_bad = np.isfinite(rel_drop) & (rel_drop > 0.40)
     else:
         tpose_bad = np.zeros(N, dtype=bool)
     # NaN/Inf is always bad

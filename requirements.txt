@@ -44,6 +44,7 @@ onnxruntime-gpu==1.26.0
 onnx==1.21.0
 opencv-python==4.13.0.92
 mediapipe==0.10.32
+emotiefflib==1.1.1
 huggingface_hub==1.7.1
 safetensors==0.7.0
 timm==1.0.25

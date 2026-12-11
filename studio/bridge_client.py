@@ -86,3 +86,32 @@ class BridgeClient:
 
     def push_take(self, payload: dict, timeout: float = 60.0) -> tuple[bool, dict]:
         return self._request("POST", "/import", payload=payload, timeout=timeout)
+
+    def live_status(self, timeout: float = 2.0) -> tuple[bool, dict]:
+        return self._request("GET", "/live/status", timeout=timeout)
+
+    def live_connect(
+        self,
+        host: str = DEFAULT_BRIDGE_HOST,
+        port: int = 19888,
+        target_mesh: str = "",
+        face_boost: float = 1.0,
+        timeout: float = 5.0,
+    ) -> tuple[bool, dict]:
+        return self._request(
+            "POST",
+            "/live/connect",
+            payload={
+                "host": host,
+                "port": int(port),
+                "target_mesh": target_mesh,
+                "face_boost": float(face_boost),
+            },
+            timeout=timeout,
+        )
+
+    def live_disconnect(self, timeout: float = 3.0) -> tuple[bool, dict]:
+        return self._request("POST", "/live/disconnect", payload={}, timeout=timeout)
+
+    def live_bake(self, timeout: float = 10.0) -> tuple[bool, dict]:
+        return self._request("POST", "/live/bake", payload={}, timeout=timeout)

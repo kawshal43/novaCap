@@ -79,6 +79,36 @@ def _compute_pair_rest_invariants(p, src_pb, tgt_data_bone, src_mw, tgt_mw,
     pair_scale = _resolve_loc_scale(p, compensation_on, scene)
     thresh_value = _resolve_denoise(p, denoise_on, scene)
 
+    # Automatic eye-slit proportion scaling for stylized/big-eye characters!
+    # Realistic human BVH eye slits are ~12.8mm while anime/Pixar characters often
+    # have 22-28mm tall eye openings — scaling lid travel by tgt_slit / src_slit
+    # ensures a 1.0 blink closes stylized eyes 100% seamlessly with zero white gap!
+    if channels in ('LOC', 'LOC_ROT') and abs(getattr(p, 'loc_scale', 1.0) - 1.0) < 1e-4:
+        _lid_side = None
+        if p.source in ('LeftUpperLid', 'LeftLowerLid') and p.target in ('LeftUpperLid', 'LeftLowerLid'):
+            _lid_side = 'Left'
+        elif p.source in ('RightUpperLid', 'RightLowerLid') and p.target in ('RightUpperLid', 'RightLowerLid'):
+            _lid_side = 'Right'
+        if _lid_side is not None:
+            try:
+                src_bones = src_pb.id_data.data.bones
+                tgt_bones = tgt_data_bone.id_data.bones
+                su = src_bones.get(f"{_lid_side}UpperLid")
+                sl = src_bones.get(f"{_lid_side}LowerLid")
+                tu = tgt_bones.get(f"{_lid_side}UpperLid")
+                tl = tgt_bones.get(f"{_lid_side}LowerLid")
+                if su and sl and tu and tl:
+                    src_slit = ((src_mw @ su.head_local) - (src_mw @ sl.head_local)).length
+                    tgt_slit = ((tgt_mw @ tu.head_local) - (tgt_mw @ tl.head_local)).length
+                    obj_ratio = _compute_scale_ratio(src_mw, tgt_mw)
+                    if src_slit > 0.003 and tgt_slit > 0.003:
+                        # Upper lid gets 1.06x seal margin so lashes kiss tightly shut
+                        margin = 1.06 if 'UpperLid' in p.target else 1.0
+                        slit_mult = (tgt_slit / src_slit) / max(obj_ratio, 1e-4) * margin
+                        pair_scale *= max(0.85, min(2.40, slit_mult))
+            except Exception:
+                pass
+
     # World->target-basis rotation/scale inverse — used by the
     # world-space LOC path to convert a world-space delta-from-rest
     # into the target bone's basis frame. Computed once per pair. The

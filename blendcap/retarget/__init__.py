@@ -120,6 +120,12 @@ from .bake_ik import (
     _compute_pole_position,
 )
 
+from .knee_stabilizer import (
+    discover_leg_chains,
+    compute_stabilized_pole_angles,
+    stabilize_armature_knees,
+)
+
 
 # ============================================================
 # Combined preset dropdown (single enum, sections inside)

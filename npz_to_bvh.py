@@ -297,6 +297,18 @@ def _build_argparser():
     parser.add_argument("--no-foot-lock", action="store_true",
                         help="Skip foot-locking entirely (both Pass 1 body "
                              "grounding and Pass 2 footskate cleanup).")
+    parser.add_argument("--admm-contacts", action="store_true",
+                        help="Use global sparse ADMM trajectory contact solver "
+                             "+ double-precision anatomical 2-bone IK + airborne "
+                             "jump guard (supports Foot/Palm/12-region Body contacts "
+                             "and Multi-Level stairs).")
+    parser.add_argument("--contact-mode", choices=["flat", "multi_level"],
+                        default="flat",
+                        help="ADMM contact surface mode: flat (common floor) or "
+                             "multi_level (stairs/platforms).")
+    parser.add_argument("--contacts-json", default="",
+                        help="Optional JSON file with manual 16-track Foot/Palm/"
+                             "Body contact interval overrides.")
     parser.add_argument("--foot-sensitivity", type=float, default=0.5,
                         help="Sensitivity in [0, 1]. Higher catches more "
                              "foot contacts (looser thresholds), lower "
@@ -572,8 +584,8 @@ def main():
                 face_data["blendshape_names"] = list(raw_names)
                 face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
                 print("       Face refine: off (restored raw MediaPipe channels)")
-        elif face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 2 and args.face_neutral_frame < 0 and not args.face_refine_report:
-            print("       Face refine: already applied in NPZ (v2) — using refined channels")
+        elif face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 3 and args.face_neutral_frame < 0 and not args.face_refine_report:
+            print(f"       Face refine: already applied in NPZ (v{face_data.get('face_refine_version')}) — using refined channels")
         else:
             if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
                 raw_names = face_data["blendshape_names_raw_mp"]

@@ -55,17 +55,26 @@
     lastFrameW: 0,
     lastFrameH: 0,
 
-    // Skeleton + heatmap + ARKit face HUD
+    // Skeleton + heatmap + ARKit face HUD + 16-track ADMM contacts + Phase 4 Actor Tracker
     skel3d: null,
     kp2d: null,
     heatmap: [],
     faceHud: null,
     showFaceHud: true,
+    contactsData: null,
+    pickTargetMode: false,
+    targetClicks: [],
+    trackPreview: null,
+    trackingData: null,
+    videoRect: null,
 
-    // Job + Bridge
+    // Job + Bridge + Phase 2 Live 60fps Stream
     running: false,
     bridgeConnected: false,
     bridgePort: 19876,
+    liveStreaming: false,
+    liveFrameInFlight: false,
+    livePendingFrame: null,
     logs: [],
   };
 
@@ -149,6 +158,7 @@
     queue: ["Overnight Batch Queue", "Unattended Multi-Take Studio Rendering (Sleep Prevented)"],
     bridge: ["Nova Cap Bridge (Blender 5.2)", "Live Localhost Push · Armature · All Studio Cams · ARKit 52"],
     takes: ["Takes Library", "Saved Studio Captures & Imported Caches"],
+    models: ["AI Model Manager", "FlowHMR · VGGT-Ω OPT · RIFE 4.9 · GeoCalib · Zero-Copy SAM Sharing"],
     console: ["Pipeline Console", "Real-Time Subprocess Output & Diagnostics"],
   };
 
@@ -166,6 +176,7 @@
     if (name === "bridge") pollBridge();
     if (name === "queue") refreshQueue();
     if (name === "cameras") renderCameraDeck();
+    if (name === "models") loadModelsInventory();
   }
 
   document.querySelectorAll(".rail-btn").forEach((btn) => {
@@ -327,6 +338,7 @@
       const dh = state.lastFrameH * scale;
       const dx = (w - dw) * 0.5;
       const dy = (h - dh) * 0.5;
+      state.videoRect = { dx, dy, dw, dh };
       vctx.drawImage(state.lastFrameImg, dx, dy, dw, dh);
 
       if (state.show2dHud && state.videoTrack === "source" && state.kp2d && state.take) {
@@ -364,12 +376,121 @@
           }
         }
       }
+
+      // Phase 4: Draw SAM 3.1 / Click-to-Track Locked Actor Box & Click Pins
+      if (state.videoTrack === "source" && state.take) {
+        const srcW = state.take.video_width || state.lastFrameW;
+        const srcH = state.take.video_height || state.lastFrameH;
+        const sx = dw / Math.max(1, srcW);
+        const sy = dh / Math.max(1, srcH);
+
+        // Draw instant click preview candidate boxes + selected box on matching frame
+        if (state.trackPreview && state.trackPreview.frame === state.curFrame) {
+          const allB = state.trackPreview.all_boxes || [];
+          const selI = state.trackPreview.selected_index;
+          allB.forEach((b, i) => {
+            const isSel = i === selI;
+            vctx.save();
+            vctx.strokeStyle = isSel ? "#10b981" : "rgba(148,163,184,0.6)";
+            vctx.lineWidth = isSel ? 3 : 1.5;
+            if (!isSel) vctx.setLineDash([5, 4]);
+            vctx.strokeRect(dx + b[0] * sx, dy + b[1] * sy, (b[2] - b[0]) * sx, (b[3] - b[1]) * sy);
+            if (isSel) {
+              vctx.fillStyle = "rgba(16,185,129,0.88)";
+              vctx.fillRect(dx + b[0] * sx, Math.max(dy, dy + b[1] * sy - 18), 108, 17);
+              vctx.fillStyle = "#04120c";
+              vctx.font = "bold 10px Inter, sans-serif";
+              vctx.fillText("TARGET PREVIEW", dx + b[0] * sx + 6, Math.max(dy + 12, dy + b[1] * sy - 6));
+            }
+            vctx.restore();
+          });
+        } else if (state.trackingData && state.trackingData.available && state.trackingData.boxes) {
+          const tStart = state.trackingData.start_frame || 0;
+          const relF = state.curFrame - tStart;
+          if (relF >= 0 && relF < state.trackingData.boxes.length && state.trackingData.valid[relF]) {
+            const b = state.trackingData.boxes[relF];
+            vctx.save();
+            vctx.strokeStyle = "#10b981";
+            vctx.lineWidth = 2.6;
+            vctx.strokeRect(dx + b[0] * sx, dy + b[1] * sy, (b[2] - b[0]) * sx, (b[3] - b[1]) * sy);
+            vctx.fillStyle = "rgba(16,185,129,0.9)";
+            vctx.fillRect(dx + b[0] * sx, Math.max(dy, dy + b[1] * sy - 18), 96, 17);
+            vctx.fillStyle = "#04120c";
+            vctx.font = "bold 10px Inter, sans-serif";
+            vctx.fillText("LOCKED ACTOR", dx + b[0] * sx + 6, Math.max(dy + 12, dy + b[1] * sy - 6));
+            vctx.restore();
+          }
+        }
+
+        // Draw user click pins on current frame
+        for (const c of (state.targetClicks || [])) {
+          if (c.frame !== state.curFrame) continue;
+          const px = dx + c.x * dw;
+          const py = dy + c.y * dh;
+          vctx.save();
+          vctx.fillStyle = c.label >= 0 ? "#10b981" : "#f43f5e";
+          vctx.strokeStyle = "#ffffff";
+          vctx.lineWidth = 2;
+          vctx.beginPath();
+          vctx.arc(px, py, 6, 0, Math.PI * 2);
+          vctx.fill();
+          vctx.stroke();
+          vctx.restore();
+        }
+      }
     }
     vctx.restore();
   }
 
-  videoCanvas.addEventListener("click", () => {
-    if (state.take) togglePlay();
+  async function handleTargetCanvasPick(ev, label) {
+    if (!state.take || !state.videoRect) return;
+    const rect = videoCanvas.getBoundingClientRect();
+    const cx = ev.clientX - rect.left;
+    const cy = ev.clientY - rect.top;
+    const { dx, dy, dw, dh } = state.videoRect;
+    if (cx < dx || cx > dx + dw || cy < dy || cy > dy + dh) return;
+    const nx = Math.max(0, Math.min(1, (cx - dx) / Math.max(1, dw)));
+    const ny = Math.max(0, Math.min(1, (cy - dy) / Math.max(1, dh)));
+    state.targetClicks.push({ frame: state.curFrame, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)), label });
+    renderVideoCanvas();
+    try {
+      const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/track-preview`, {
+        frame: state.curFrame,
+        clicks: state.targetClicks.filter((c) => c.frame === state.curFrame),
+        text_prompt: ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person",
+      });
+      state.trackPreview = res;
+      if ($("selTrackerEngine") && $("selTrackerEngine").value === "yolo_auto") {
+        $("selTrackerEngine").value = "click_reid";
+      }
+      if ($("trackerStatusStrip")) {
+        $("trackerStatusStrip").className = "info-strip ok";
+        $("trackerStatusStrip").textContent = res.selected_box
+          ? `Target actor previewed (${res.all_boxes.length} detected on F ${state.curFrame}). Click 🔒 Track Clip to lock all frames!`
+          : `No person detected at click point on F ${state.curFrame}.`;
+      }
+      renderVideoCanvas();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  videoCanvas.addEventListener("click", (ev) => {
+    if (!state.take) return;
+    if (state.pickTargetMode) {
+      stopPlay();
+      handleTargetCanvasPick(ev, 1);
+      return;
+    }
+    togglePlay();
+  });
+
+  videoCanvas.addEventListener("contextmenu", (ev) => {
+    if (state.pickTargetMode && state.take) {
+      ev.preventDefault();
+      stopPlay();
+      handleTargetCanvasPick(ev, -1);
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -460,6 +581,38 @@
     tlCtx.lineWidth = 1.2;
     tlCtx.strokeRect(xIn, barY, Math.max(2, xOut - xIn), barH);
 
+    // Draw ADMM Contact Tracks (L Foot, R Foot, L/R Palm, Airborne Jumps)
+    if (state.contactsData && state.contactsData.tracks) {
+      const startOff = state.take ? (state.take.start_frame || 0) : 0;
+      const trackDefs = [
+        ["left_foot",  "rgba(16, 185, 129, 0.82)", 0],
+        ["right_foot", "rgba(245, 158, 11, 0.82)", 1],
+        ["left_palm",  "rgba(56, 189, 248, 0.82)", 2],
+        ["right_palm", "rgba(167, 139, 250, 0.82)", 2],
+      ];
+      const laneH = Math.max(3, Math.floor((barH - 6) / 3));
+      for (const [tKey, color, lane] of trackDefs) {
+        const ivs = state.contactsData.tracks[tKey] || [];
+        if (!ivs.length) continue;
+        tlCtx.fillStyle = color;
+        const ly = barY + 3 + lane * laneH;
+        for (const iv of ivs) {
+          const sx = frameToX(startOff + iv[0], w);
+          const ex = Math.max(sx + 2, frameToX(startOff + iv[1], w));
+          tlCtx.fillRect(sx, ly, ex - sx, Math.max(2, laneH - 1));
+        }
+      }
+      const airIvs = state.contactsData.airborne || [];
+      if (airIvs.length) {
+        tlCtx.fillStyle = "rgba(232, 121, 249, 0.45)";
+        for (const iv of airIvs) {
+          const sx = frameToX(startOff + iv[0], w);
+          const ex = Math.max(sx + 2, frameToX(startOff + iv[1], w));
+          tlCtx.fillRect(sx, barY + 1, ex - sx, 3);
+        }
+      }
+    }
+
     tlCtx.fillStyle = "#38bdf8";
     tlCtx.fillRect(xIn - 3, barY, 6, barH);
     tlCtx.fillRect(xOut - 3, barY, 6, barH);
@@ -529,6 +682,7 @@
     requestVideoFrame(state.curFrame);
     updateTimecode();
     drawTimeline();
+    pushLiveStreamFrame(Math.max(0, state.curFrame - start));
   }
 
   function updateTimecode() {
@@ -1447,6 +1601,16 @@
       if (bar) bar.style.width = `${Math.round(v * 100)}%`;
       if (val) val.textContent = v.toFixed(2);
     }
+    const statusEl = $("faceHudStatus");
+    if (statusEl) {
+      if (state.faceHud.emotion_top && state.faceHud.emotion_top[idx] && state.faceHud.emotion_labels) {
+        const [eIdx, ePct] = state.faceHud.emotion_top[idx];
+        const eName = state.faceHud.emotion_labels[eIdx] || "Neutral";
+        statusEl.textContent = `${eName} ${ePct}%`;
+      } else {
+        statusEl.textContent = `${state.faceHud.detected_frames}/${state.faceHud.total_frames}f`;
+      }
+    }
   }
 
   $("btnFaceHudToggle").addEventListener("click", () => {
@@ -1459,6 +1623,8 @@
   async function loadTakeSkeleton(clipName) {
     try {
       const data = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/skeleton`);
+      // Discard stale async response if user switched to another take while fetching
+      if (!state.take || state.take.clip_name !== clipName) return;
       state.skel3d = data.skeleton_3d || null;
       state.kp2d = data.keypoints_2d || null;
       state.heatmap = data.heatmap || [];
@@ -1492,11 +1658,117 @@
         $("stageSourceBadge").textContent = "Character Ready";
       }
       buildFaceHudDom();
+      loadTakeContacts(clipName);
+      loadTakeTracking(clipName);
       renderVideoCanvas();
       drawTimeline();
     } catch (err) {
       console.warn("Skeleton fetch skipped:", err);
     }
+  }
+
+  async function loadTakeContacts(clipName) {
+    try {
+      const sens = parseFloat($("rngFootSens").value) || 0.5;
+      const res = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/contacts?sensitivity=${sens.toFixed(2)}`);
+      if (!state.take || state.take.clip_name !== clipName) return;
+      state.contactsData = res.available ? res : null;
+      if (res.mode && $("selContactMode")) $("selContactMode").value = res.mode;
+      updateContactSummaryUI();
+      drawTimeline();
+    } catch (_) {
+      state.contactsData = null;
+    }
+  }
+
+  function updateContactSummaryUI() {
+    const el = $("contactSummaryBadge");
+    if (!el) return;
+    if (!state.contactsData || !state.contactsData.tracks) {
+      el.textContent = "Capture body first to edit contacts";
+      return;
+    }
+    const lf = (state.contactsData.tracks.left_foot || []).length;
+    const rf = (state.contactsData.tracks.right_foot || []).length;
+    const air = (state.contactsData.airborne || []).length;
+    const tag = state.contactsData.manual ? "Manual" : "Auto";
+    el.textContent = `${tag}: L:${lf} R:${rf}${air ? ` · ${air} jump` : ""}`;
+  }
+
+  async function editContactTrackRange(isAdd) {
+    if (!state.take) { toast("Load a take first", "err"); return; }
+    const key = $("selContactTrack").value;
+    const startOff = state.take.start_frame || 0;
+    const lo = Math.max(0, state.trimIn - startOff);
+    const hi = Math.max(lo + 1, state.trimOut - startOff + 1);
+    const curOverrides = Object.assign({}, (state.contactsData && state.contactsData.overrides) || {});
+    const existing = (curOverrides[key] || (state.contactsData && state.contactsData.tracks && state.contactsData.tracks[key]) || []).map((iv) => [iv[0], iv[1]]);
+    if (isAdd) {
+      existing.push([lo, hi]);
+      curOverrides[key] = existing;
+    } else {
+      const clipped = [];
+      for (const [s, e] of existing) {
+        if (e <= lo || s >= hi) clipped.push([s, e]);
+        else {
+          if (s < lo) clipped.push([s, lo]);
+          if (e > hi) clipped.push([hi, e]);
+        }
+      }
+      curOverrides[key] = clipped;
+    }
+    try {
+      const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/contacts`, {
+        mode: $("selContactMode").value || "flat",
+        overrides: curOverrides,
+      });
+      state.contactsData = res;
+      updateContactSummaryUI();
+      drawTimeline();
+      toast(isAdd ? `Locked ${key} [${lo}..${hi}] — click Rebuild BVH to apply` : `Cleared ${key} [${lo}..${hi}]`, "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  if ($("btnContactAddRange")) $("btnContactAddRange").addEventListener("click", () => editContactTrackRange(true));
+  if ($("btnContactClearRange")) $("btnContactClearRange").addEventListener("click", () => editContactTrackRange(false));
+  if ($("btnContactReset")) {
+    $("btnContactReset").addEventListener("click", async () => {
+      if (!state.take) return;
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/contacts/reset`);
+        state.contactsData = res.available ? res : null;
+        if ($("selContactMode")) $("selContactMode").value = "flat";
+        updateContactSummaryUI();
+        drawTimeline();
+        toast("Reset contacts to automatic detection", "ok");
+      } catch (err) { toast(err.message, "err"); }
+    });
+  }
+  if ($("btnUpsampleFps")) {
+    $("btnUpsampleFps").addEventListener("click", async () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      const targetFps = parseFloat($("selUpsampleFps").value) || 30;
+      const btn = $("btnUpsampleFps");
+      btn.disabled = true;
+      btn.textContent = "Interpolating…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/upsample-fps`, {
+          target_fps: targetFps,
+          prefer_rife: true,
+        });
+        await activateTake(res.take, "source");
+        await loadTakesList();
+        const u = res.upsample || {};
+        toast(`Upsampled to ${u.target_fps} fps (${u.out_frames}f via ${u.engine})`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ Upsample";
+      }
+    });
   }
 
   async function browseAndOpenVideo(faceOnly = false) {
@@ -1690,10 +1962,10 @@
     const hintEl = $("lblSpeedHint");
     if (hintEl) {
       hintEl.textContent = preset === "turbo"
-        ? "320px backbone · max batch speed (~5× faster)"
+        ? "320px backbone · max batch speed (~15+ fps body)"
         : preset === "fast"
-          ? "384px backbone · ideal for 3–6 cam 3D merge (~4× faster)"
-          : "Full 512px lossless · CUDA-Graphed Batch (~2.5× faster)";
+          ? "384px backbone · ideal for 3–6 cam 3D merge (~11+ fps body)"
+          : "Full 512px lossless · Native BF16 + FlashAttn-2 (~8 fps body / ~2.8 fps w/ hands)";
     }
     const nCams = (state.take.take_type === "multicam" && state.take.cameras)
       ? Math.max(1, state.take.cameras.filter((c) => c.enabled !== false).length)
@@ -1703,8 +1975,8 @@
       strip.textContent = `Face-only estimate: ~${Math.ceil(frames * 0.04)}s for ${frames} frames (${FACE_MODE_LABELS[$("selFaceMode").value] || "Face"}).`;
       return;
     }
-    const presetSpf = preset === "turbo" ? 0.06 : (preset === "fast" ? 0.08 : 0.11);
-    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? presetSpf * 2.4 : presetSpf);
+    const presetSpf = preset === "turbo" ? 0.065 : (preset === "fast" ? 0.09 : 0.125);
+    const secPerFrame = backend === "CPU" ? 18.0 : (refine ? presetSpf * 2.85 : presetSpf);
     // Single-load multi-cam worker loads checkpoint once (~19s)
     const est = Math.round(eff * nCams * secPerFrame + 19);
     const m = Math.floor(est / 60);
@@ -1769,6 +2041,13 @@
       focal_mm: parseFloat($("inFocalMm").value) || 35.0,
       multi_person: $("chkMultiPerson").checked,
       force_recapture: $("chkForceRecap").checked,
+      low_memory: $("selResourceMode") ? $("selResourceMode").value === "low_memory" : false,
+      resource_safety: $("chkResourceSafety") ? $("chkResourceSafety").checked : true,
+      body_engine: $("selBodyEngine") ? $("selBodyEngine").value : "sam3d_fast",
+      camera_motion: $("selCameraMotion") ? $("selCameraMotion").value : "static",
+      temporal_strength: 0.65,
+      tracker_mode: $("selTrackerEngine") ? $("selTrackerEngine").value : "yolo_auto",
+      tracker_prompt: ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person",
     };
   }
 
@@ -1787,6 +2066,8 @@
       foot_lock: $("chkFootLock").checked,
       foot_pin: $("chkFootPin").checked,
       foot_sensitivity: parseFloat($("rngFootSens").value),
+      admm_contacts: $("chkAdmmContacts") ? $("chkAdmmContacts").checked : true,
+      contact_mode: $("selContactMode") ? $("selContactMode").value : "flat",
       body_grounding: $("chkBodyGround").checked,
       feet_define_floor: $("chkFeetFloor").checked,
       clean_tracking: $("chkCleanTrack").checked,
@@ -2172,6 +2453,187 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Phase 2: 60 fps Live Bone/Face TCP + UE5 UDP Stream & Pro FBX/CSV Exports
+  // ---------------------------------------------------------------------------
+  function pushLiveStreamFrame(frameIdx) {
+    if (!state.liveStreaming) return;
+    state.livePendingFrame = frameIdx;
+    if (state.liveFrameInFlight) return;
+    state.liveFrameInFlight = true;
+    const sendNext = () => {
+      const f = state.livePendingFrame;
+      state.livePendingFrame = null;
+      if (f === null || !state.liveStreaming) {
+        state.liveFrameInFlight = false;
+        return;
+      }
+      fetch("/api/stream/frame", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ frame: f }),
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (state.livePendingFrame !== null && state.liveStreaming) sendNext();
+          else state.liveFrameInFlight = false;
+        });
+    };
+    sendNext();
+  }
+
+  function updateLiveStreamUI(running, detail = "") {
+    state.liveStreaming = Boolean(running);
+    const badge = $("liveStreamBadge");
+    const btn = $("btnToggleLiveStream");
+    const bakeBtn = $("btnBakeLiveStream");
+    const box = $("liveStreamStatusBox");
+    if (badge) {
+      badge.textContent = running ? "LIVE 60fps" : "Idle";
+      badge.style.color = running ? "#10b981" : "var(--text-dim)";
+    }
+    if (btn) {
+      btn.textContent = running ? "■ Stop Live Stream" : "⚡ Start 60fps Live Stream";
+      btn.className = running ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+    }
+    if (bakeBtn) bakeBtn.disabled = !running;
+    if (box && detail) {
+      box.className = running ? "info-strip ok" : "info-strip";
+      box.textContent = detail;
+    }
+  }
+
+  if ($("btnToggleLiveStream")) {
+    $("btnToggleLiveStream").addEventListener("click", async () => {
+      if (state.liveStreaming) {
+        try {
+          await api("POST", "/api/stream/stop", {
+            disconnect_blender: true,
+            bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+          });
+          updateLiveStreamUI(false, "Live stream stopped.");
+          toast("Live 60fps stream stopped", "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+        return;
+      }
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const tcpPort = parseInt($("inLiveTcpPort").value, 10) || 19888;
+      const ue5On = Boolean($("chkLiveUe5Udp") && $("chkLiveUe5Udp").checked);
+      const ue5Port = parseInt($("inUe5UdpPort").value, 10) || 11111;
+      const startOff = state.take.start_frame || 0;
+      const initFrame = Math.max(0, state.curFrame - startOff);
+      try {
+        const res = await api("POST", "/api/stream/start", {
+          clip_name: state.take.clip_name,
+          tcp_port: tcpPort,
+          enable_tcp: true,
+          auto_connect_blender: true,
+          bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+          target_mesh: $("selBrMesh").value || "",
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+          enable_ue5_udp: ue5On,
+          ue5_port: ue5Port,
+          initial_frame: initFrame,
+          face_only: Boolean(state.take.is_face_only),
+        });
+        const tcp = res.tcp || {};
+        const parts = [`TCP 127.0.0.1:${tcp.port || tcpPort} (${tcp.n_bones || 0}b / ${tcp.n_arkit || 0} ARKit)`];
+        if (res.blender_connected) parts.push("Blender Auto-Connected");
+        else parts.push("Click Connect in Blender Bridge panel");
+        if (ue5On) parts.push(`UE5 UDP :${ue5Port}`);
+        updateLiveStreamUI(true, parts.join(" · "));
+        toast("60fps Live Stream started!", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
+  if ($("btnBakeLiveStream")) {
+    $("btnBakeLiveStream").addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/stream/bake", {
+          bridge_port: parseInt($("inBridgePort").value, 10) || 19876,
+        });
+        toast("Baking full take into Blender 5.2 Action!", "ok");
+        if ($("liveStreamStatusBox")) {
+          $("liveStreamStatusBox").className = "info-strip ok";
+          $("liveStreamStatusBox").textContent = "✓ Full take streamed & baked to Blender 5.2 Slotted Action!";
+        }
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
+  if ($("btnExportFbx")) {
+    $("btnExportFbx").addEventListener("click", async () => {
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const btn = $("btnExportFbx");
+      const outBox = $("exportProResult");
+      const profile = $("selFbxProfile").value || "ue5_mannequin";
+      const addTpose = Boolean($("chkFbxTpose") && $("chkFbxTpose").checked);
+      btn.disabled = true;
+      btn.textContent = "Exporting FBX…";
+      outBox.style.display = "block";
+      outBox.className = "info-strip";
+      outBox.textContent = `Running headless Blender 5.2 FBX export (${profile})…`;
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/export-fbx`, {
+          profile,
+          add_tpose: addTpose,
+          scale: 1.0,
+          include_livelink_csv: Boolean(state.take.has_face && profile === "ue5_mannequin"),
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+        });
+        const fbx = res.fbx || {};
+        const kb = Math.max(1, Math.round((fbx.size_bytes || 0) / 1024));
+        const extra = res.livelink_csv && res.livelink_csv.ok ? ` + ${res.livelink_csv.filename}` : "";
+        outBox.className = "info-strip ok";
+        outBox.textContent = `✓ Exported ${fbx.filename} (${kb} KB · ${fbx.bones || 0} bones · ${fbx.frames || 0}f)${extra}`;
+        toast(`FBX exported (${profile})!`, "ok");
+      } catch (err) {
+        outBox.className = "info-strip err";
+        outBox.textContent = `✕ ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📦 Export FBX";
+      }
+    });
+  }
+
+  if ($("btnExportLiveLinkCsv")) {
+    $("btnExportLiveLinkCsv").addEventListener("click", async () => {
+      if (!state.take) { toast("Load or capture a take first", "err"); return; }
+      const btn = $("btnExportLiveLinkCsv");
+      const outBox = $("exportProResult");
+      btn.disabled = true;
+      btn.textContent = "Exporting CSV…";
+      outBox.style.display = "block";
+      outBox.className = "info-strip";
+      outBox.textContent = "Writing 61-channel UE5 MetaHuman Live Link Face CSV…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/export-livelink-csv`, {
+          face_boost: parseFloat($("rngFaceBoost").value) || 1.0,
+        });
+        const c = res.csv || {};
+        outBox.className = "info-strip ok";
+        outBox.textContent = `✓ Exported ${c.filename} (${c.frames}f · ${c.matched_arkit}/52 ARKit + 9 head/eye channels @ ${c.fps}fps)`;
+        toast("UE5 Live Link Face CSV exported!", "ok");
+      } catch (err) {
+        outBox.className = "info-strip err";
+        outBox.textContent = `✕ ${err.message}`;
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎭 UE5 Face CSV";
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // SSE Live Telemetry (GPU + Progress + Queue + Logs)
   // ---------------------------------------------------------------------------
   function applyGpuStats(g) {
@@ -2203,6 +2665,7 @@
     es.addEventListener("gpu", (ev) => applyGpuStats(JSON.parse(ev.data)));
     es.addEventListener("queue", (ev) => renderQueue(JSON.parse(ev.data)));
     es.addEventListener("log", (ev) => appendLog(JSON.parse(ev.data).line));
+    es.addEventListener("model_download", (ev) => onModelDownloadEvent(JSON.parse(ev.data)));
     es.addEventListener("progress", (ev) => {
       const p = JSON.parse(ev.data);
       const parts = [`${Math.round(p.pct)}%`];
@@ -2216,7 +2679,10 @@
       setRunningUI(Boolean(state.queueSnap && state.queueSnap.running));
       toast(d.message, d.ok ? "ok" : "err");
       if (d.take) {
-        const pref = d.take.has_overlay ? "overlay" : (d.take.has_preview ? "preview" : "source");
+        // NEVER jump to an old stale overlay/preview video when capture failed!
+        const pref = d.ok
+          ? (d.take.has_overlay ? "overlay" : (d.take.has_preview ? "preview" : "source"))
+          : "source";
         await activateTake(d.take, pref);
         await loadTakesList();
       }
@@ -2234,18 +2700,333 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Phase 3: AI Model Manager, Moving-Camera Solver & Temporal World Refiner
+  // ---------------------------------------------------------------------------
+  let _modelsInventory = null;
+
+  function onModelDownloadEvent(snap) {
+    if (!snap || !snap.key) return;
+    if (_modelsInventory) {
+      _modelsInventory.downloads = _modelsInventory.downloads || {};
+      _modelsInventory.downloads[snap.key] = snap;
+      renderModelsList();
+    }
+    if (snap.state === "done") {
+      toast(`${snap.name || snap.key} downloaded & SHA-256 verified!`, "ok");
+      loadModelsInventory();
+    } else if (snap.state === "error") {
+      toast(`${snap.name || snap.key} download failed: ${snap.error}`, "err");
+    }
+  }
+
+  async function loadModelsInventory() {
+    try {
+      const res = await api("GET", "/api/models");
+      _modelsInventory = res;
+      renderModelsList();
+    } catch (err) {
+      if ($("modelsSummaryBadge")) $("modelsSummaryBadge").textContent = "Error";
+      console.warn(err);
+    }
+  }
+
+  function renderModelsList() {
+    const inv = _modelsInventory;
+    const host = $("modelsListContainer");
+    if (!inv || !host) return;
+    const badge = $("modelsSummaryBadge");
+    if (badge) badge.textContent = `${inv.installed_count}/${inv.total_count} · ${inv.total_gb} GB`;
+    const rd = inv.readiness || {};
+    const strip = $("modelsReadinessStrip");
+    if (strip) {
+      const flags = [
+        `SAM 3D: ${rd.sam3d_fast ? "READY" : "MISSING"}`,
+        `Temporal Refiner: ${rd.sam3d_temporal ? "READY" : "MISSING"}`,
+        `FlowHMR: ${rd.flowhmr ? "READY" : "Optional"}`,
+        `VGGT-Ω OPT: ${rd.vggt_omega_opt ? "READY" : "VO Fallback"}`,
+        `RIFE 4.9: ${rd.rife49 ? "READY" : "DIS Fallback"}`,
+      ];
+      strip.textContent = flags.join(" · ");
+    }
+
+    const downloads = inv.downloads || {};
+    const catLabels = {
+      core: "Core Bundled",
+      temporal_body: "FlowHMR Temporal Body",
+      camera: "Moving & Multi-Cam",
+      vfi: "Frame Upsampling",
+      tracker: "Person Tracker",
+    };
+    host.innerHTML = "";
+    for (const m of (inv.models || [])) {
+      const dl = downloads[m.key];
+      const isDl = dl && dl.state === "downloading";
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.padding = "8px 10px";
+      const statusCol = m.installed ? "#10b981" : (isDl ? "#38bdf8" : "#94a3b8");
+      const statusTxt = isDl
+        ? `Downloading ${Math.round(dl.pct || 0)}%`
+        : (m.installed ? `${m.size_mb >= 1024 ? (m.size_mb / 1024).toFixed(2) + " GB" : m.size_mb + " MB"}${m.sha_verified ? " ✓" : ""}` : `Missing (~${m.min_mb >= 1024 ? (m.min_mb / 1024).toFixed(1) + " GB" : Math.round(m.min_mb) + " MB"})`);
+
+      const top = document.createElement("div");
+      top.className = "card-title";
+      top.style.marginBottom = "3px";
+      top.innerHTML = `<span style="font-size:12px;">${m.name}</span><span style="color:${statusCol}; font-size:11px;">${statusTxt}</span>`;
+      card.appendChild(top);
+
+      const meta = document.createElement("div");
+      meta.style.cssText = "font-size:11px; color:var(--text-dim); margin-bottom:6px; line-height:1.35;";
+      meta.textContent = `${catLabels[m.category] || m.category} · ${m.license} — ${m.description}`;
+      card.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex; gap:5px; flex-wrap:wrap;";
+
+      if (isDl) {
+        const btnC = document.createElement("button");
+        btnC.className = "btn btn-danger btn-sm";
+        btnC.textContent = "Cancel";
+        btnC.addEventListener("click", async () => {
+          await api("POST", `/api/models/${encodeURIComponent(m.key)}/cancel`).catch(() => {});
+          loadModelsInventory();
+        });
+        actions.appendChild(btnC);
+      } else {
+        if (!m.installed && m.can_download) {
+          const btnD = document.createElement("button");
+          btnD.className = "btn btn-primary btn-sm";
+          btnD.textContent = "⬇ Download";
+          btnD.addEventListener("click", async () => {
+            try {
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/download`, { hf_token: "" });
+              toast(`Downloading ${m.name}…`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+          });
+          actions.appendChild(btnD);
+        }
+        if (!m.installed) {
+          const btnI = document.createElement("button");
+          btnI.className = "btn btn-sm";
+          btnI.textContent = "📂 Import File…";
+          btnI.title = m.import_hint || "Import local downloaded checkpoint";
+          btnI.addEventListener("click", async () => {
+            try {
+              const dlg = await api("POST", "/api/dialog/open-model-file");
+              if (!dlg.path) return;
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/import`, {
+                source_path: dlg.path,
+                use_hardlink: true,
+                verify_sha: true,
+              });
+              toast(`Imported ${m.name}!`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+          });
+          actions.appendChild(btnI);
+        }
+        if (m.installed) {
+          const btnV = document.createElement("button");
+          btnV.className = "btn btn-sm";
+          btnV.textContent = "✓ Verify";
+          btnV.addEventListener("click", async () => {
+            btnV.disabled = true;
+            btnV.textContent = "Checking…";
+            try {
+              await api("POST", `/api/models/${encodeURIComponent(m.key)}/verify`);
+              toast(`${m.name} SHA-256 OK!`, "ok");
+              loadModelsInventory();
+            } catch (err) { toast(err.message, "err"); }
+            finally { btnV.disabled = false; btnV.textContent = "✓ Verify"; }
+          });
+          actions.appendChild(btnV);
+          if (m.deletable) {
+            const btnDel = document.createElement("button");
+            btnDel.className = "btn btn-danger btn-sm";
+            btnDel.textContent = "Remove";
+            btnDel.addEventListener("click", async () => {
+              try {
+                await api("DELETE", `/api/models/${encodeURIComponent(m.key)}`);
+                toast(`Removed ${m.name}`, "ok");
+                loadModelsInventory();
+              } catch (err) { toast(err.message, "err"); }
+            });
+            actions.appendChild(btnDel);
+          }
+        }
+      }
+      card.appendChild(actions);
+      host.appendChild(card);
+    }
+  }
+
+  if ($("btnRefreshModels")) $("btnRefreshModels").addEventListener("click", loadModelsInventory);
+
+  if ($("btnSolveCameraNow")) {
+    $("btnSolveCameraNow").addEventListener("click", async () => {
+      if (!state.take) { toast("Load a take first", "err"); return; }
+      const btn = $("btnSolveCameraNow");
+      const mode = ($("selCameraMotion") && $("selCameraMotion").value !== "static")
+        ? $("selCameraMotion").value
+        : "visual_odometry";
+      btn.disabled = true;
+      btn.textContent = "Solving Cam…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/solve-camera`, {
+          mode,
+          apply_to_mhr: true,
+        });
+        const c = res.camera || {};
+        toast(`Camera solved (${c.mode} · max rot ${c.max_rotation_deg || 0}°) — rebuild BVH to apply`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎥 Stabilize Cam";
+      }
+    });
+  }
+
+  if ($("btnTemporalRefineNow")) {
+    $("btnTemporalRefineNow").addEventListener("click", async () => {
+      if (!state.take) { toast("Load a take first", "err"); return; }
+      const btn = $("btnTemporalRefineNow");
+      const camMode = $("selCameraMotion") ? $("selCameraMotion").value : "static";
+      btn.disabled = true;
+      btn.textContent = "Refining…";
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/temporal-refine`, {
+          strength: 0.65,
+          camera_mode: camMode,
+          remove_depth_pump: true,
+          force: true,
+        });
+        const r = res.refine || {};
+        toast(`Temporal refined: jitter -${r.jitter_reduction_pct || 0}%, depth pump -${r.depth_pump_reduction_pct || 0}%!`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✨ Temporal Refine";
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 4: Interactive Click-to-Track & SAM 3.1 Target Person Lock
+  // ---------------------------------------------------------------------------
+  async function loadTakeTracking(clipName) {
+    state.targetClicks = [];
+    state.trackPreview = null;
+    try {
+      const res = await api("GET", `/api/takes/${encodeURIComponent(clipName)}/tracking`);
+      if (!state.take || state.take.clip_name !== clipName) return;
+      state.trackingData = res.available ? res : null;
+      const strip = $("trackerStatusStrip");
+      if (strip) {
+        if (res.available) {
+          strip.className = "info-strip ok";
+          strip.textContent = `🔒 Actor locked (${res.valid_frames}/${res.frames}f · ${res.valid_pct}% via ${res.engine}). Body capture will follow this actor.`;
+        } else {
+          strip.className = "info-strip";
+          strip.textContent = "Default YOLO11 auto-select. Click 🎯 Click Actor to lock onto a specific performer in crowds.";
+        }
+      }
+      renderVideoCanvas();
+    } catch (_) {
+      state.trackingData = null;
+    }
+  }
+
+  function setPickTargetMode(on) {
+    state.pickTargetMode = Boolean(on);
+    const btn = $("btnPickTargetClick");
+    if (btn) {
+      btn.className = state.pickTargetMode ? "btn btn-success btn-sm" : "btn btn-sm";
+      btn.textContent = state.pickTargetMode ? "🎯 Picking (Click Video…)" : "🎯 Click Actor";
+    }
+    videoCanvas.style.cursor = state.pickTargetMode ? "crosshair" : "default";
+  }
+
+  if ($("btnPickTargetClick")) {
+    $("btnPickTargetClick").addEventListener("click", () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      setPickTargetMode(!state.pickTargetMode);
+      if (state.pickTargetMode) {
+        setVideoTrack("source");
+        toast("Left-click your performer on the 2D video (Right-click to exclude)", "ok");
+      }
+    });
+  }
+
+  if ($("btnRunPersonTrack")) {
+    $("btnRunPersonTrack").addEventListener("click", async () => {
+      if (!state.take) { toast("Open a video first", "err"); return; }
+      const btn = $("btnRunPersonTrack");
+      const selEng = $("selTrackerEngine") ? $("selTrackerEngine").value : "click_reid";
+      const engine = selEng === "yolo_auto" ? "click_reid" : selEng;
+      const promptTxt = ($("inTrackerPrompt") && $("inTrackerPrompt").value.trim()) || "person";
+      btn.disabled = true;
+      btn.textContent = "Tracking…";
+      setPickTargetMode(false);
+      try {
+        const res = await api("POST", `/api/takes/${encodeURIComponent(state.take.clip_name)}/track-person`, {
+          engine,
+          text_prompt: promptTxt,
+          clicks: state.targetClicks,
+        });
+        state.trackingData = res;
+        state.trackPreview = null;
+        if ($("trackerStatusStrip")) {
+          $("trackerStatusStrip").className = "info-strip ok";
+          $("trackerStatusStrip").textContent = `🔒 Locked ${res.valid_frames}/${res.frames}f (${res.valid_pct}% via ${res.engine}) — ready for GPU capture!`;
+        }
+        renderVideoCanvas();
+        toast(`Actor locked across ${res.valid_frames} frames!`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔒 Track Clip";
+      }
+    });
+  }
+
+  if ($("btnClearPersonTrack")) {
+    $("btnClearPersonTrack").addEventListener("click", async () => {
+      setPickTargetMode(false);
+      state.targetClicks = [];
+      state.trackPreview = null;
+      state.trackingData = null;
+      if (state.take) {
+        await api("DELETE", `/api/takes/${encodeURIComponent(state.take.clip_name)}/tracking`).catch(() => {});
+      }
+      if ($("trackerStatusStrip")) {
+        $("trackerStatusStrip").className = "info-strip";
+        $("trackerStatusStrip").textContent = "Actor lock cleared. Using default YOLO11 auto-select.";
+      }
+      renderVideoCanvas();
+      toast("Cleared actor lock", "ok");
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Persistent User Settings (/api/settings)
   // ---------------------------------------------------------------------------
   const PERSIST_IDS = [
     "inPreviewStep", "chkPreviewFace", "chkCapBody", "chkCapFace",
     "chkRefineHands", "chkMakeOverlay", "chkMultiPerson", "selBackend", "selSpeedPreset",
-    "rngCaptureSkip", "selFovMode", "inFocalMm", "selBvhMode", "selRestPose",
-    "chkBvhHands", "chkBvhRoot", "chkFootLock", "chkFootPin", "rngFootSens",
+    "rngCaptureSkip", "selFovMode", "inFocalMm", "selResourceMode", "chkResourceSafety",
+    "selBodyEngine", "selCameraMotion", "selTrackerEngine", "inTrackerPrompt",
+    "selBvhMode", "selRestPose", "chkBvhHands", "chkBvhRoot", "chkFootLock",
+    "chkAdmmContacts", "selContactMode", "chkFootPin", "rngFootSens",
     "chkBodyGround", "chkFeetFloor", "chkSmoothOn", "rngSmoothBody",
     "rngSmoothRoot", "rngSmoothVert", "rngSmoothHead", "chkCleanTrack",
     "chkHoldCropped", "chkHandSolver", "rngFingerBoost", "rngFaceBoost",
     "inBridgePort", "chkBrBvh", "chkBrRetarget", "chkBrCam", "chkBrCamBg",
     "chkBrOvl", "chkBrSyncFps", "chkBrFace",
+    "inLiveTcpPort", "inUe5UdpPort", "chkLiveUe5Udp", "selFbxProfile", "chkFbxTpose",
   ];
   let _saveTimer = null;
 

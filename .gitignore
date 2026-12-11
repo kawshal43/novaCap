@@ -5,6 +5,7 @@ venv/
 .tools/
 checkpoints/
 studio_takes/
+IMPLEMENT/
 __pycache__/
 *.pyc
 *.pyo

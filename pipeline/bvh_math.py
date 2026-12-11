@@ -419,8 +419,30 @@ def smooth_face_data(face_data, window_s=0.23, window=None):
           f"window={win} frames ({window_s:.2f} s at {fps:.1f} fps), "
           f"poly={_FACE_SAVGOL_POLY})...")
 
-    # Blendshapes (N, 52)
-    _savgol_masked_2d(face_data["blendshapes"], mask, win, _FACE_SAVGOL_POLY)
+    # Blendshapes (N, 52): preserve razor-sharp blink/eyeWide transitions by
+    # capping their smoothing window at <= 0.08s (blinks only last ~0.12-0.18s!)
+    # and always clamp back to [0, 1] so poly=3 SavGol never rings negative!
+    bs = face_data["blendshapes"]
+    bs_idx = face_data.get("bs_name_to_idx") or {}
+    fast_cols = {
+        int(bs_idx[nm]) for nm in (
+            "eyeBlinkLeft", "eyeBlinkRight", "eyeWideLeft", "eyeWideRight"
+        ) if nm in bs_idx
+    }
+    fast_win = seconds_to_savgol_window(min(window_s, 0.08), fps, min_frames=5) if window_s > 0.08 else win
+    if fast_cols and fast_win < win and n_det >= fast_win:
+        orig_fast = {c: bs[:, c].copy() for c in fast_cols}
+        _savgol_masked_2d(bs, mask, win, _FACE_SAVGOL_POLY)
+        poly_f = min(_FACE_SAVGOL_POLY, fast_win - 1)
+        for c, col_orig in orig_fast.items():
+            # Light 3-tap or fast SavGol preserves full 1.0 blink peaks
+            vals = col_orig[mask]
+            if len(vals) >= fast_win and fast_win >= 5 and window_s > 0.12:
+                vals = savgol_filter(vals, fast_win, poly_f)
+            bs[mask, c] = vals
+    else:
+        _savgol_masked_2d(bs, mask, win, _FACE_SAVGOL_POLY)
+    np.clip(bs, 0.0, 1.0, out=bs)
 
     # Landmarks (N, 478, 3) -> flatten to (N, 1434) for vectorized smoothing
     lm = face_data["landmarks"]

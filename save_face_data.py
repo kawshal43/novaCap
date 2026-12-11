@@ -1863,9 +1863,13 @@ def main():
     # 2D overlay bars, BVH export, and Blender Shape Keys all stay 100% accurate!
     if os.environ.get("BLENDCAP_FACE_REFINE", "full").lower() != "off":
         try:
-            emit_progress(95, "Refining facial expressions (brow/snarl/jaw)")
+            emit_progress(94, "Refining facial expressions + AI Emotions")
             from pipeline.face_refine import refine_face_npz_inplace
-            refine_face_npz_inplace(output, mode=os.environ.get("BLENDCAP_FACE_REFINE", "full"))
+            refine_face_npz_inplace(
+                output,
+                mode=os.environ.get("BLENDCAP_FACE_REFINE", "full"),
+                video_path=str(video),
+            )
         except Exception as _ref_err:
             print(f"  WARNING: Capture-time face refinement skipped ({_ref_err})")
     emit_progress(100, "Face tracking complete")

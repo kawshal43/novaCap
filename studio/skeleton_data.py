@@ -319,6 +319,31 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         u = vec / nrm
         return [round(float(u[0]), 4), round(float(u[1]), 4), round(float(u[2]), 4)]
 
+    # Compute exact 3-DOF rest-pose hand frames (forward = Hand->Middle1, across = Pinky1->Index1)
+    # so the 3D Stage aligns both finger direction AND palm curl plane cleanly (zero sideways crossing!)
+    name_to_old_idx = {j["name"]: i for i, j in enumerate(joints)}
+    hand_frames: dict[str, dict[str, list[float]]] = {}
+    for side in ("Left", "Right"):
+        h_nm = f"{side}Hand"
+        ih = name_to_old_idx.get(h_nm)
+        im = name_to_old_idx.get(f"{side}HandMiddle1")
+        ii = name_to_old_idx.get(f"{side}HandIndex1")
+        ip = name_to_old_idx.get(f"{side}HandPinky1")
+        if ih is not None and im is not None and ii is not None and ip is not None:
+            fwd = rest_pos[im] - rest_pos[ih]
+            acr = rest_pos[ii] - rest_pos[ip]
+            fn = float(np.linalg.norm(fwd))
+            if fn > 1e-5:
+                fwd = fwd / fn
+                acr = acr - fwd * float(np.dot(acr, fwd))
+                an = float(np.linalg.norm(acr))
+                if an > 1e-5:
+                    acr = acr / an
+                    hand_frames[h_nm] = {
+                        "fwd": [round(float(fwd[0]), 4), round(float(fwd[1]), 4), round(float(fwd[2]), 4)],
+                        "across": [round(float(acr[0]), 4), round(float(acr[1]), 4), round(float(acr[2]), 4)],
+                    }
+
     # Detect standalone Face-Only BVH (Head + face bones, no Hips/body)
     is_face_only = not any(j["name"].lower() == "hips" for j in joints)
 
@@ -416,13 +441,23 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
             tg_local_r = head_r_t @ world_rot[:, tg_old, :, :]
             face_anim["tongue_rot"] = np.round(_mat_to_quat_batch(tg_local_r).astype(np.float64), 3).tolist()
 
-        # Source IPD for exact proportional scaling onto the 3D Stage preview character
+        # Source IPD & exact eye-slit height for proportional scaling onto the 3D Stage character
         le_old = name_to_old.get("LeftEye")
         re_old = name_to_old.get("RightEye")
         if le_old is not None and re_old is not None:
             src_ipd = float(np.linalg.norm(rest_pos[le_old] - rest_pos[re_old]))
             if src_ipd > 0.01:
                 face_anim["src_ipd"] = round(src_ipd, 4)
+        for slit_key, u_nm, l_nm in (
+            ("src_eye_slit_l", "LeftUpperLid", "LeftLowerLid"),
+            ("src_eye_slit_r", "RightUpperLid", "RightLowerLid"),
+        ):
+            u_old = name_to_old.get(u_nm)
+            l_old = name_to_old.get(l_nm)
+            if u_old is not None and l_old is not None:
+                slit_h = float(abs(rest_pos[u_old, 1] - rest_pos[l_old, 1]))
+                if slit_h > 0.003:
+                    face_anim[slit_key] = round(slit_h, 4)
 
         surf_names: list[str] = []
         surf_arrs: list[np.ndarray] = []
@@ -465,6 +500,7 @@ def parse_bvh_3d(bvh_path: str, max_frames: int = 2400) -> dict[str, Any]:
         "rest_hips_y": rest_hips_y,
         "joints": out_joints,
         "rest_dirs": rest_dirs,
+        "hand_frames": hand_frames,
         "edges": edges,
         "positions": pos_list,
         "rot_joints": rot_joint_indices,
@@ -632,9 +668,11 @@ _ARKIT_HUD_TRACKS = [
     ("jawOpen", "Jaw Open"),
     ("eyeBlinkLeft", "Blink L"),
     ("eyeBlinkRight", "Blink R"),
+    ("eyeWideLeft", "Eye Wide"),
     ("browInnerUp", "Brow Up"),
     ("browDownLeft", "Brow Down L"),
     ("browDownRight", "Brow Down R"),
+    ("cheekSquintLeft", "Cheek L"),
     ("noseSneerLeft", "Sneer L"),
     ("noseSneerRight", "Sneer R"),
     ("mouthSmileLeft", "Smile L"),
@@ -650,7 +688,7 @@ _ARKIT_HUD_TRACKS = [
 
 
 def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] | None:
-    """Return compact per-frame refined ARKit expression weights + eye gaze for live Studio HUD & 3D preview."""
+    """Return compact per-frame refined ARKit expression weights, AI emotions & eye gaze."""
     if not face_npz or not os.path.isfile(face_npz):
         return None
     try:
@@ -661,11 +699,12 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
         refine_ver = int(npz["face_refine_version"]) if "face_refine_version" in npz.files else 0
         has_landmarks = "face_landmarks" in npz.files
         fps = float(npz["fps"]) if "fps" in npz.files else 30.0
+        emo_probs = np.asarray(npz["emotion_probs"], dtype=np.float32) if "emotion_probs" in npz.files else None
+        emo_labels = [str(x) for x in npz["emotion_labels"]] if "emotion_labels" in npz.files else None
         npz.close()
 
-        # Auto-apply v2 landmark/pixel/ICT face refinement in-memory for older unrefined takes
-        # so the Studio HUD immediately reflects accurate brow scowls, snarls, and jaw opens!
-        if refine_ver < 2 and has_landmarks:
+        # Auto-apply v3 landmark/pixel/ICT face refinement in-memory for older unrefined takes
+        if refine_ver < 3 and has_landmarks:
             try:
                 from pipeline.face_export import load_face_data
                 from pipeline.face_refine import apply_face_refine
@@ -704,6 +743,8 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
             stride = max(1, int(math.ceil(total / max_frames)))
             bs_sub = bs[::stride]
             detected = detected[::stride]
+            if emo_probs is not None:
+                emo_probs = emo_probs[::stride]
         else:
             bs_sub = bs
 
@@ -722,7 +763,7 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
         cols = [ci for _, ci, _ in chosen]
         labels = [lbl for _, _, lbl in chosen]
         vals = np.clip(bs_sub[:, cols], 0.0, 1.0)
-        return {
+        out_hud: dict[str, Any] = {
             "fps": fps,
             "total_frames": total,
             "detected_frames": int(detected.sum()) * stride,
@@ -732,6 +773,15 @@ def load_face_hud_data(face_npz: str, max_frames: int = 2400) -> dict[str, Any] 
             "values": np.round(vals, 3).tolist(),
             "gaze": np.round(gaze, 3).tolist(),
         }
+        if emo_probs is not None and emo_labels and len(emo_probs) == len(bs_sub):
+            dom_idx = np.argmax(emo_probs, axis=1)
+            dom_conf = np.max(emo_probs, axis=1)
+            out_hud["emotion_labels"] = emo_labels
+            out_hud["emotion_top"] = [
+                [int(dom_idx[i]), int(round(float(dom_conf[i]) * 100))]
+                for i in range(len(bs_sub))
+            ]
+        return out_hud
     except Exception:
         return None
 

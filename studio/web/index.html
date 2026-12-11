@@ -17,7 +17,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 1.8l2.4 6.6 6.8 2.4-6.8 2.4L12 20l-2.4-6.8-6.8-2.4 6.8-2.4L12 1.8z"/></svg>
         </div>
         <span class="brand-title">NOVA CAP</span>
-        <span class="brand-tag">v3.3</span>
+        <span class="brand-tag">v3.11</span>
       </div>
 
       <div class="active-take-pill" id="activeTakePill" title="Active mocap take">
@@ -91,6 +91,10 @@
         <span>Takes</span>
       </button>
       <div class="rail-spacer"></div>
+      <button class="rail-btn" data-panel="models" title="AI Model Manager (FlowHMR, VGGT-Omega, RIFE 4.9, SAM 3.1)">
+        <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <span>Models</span>
+      </button>
       <button class="rail-btn" data-panel="console" title="Live Pipeline Console">
         <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         <span>Log</span>
@@ -415,6 +419,24 @@
               <div class="row-label"><span>Multi-Person Mode</span><small>Track every actor in frame</small></div>
               <label class="switch"><input type="checkbox" id="chkMultiPerson" /><span class="switch-track"></span></label>
             </div>
+            <div class="row">
+              <div class="row-label"><span>Target Person Tracker</span><small>Click-to-Track ReID or SAM 3.1 FP16</small></div>
+              <select id="selTrackerEngine" style="width:170px;">
+                <option value="yolo_auto" selected>YOLO11 Auto (Largest)</option>
+                <option value="click_reid">Click-to-Track (ReID Lock)</option>
+                <option value="sam31">SAM 3.1 FP16 (Text/Click)</option>
+              </select>
+            </div>
+            <div class="row" id="rowTrackerPrompt">
+              <div class="row-label"><span>SAM 3.1 Text Prompt</span><small>Optional label (e.g. person, dancer)</small></div>
+              <input type="text" id="inTrackerPrompt" value="person" style="width:140px;" />
+            </div>
+            <div style="display:flex; gap:5px; margin-top:4px; flex-wrap:wrap;">
+              <button class="btn btn-sm" id="btnPickTargetClick" style="flex:1;" title="Left-click actor on video to lock, Right-click to exclude">🎯 Click Actor</button>
+              <button class="btn btn-primary btn-sm" id="btnRunPersonTrack" style="flex:1;" title="Track locked actor bidirectionally across entire clip">🔒 Track Clip</button>
+              <button class="btn btn-sm" id="btnClearPersonTrack" title="Clear actor lock">Clear</button>
+            </div>
+            <div class="info-strip" id="trackerStatusStrip" style="margin-top:4px;">Default YOLO11 auto-select. Click 🎯 Click Actor to lock onto a specific performer in crowds.</div>
             <div class="row" id="forceRecapRow" style="display:none;">
               <div class="row-label"><span>Force Re-Capture All Cams</span><small>Ignore cached per-cam NPZ files</small></div>
               <label class="switch"><input type="checkbox" id="chkForceRecap" /><span class="switch-track"></span></label>
@@ -457,6 +479,48 @@
             <div class="row" id="focalRow" style="display:none;">
               <div class="row-label"><span>Focal Length (35mm eq.)</span></div>
               <input type="number" id="inFocalMm" class="w-sm" min="12" max="200" step="1" value="35" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Resource Mode</span><small>8 GB GPU offload &amp; adaptive batch</small></div>
+              <select id="selResourceMode" style="width:170px;">
+                <option value="auto" selected>Automatic (Fast)</option>
+                <option value="low_memory">Low Memory (8 GB Safe)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Resource Safety Guard</span><small>RAM/VRAM headroom stop &amp; OOM retry</small></div>
+              <label class="switch"><input type="checkbox" id="chkResourceSafety" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Low-FPS Upsampler</span><small>RIFE 4.9 / Optical-Flow CFR VFI</small></div>
+              <div style="display:flex; gap:4px; align-items:center;">
+                <select id="selUpsampleFps" style="width:74px;">
+                  <option value="30" selected>30 fps</option>
+                  <option value="60">60 fps</option>
+                </select>
+                <button class="btn btn-sm" id="btnUpsampleFps" title="Interpolate low-FPS source video to smooth CFR">⚡ Upsample</button>
+              </div>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Body Motion Engine</span><small>Temporal world-space or FlowHMR ODE</small></div>
+              <select id="selBodyEngine" style="width:185px;">
+                <option value="sam3d_fast" selected>SAM 3D Body (Fast)</option>
+                <option value="sam3d_temporal">SAM 3D + Temporal World Refiner</option>
+                <option value="flowhmr">FlowHMR 0.46B (20-Step ODE)</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Camera Motion Solver</span><small>Stabilize panning / handheld video</small></div>
+              <select id="selCameraMotion" style="width:185px;">
+                <option value="static" selected>Static Tripod</option>
+                <option value="visual_odometry">Moving Cam (Visual Odometry)</option>
+                <option value="vggt_omega_opt">VGGT-Ω 1B OPT (Neural)</option>
+                <option value="auto">Auto (VGGT-Ω / VO)</option>
+              </select>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:4px;">
+              <button class="btn btn-sm" id="btnSolveCameraNow" style="flex:1;" title="Estimate moving camera &amp; stabilize existing body capture">🎥 Stabilize Cam</button>
+              <button class="btn btn-sm" id="btnTemporalRefineNow" style="flex:1;" title="Apply Riemannian SO(3) temporal smoothing &amp; Z-depth de-pumping to current take">✨ Temporal Refine</button>
             </div>
             <div class="info-strip" id="gpuEstimateStrip">Load a video to estimate CUDA capture time.</div>
           </div>
@@ -516,6 +580,17 @@
               <label class="switch"><input type="checkbox" id="chkFootLock" checked /><span class="switch-track"></span></label>
             </div>
             <div class="row">
+              <div class="row-label"><span>ADMM Global Contact Solver</span><small>Sparse ADMM + Anatomical Knee IK + Jump Guard</small></div>
+              <label class="switch"><input type="checkbox" id="chkAdmmContacts" checked /><span class="switch-track"></span></label>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Contact Surface Mode</span><small>Flat floor or Multi-Level stairs/platforms</small></div>
+              <select id="selContactMode" style="width:165px;">
+                <option value="flat" selected>Flat Floor</option>
+                <option value="multi_level">Multi-Level (Stairs)</option>
+              </select>
+            </div>
+            <div class="row">
               <div class="row-label"><span>Foot Pinning</span><small>Lock XZ sliding while planted</small></div>
               <label class="switch"><input type="checkbox" id="chkFootPin" checked /><span class="switch-track"></span></label>
             </div>
@@ -525,6 +600,28 @@
                 <span class="slider-val" id="lblFootSens">0.50</span>
               </div>
               <input type="range" id="rngFootSens" min="0.10" max="1.00" step="0.05" value="0.50" />
+            </div>
+            <div style="border-top:1px solid var(--border); padding-top:6px; margin-top:4px; display:flex; flex-direction:column; gap:5px;">
+              <div class="row">
+                <div class="row-label"><span>Contact Track Edit</span><small id="contactSummaryBadge">Auto contacts</small></div>
+                <select id="selContactTrack" style="width:130px;">
+                  <option value="left_foot">L Foot</option>
+                  <option value="right_foot">R Foot</option>
+                  <option value="left_palm">L Palm</option>
+                  <option value="right_palm">R Palm</option>
+                  <option value="left_knee">L Knee</option>
+                  <option value="right_knee">R Knee</option>
+                  <option value="pelvis">Pelvis / Seat</option>
+                  <option value="left_elbow">L Elbow</option>
+                  <option value="right_elbow">R Elbow</option>
+                  <option value="head">Head</option>
+                </select>
+              </div>
+              <div style="display:flex; gap:5px;">
+                <button class="btn btn-sm" id="btnContactAddRange" style="flex:1;" title="Lock selected contact across [In..Out] range">+ Lock [In..Out]</button>
+                <button class="btn btn-sm" id="btnContactClearRange" style="flex:1;" title="Clear selected contact across [In..Out] range">✕ Clear</button>
+                <button class="btn btn-sm" id="btnContactReset" title="Reset manual contact edits back to automatic">↺ Auto</button>
+              </div>
             </div>
             <div class="row">
               <div class="row-label"><span>Body Grounding</span><small>Prevent knees/hips dipping below floor</small></div>
@@ -683,6 +780,47 @@
           <button class="btn btn-bridge" id="btnPushBlender">🚀 Send Mocap Data to Blender</button>
           <button class="btn btn-sm" id="btnPushFaceOnly" style="display:none; margin-top:5px;" title="Send ONLY Face Data (ARKit 52 Shape Keys + standalone Face Bones BVH) without Body">😊 Send Face Data Only (No Body)</button>
           <div class="info-strip" id="bridgePushResult" style="display:none;"></div>
+
+          <div class="card" style="margin-top:8px;">
+            <div class="card-title"><span>60 fps Live Viewport Stream</span><span id="liveStreamBadge" style="color:var(--text-dim);">Idle</span></div>
+            <div class="row">
+              <div class="row-label"><span>Blender TCP Port</span><small>Real-time bones + 66 face + ARKit 52</small></div>
+              <input type="number" id="inLiveTcpPort" class="w-sm" value="19888" min="1024" max="65535" />
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Unreal Engine 5 Live Link UDP</span><small>Broadcast JSON telemetry on 127.0.0.1</small></div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <input type="number" id="inUe5UdpPort" class="w-sm" value="11111" min="1024" max="65535" />
+                <label class="switch"><input type="checkbox" id="chkLiveUe5Udp" /><span class="switch-track"></span></label>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-primary btn-sm" id="btnToggleLiveStream" style="flex:1;">⚡ Start 60fps Live Stream</button>
+              <button class="btn btn-sm" id="btnBakeLiveStream" disabled title="Bake the entire take into a Blender 5.2 Slotted Action">🎬 Bake Action</button>
+            </div>
+            <div class="info-strip" id="liveStreamStatusBox" style="margin-top:6px;">Scrub or play Nova Cap Studio to drive Blender &amp; UE5 live at 60 fps, then click Bake Action.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>Direct FBX &amp; UE5 MetaHuman Export</span><span>Pro Pipeline</span></div>
+            <div class="row">
+              <div class="row-label"><span>FBX Skeleton Profile</span><small>Auto-renames bones &amp; preserves animation</small></div>
+              <select id="selFbxProfile" style="width:175px;">
+                <option value="ue5_mannequin">UE5 Manny / Quinn</option>
+                <option value="mixamo">Mixamo / Unity</option>
+                <option value="native">NovaCap Native</option>
+              </select>
+            </div>
+            <div class="row">
+              <div class="row-label"><span>Insert Frame-1 T-Pose</span><small>Helps Unity / Cascadeur auto-riggers</small></div>
+              <label class="switch"><input type="checkbox" id="chkFbxTpose" /><span class="switch-track"></span></label>
+            </div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-success btn-sm" id="btnExportFbx" style="flex:1;">📦 Export FBX</button>
+              <button class="btn btn-sm" id="btnExportLiveLinkCsv" style="flex:1;" title="Export official 61-channel Apple/UE5 MetaHuman Live Link Face CSV">🎭 UE5 Face CSV</button>
+            </div>
+            <div class="info-strip" id="exportProResult" style="display:none; margin-top:6px;"></div>
+          </div>
         </div>
 
         <!-- VIEW 5: TAKES LIBRARY -->
@@ -701,7 +839,19 @@
           <div class="takes-list" id="takesList"></div>
         </div>
 
-        <!-- VIEW 6: LIVE CONSOLE -->
+        <!-- VIEW 6: AI MODEL MANAGER -->
+        <div class="panel-view" id="panel-models">
+          <div class="card">
+            <div class="card-title"><span>AI Model Manager</span><span id="modelsSummaryBadge">Checking…</span></div>
+            <div class="info-strip" id="modelsReadinessStrip">Zero-copy weight sharing reuses local SAM 3D Body checkpoints with FlowHMR. All downloads are SHA-256 verified.</div>
+            <div style="display:flex; gap:6px; margin-top:6px;">
+              <button class="btn btn-sm" id="btnRefreshModels" style="flex:1;">↻ Refresh Inventory</button>
+            </div>
+          </div>
+          <div id="modelsListContainer" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+
+        <!-- VIEW 7: LIVE CONSOLE -->
         <div class="panel-view" id="panel-console">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-size:11.5px; color:var(--text-dim);">Live Nova Cap Pipeline Output</span>
@@ -735,7 +885,7 @@
   </div>
 </div>
 
-<script src="/static/viewport3d.js?v=3.6.0"></script>
-<script src="/static/app.js?v=3.6.0"></script>
+<script src="/static/viewport3d.js?v=3.11.3"></script>
+<script src="/static/app.js?v=3.11.3"></script>
 </body>
 </html>

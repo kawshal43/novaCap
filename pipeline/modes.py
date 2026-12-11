@@ -1364,28 +1364,46 @@ def run_body(args, export_mode, face_data, face_calibration):
     # both feet planted at different perceived heights in low squats.
     # See pipeline/footskate_cleanup.py for the algorithm.
     if export_mode != "template" and not getattr(args, 'no_foot_lock', False):
-        _progress(55, "Footskate cleanup (Pass 2)")
-        apply_footskate_cleanup(
-            parents, bvh_offsets, local_rots, hips_pos,
-            names, joint_coords, translation, fps,
-            sensitivity=getattr(args, 'foot_sensitivity', 0.5),
-            max_gap_sec=getattr(args, 'max_gap', 0.33),
-            max_lift_m=getattr(args, 'max_lift', 0.10),
-            recover_glitches=getattr(args, 'recover_glitches', False),
-            recovery_lift_m=getattr(args, 'recovery_lift', 0.15),
-            pin_feet=not getattr(args, 'no_foot_pin', False),
-            pin_strength=getattr(args, 'foot_pin_strength', 1.0),
-            pin_release_m=getattr(args, 'foot_pin_release', 0.20),
-            # Pin anchors live in the viewer's frame: when the Root
-            # carries X/Z locomotion (added after this pass), the pin
-            # must see it — else planted walking feet read as sliding
-            # and pinned feet would skate along with the Root.
-            pin_locomotion_xz=(
-                np.asarray(translation[:, (0, 2)], dtype=np.float64)
-                if args.root_motion else None),
-            robust_floor=use_fdf,
-            local_height_base=use_fdf,
-            progress_range=(55, 90), valid_feet=valid_feet)
+        if getattr(args, 'admm_contacts', False):
+            _progress(55, "ADMM Contact Solver + Anatomical IK (Pass 2)")
+            from .admm_contacts import apply_admm_contact_correction
+            apply_admm_contact_correction(
+                parents, bvh_offsets, local_rots, hips_pos,
+                names, joint_coords, translation, fps,
+                sensitivity=getattr(args, 'foot_sensitivity', 0.5),
+                pin_feet=not getattr(args, 'no_foot_pin', False),
+                pin_strength=getattr(args, 'foot_pin_strength', 1.0),
+                pin_locomotion_xz=(
+                    np.asarray(translation[:, (0, 2)], dtype=np.float64)
+                    if args.root_motion else None),
+                contacts_json=getattr(args, 'contacts_json', '') or None,
+                contact_mode=getattr(args, 'contact_mode', 'flat'),
+                enable_palms=True,
+                valid_feet=valid_feet,
+            )
+        else:
+            _progress(55, "Footskate cleanup (Pass 2)")
+            apply_footskate_cleanup(
+                parents, bvh_offsets, local_rots, hips_pos,
+                names, joint_coords, translation, fps,
+                sensitivity=getattr(args, 'foot_sensitivity', 0.5),
+                max_gap_sec=getattr(args, 'max_gap', 0.33),
+                max_lift_m=getattr(args, 'max_lift', 0.10),
+                recover_glitches=getattr(args, 'recover_glitches', False),
+                recovery_lift_m=getattr(args, 'recovery_lift', 0.15),
+                pin_feet=not getattr(args, 'no_foot_pin', False),
+                pin_strength=getattr(args, 'foot_pin_strength', 1.0),
+                pin_release_m=getattr(args, 'foot_pin_release', 0.20),
+                # Pin anchors live in the viewer's frame: when the Root
+                # carries X/Z locomotion (added after this pass), the pin
+                # must see it — else planted walking feet read as sliding
+                # and pinned feet would skate along with the Root.
+                pin_locomotion_xz=(
+                    np.asarray(translation[:, (0, 2)], dtype=np.float64)
+                    if args.root_motion else None),
+                robust_floor=use_fdf,
+                local_height_base=use_fdf,
+                progress_range=(55, 90), valid_feet=valid_feet)
 
     # Body grounding (--body-grounding): the LAST grounding pass, run
     # on the FINAL FK-rendered skeleton — after rotation smoothing,

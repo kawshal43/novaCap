@@ -63,7 +63,7 @@ def main():
             face_data["blendshapes"] = face_data["blendshapes_raw_mp"].copy()
             face_data["blendshape_names"] = list(raw_names)
             face_data["bs_name_to_idx"] = {n: i for i, n in enumerate(raw_names)}
-    elif not (face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 2 and args.face_neutral_frame < 0):
+    elif not (face_data.get("face_refined") and face_data.get("face_refine_version", 0) >= 3 and args.face_neutral_frame < 0):
         print("[PROGRESS 25] refining", flush=True)
         if face_data.get("face_refined") and "blendshapes_raw_mp" in face_data:
             raw_names = face_data["blendshape_names_raw_mp"]

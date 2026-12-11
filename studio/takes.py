@@ -453,8 +453,10 @@ def create_or_update_multicam_take(
     take_dir = TAKES_DIR / clip
     manifest_file = take_dir / "take.json"
 
+    old_video = ""
     if manifest_file.is_file() and existing_clip:
         take = TakeManifest.load(manifest_file)
+        old_video = take.video_path or ""
         take.display_name = raw_name
     else:
         # Ensure unique slug if creating brand new take
@@ -475,7 +477,29 @@ def create_or_update_multicam_take(
 
     # Mirror Cam A as primary video_path for compatibility with single-cam tools
     primary = next((c for c in norm_cams if c.get("enabled", True) and c.get("video_path")), norm_cams[0])
-    take.video_path = primary["video_path"]
+    new_video = primary["video_path"]
+    if (
+        old_video
+        and new_video
+        and os.path.normcase(os.path.abspath(old_video)) != os.path.normcase(os.path.abspath(new_video))
+    ):
+        # Source video changed on an existing take -> purge stale video-bound artifacts & trim
+        # so an old overlay.mp4 or tracking lock can NEVER ghost onto the new video!
+        take.start_frame = 0
+        take.max_frames = 0
+        take.overlay_mp4 = ""
+        take.preview_mp4 = ""
+        take.boxes_json = ""
+        take.camera_json = ""
+        for stale_name in ("overlay.mp4", "preview.mp4", "preview_boxes.json", "tracking.npz", "camera_trajectory.npz"):
+            stale_p = Path(take.take_dir) / stale_name
+            if stale_p.is_file():
+                try:
+                    stale_p.unlink()
+                except OSError:
+                    pass
+
+    take.video_path = new_video
     take.video_fps = float(primary.get("fps") or 24.0)
     take.video_width = int(primary.get("width") or 0)
     take.video_height = int(primary.get("height") or 0)
